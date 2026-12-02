@@ -20,6 +20,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use tokio::sync::broadcast;
 use url::Url;
 
 use crate::mmap_store::{MapObjectError, MappableObjectStore, MappingCache, MmapStore};
@@ -90,6 +91,8 @@ static MEMORY_STORES: LazyLock<Mutex<HashMap<String, Arc<InMemory>>>> =
     LazyLock::new(Default::default);
 static OPEN_REMOTES: LazyLock<Mutex<HashMap<String, Arc<Remote>>>> =
     LazyLock::new(Default::default);
+static MEMORY_EVENTS: LazyLock<Mutex<HashMap<String, broadcast::Sender<ObjPath>>>> =
+    LazyLock::new(Default::default);
 
 /// A repository location inside an object store.
 #[derive(Debug)]
@@ -97,6 +100,7 @@ pub struct Remote {
     url: String,
     store: Arc<dyn MappableObjectStore>,
     prefix: ObjPath,
+    events: Option<broadcast::Sender<ObjPath>>,
 }
 
 impl Remote {
@@ -112,64 +116,31 @@ impl Remote {
         if let Some(remote) = open.get(url) {
             return Ok(remote.clone());
         }
-        let invalid = |source: Box<dyn std::error::Error + Send + Sync>| RemoteError::InvalidUrl {
-            url: url.to_owned(),
-            source,
-        };
-        let parsed = Url::parse(url).map_err(|err| invalid(err.into()))?;
-        let (store, prefix): (Arc<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "memory" {
-            let name = parsed.host_str().unwrap_or("").to_owned();
-            let store = MEMORY_STORES
-                .lock()
-                .unwrap()
-                .entry(name)
-                .or_insert_with(|| Arc::new(InMemory::new()))
-                .clone();
-            let prefix = ObjPath::parse(parsed.path()).map_err(|err| invalid(err.into()))?;
-            (store, prefix)
-        } else {
-            // Credentials and endpoints come from the environment, using the
-            // same variable names the cloud SDKs use.
-            let options = std::env::vars().filter_map(|(key, value)| {
-                let lower = key.to_ascii_lowercase();
-                ["aws_", "google_", "azure_"]
-                    .iter()
-                    .any(|p| lower.starts_with(p))
-                    .then_some((lower, value))
-            });
-            let _guard = RUNTIME.enter();
-            let (store, prefix) = object_store::parse_url_opts(&parsed, options)
-                .map_err(|err| invalid(err.into()))?;
-            (Arc::from(store), prefix)
-        };
-        let cache = if matches!(parsed.scheme(), "file" | "memory") {
-            None
-        } else {
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|dir| std::path::PathBuf::from(dir).join(".cache"))
-                })
-                .map(|dir| MappingCache {
-                    directory: dir
-                        .join("garnet")
-                        .join("objects")
-                        .join(crate::gitfmt::hex(&Sha256::digest(url.as_bytes()))),
-                    max_bytes: 4 * 1024 * 1024 * 1024,
-                    max_files: 65_536,
-                })
-        };
-        let mut store = MmapStore::new(store, cache);
-        if parsed.scheme() == "file" {
-            store = store.trust_local_files();
-        }
-        let remote = Arc::new(Self {
-            url: url.to_owned(),
-            store: Arc::new(store),
-            prefix,
-        });
+        let store = open_object_store(url)?;
+        let remote = Self::for_objects(url, store);
         open.insert(url.to_owned(), remote.clone());
         Ok(remote)
+    }
+
+    pub(crate) fn for_objects(url: &str, store: Arc<dyn MappableObjectStore>) -> Arc<Self> {
+        Arc::new(Self {
+            url: url.to_owned(),
+            store,
+            prefix: ObjPath::default(),
+            events: Url::parse(url)
+                .ok()
+                .filter(|url| url.scheme() == "memory")
+                .map(|url| {
+                    let prefix = ObjPath::parse(url.path()).expect("valid memory prefix");
+                    let key = format!("{}/{}", url.host_str().unwrap_or_default(), prefix);
+                    MEMORY_EVENTS
+                        .lock()
+                        .unwrap()
+                        .entry(key)
+                        .or_insert_with(|| broadcast::channel(256).0)
+                        .clone()
+                }),
+        })
     }
 
     /// Wraps an existing store. Intended for tests.
@@ -186,6 +157,7 @@ impl Remote {
             url: url.to_owned(),
             store,
             prefix: ObjPath::from(prefix),
+            events: None,
         })
     }
 
@@ -203,6 +175,33 @@ impl Remote {
             path = path.join(part);
         }
         path
+    }
+
+    pub(crate) fn local_path(&self, key: &str) -> Option<std::path::PathBuf> {
+        let root = Url::parse(&self.url).ok()?.to_file_path().ok()?;
+        Some(root.join(key))
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        key: &str,
+    ) -> garnet_repo::Result<Option<garnet_repo::HeadSubscription>> {
+        if let Some(events) = &self.events {
+            Ok(Some(crate::watch::memory_stream(
+                events.subscribe(),
+                self.path(key),
+            )))
+        } else if let Some(path) = self.local_path(key) {
+            Ok(Some(crate::watch::filesystem(&path)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn changed(&self, key: &str) {
+        if let Some(events) = &self.events {
+            let _ = events.send(self.path(key));
+        }
     }
 
     /// Reads a whole object, or `None` if it doesn't exist.
@@ -353,4 +352,61 @@ impl Remote {
         })
         .await
     }
+}
+
+/// Configure an object store with repo-relative keys and mmap support.
+pub fn open_object_store(url: &str) -> RemoteResult<Arc<MmapStore>> {
+    let invalid = |source: Box<dyn std::error::Error + Send + Sync>| RemoteError::InvalidUrl {
+        url: url.to_owned(),
+        source,
+    };
+    let parsed = Url::parse(url).map_err(|err| invalid(err.into()))?;
+    let (store, prefix): (Arc<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "memory" {
+        let name = parsed.host_str().unwrap_or("").to_owned();
+        let store = MEMORY_STORES
+            .lock()
+            .unwrap()
+            .entry(name)
+            .or_insert_with(|| Arc::new(InMemory::new()))
+            .clone();
+        let prefix = ObjPath::parse(parsed.path()).map_err(|err| invalid(err.into()))?;
+        (store, prefix)
+    } else {
+        // Credentials and endpoints come from the environment, using the
+        // same variable names the cloud SDKs use.
+        let options = std::env::vars().filter_map(|(key, value)| {
+            let lower = key.to_ascii_lowercase();
+            ["aws_", "google_", "azure_"]
+                .iter()
+                .any(|p| lower.starts_with(p))
+                .then_some((lower, value))
+        });
+        let _guard = RUNTIME.enter();
+        let (store, prefix) =
+            object_store::parse_url_opts(&parsed, options).map_err(|err| invalid(err.into()))?;
+        (Arc::from(store), prefix)
+    };
+    let cache = if matches!(parsed.scheme(), "file" | "memory") {
+        None
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|dir| std::path::PathBuf::from(dir).join(".cache"))
+            })
+            .map(|dir| MappingCache {
+                directory: dir
+                    .join("garnet")
+                    .join("objects")
+                    .join(crate::gitfmt::hex(&Sha256::digest(url.as_bytes()))),
+                max_bytes: 4 * 1024 * 1024 * 1024,
+                max_files: 65_536,
+            })
+    };
+    let store = Arc::new(object_store::prefix::PrefixStore::new(store, prefix));
+    let mut store = MmapStore::new(store, cache);
+    if parsed.scheme() == "file" {
+        store = store.trust_local_files();
+    }
+    Ok(Arc::new(store))
 }

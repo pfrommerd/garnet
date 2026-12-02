@@ -10,10 +10,13 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 garnet-store = { path = "crates/garnet-store" }
+garnet-repo = { path = "crates/garnet-repo" }
+garnet-acl = { path = "crates/garnet-acl" }
 garnet-git = { path = "crates/garnet-git" }
 garnet-fuse = { path = "crates/garnet-fuse" }
 garnet-api = { path = "crates/garnet-api" }
 garnet-daemon = { path = "crates/garnet-daemon" }
+garnet-web = { path = "crates/garnet-web" }
 
 jj-lib = { version = "0.47.1", default-features = false }
 object_store = { version = "0.14", default-features = false, features = ["fs", "aws"] }
@@ -23,13 +26,17 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures = "0.3.32"
 itertools = "0.15"
+kdl = { version = "6.7", default-features = false }
+memmap2 = "0.9"
 pollster = "1.0.1"
-prost = "0.14.3"
 rand = "0.9"
+rkyv = { version = "0.8", features = ["aligned", "little_endian", "pointer_width_32"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
+serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
 sha2 = "0.10"
 smallvec = "1.16"
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "rsa"] }
 tarpc = { version = "0.38", features = ["serde-transport", "serde-transport-bincode", "tokio1"] }
 tempfile = "3"
 thiserror = "2"

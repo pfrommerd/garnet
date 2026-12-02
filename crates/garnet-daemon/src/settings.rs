@@ -1,31 +1,36 @@
-//! Settings for the operations the daemon writes itself.
+//! Settings for the commits and operations the daemon writes itself.
 
-use jj_lib::config::ConfigGetError;
 use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigSource;
-use jj_lib::config::StackedConfig;
 use jj_lib::settings::UserSettings;
+use jj_lib::signing_factory::signer_from_settings;
 
-fn hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for `buf.len()` bytes.
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    (ok && len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
-}
+use crate::DaemonError;
 
-/// jj's built-in defaults plus this machine's host and user name, which jj
-/// records in every operation. The daemon does not read user configuration:
-/// commits made on a user's behalf are written by the `garnet` command.
-pub fn default_settings() -> Result<UserSettings, ConfigGetError> {
-    let mut config = StackedConfig::with_defaults();
-    let mut layer = ConfigLayer::empty(ConfigSource::EnvBase);
-    if let Some(hostname) = hostname() {
-        layer.set_value("operation.hostname", hostname).unwrap();
+/// Checks that the settings a mount was started with name an author and can
+/// sign, and returns them with signing forced.
+///
+/// The daemon records what is written through the mount as commits. They
+/// carry the mounting user as committer, and every one of them is signed.
+pub(crate) fn daemon_settings(user: &UserSettings) -> Result<UserSettings, DaemonError> {
+    if user.user_name().is_empty() || user.user_email().is_empty() {
+        return Err(DaemonError::NoAuthor);
     }
-    if let Ok(user) = std::env::var("USER") {
-        layer.set_value("operation.username", user).unwrap();
-    }
+    let mut config = user.config().clone();
+    let mut layer = ConfigLayer::empty(ConfigSource::CommandArg);
+    layer.set_value("signing.behavior", "force").unwrap();
     config.add_layer(layer);
-    UserSettings::from_config_and_home_dir(config, std::env::var_os("HOME").map(Into::into))
+    let settings = user
+        .with_new_config(config)
+        .map_err(|err| DaemonError::Signing(err.to_string()))?;
+    let signer =
+        signer_from_settings(&settings).map_err(|err| DaemonError::Signing(err.to_string()))?;
+    if !signer.can_sign() {
+        return Err(DaemonError::NoSigning);
+    }
+    // Find out now, not at the first snapshot, whether the key is usable.
+    signer
+        .sign(b"garnet mount signing check\n", None)
+        .map_err(|err| DaemonError::Signing(garnet_api::wire::error_chain(&err)))?;
+    Ok(settings)
 }

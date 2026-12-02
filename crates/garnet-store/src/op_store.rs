@@ -25,7 +25,7 @@ use jj_lib::op_store::View;
 use jj_lib::op_store::ViewId;
 
 #[derive(Debug)]
-pub struct GarnetOpStore {
+pub struct S3OpStore {
     remote: Arc<Remote>,
     root_data: RootOperationData,
     root_operation_id: OperationId,
@@ -65,7 +65,7 @@ fn key(dir: &str, hex: &str) -> String {
     format!("ops/{dir}/{}/{}", &hex[..2], &hex[2..])
 }
 
-impl GarnetOpStore {
+impl S3OpStore {
     pub const NAME: &str = "garnet_op_store";
 
     pub fn new(remote: Arc<Remote>, root_data: RootOperationData) -> Self {
@@ -108,7 +108,7 @@ impl GarnetOpStore {
 }
 
 #[async_trait]
-impl OpStore for GarnetOpStore {
+impl OpStore for S3OpStore {
     fn name(&self) -> &str {
         Self::NAME
     }

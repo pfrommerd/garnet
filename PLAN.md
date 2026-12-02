@@ -17,9 +17,9 @@ a git remote for archival and restoration.
 |---|---|
 | Storage abstraction | `object_store` crate (`Arc<dyn ObjectStore>`); S3 in production, tempdir or in-memory in tests |
 | Object ids | SHA-256, using git's SHA-256 object format so ids match a SHA-256 git repository; stored in our own format |
-| Operation log | One log per workspace, stored remotely under the workspace id |
+| Operation log | Shared immutable operation graph with one head set per Garnet workspace ID |
 | Sharing between workspaces | Shared bookmarks in the store, exposed as a jj remote named `cloud`, with explicit fetch and push |
-| Same workspace on several clients | Serverless: clients poll and merge; overlapping edits become jj conflicts |
+| Same workspace on several clients | Each mount subscribes to changes in that workspace’s heads; no periodic head listings |
 | FUSE layer | jj-fuse callbacks adapted into a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
 | Git sync | `garnet git fetch|push` using libgit2 with a custom object database over the store |
 | CLI | Our own binary: `jj-cli` 0.47.1 ported into `garnet-cli` (Apache-2.0), with the `garnet` subcommands and store factories built in |
@@ -30,7 +30,8 @@ a git remote for archival and restoration.
 | State directory | `.gn` at the workspace root, not `.jj`; it holds the daemon socket, and `garnet-api` has the workspace loader that connects to it, on stock `jj-lib` |
 | Trunk log | `trunk/op_heads` at the top level of the store; there are no other shared logs |
 | Daemon socket | `<mount>/.gn/daemon.sock`, inside the mounted filesystem itself |
-| Daemon protocol | tarpc service defined in `garnet-api` (bincode frames over the Unix socket). The command line reaches the store only through it: `garnet-api` implements jj's `Backend`, `OpStore`, `OpHeadsStore` and `WorkingCopy` as clients of the daemon |
+| Daemon protocol | tarpc with length-delimited bincode frames over the Unix socket. The RPC clients implement jj’s store interfaces. |
+| Permissions | `.owner` files per directory, KDL, listing SSH signing keys with `read`, `write`, `create` and `own`. Each file grants or restricts relative to its parent. Checking is the job of store implementations that wrap the low-level stores; the object-store-backed stores do not check |
 
 ## Background findings
 
@@ -61,12 +62,14 @@ a git remote for archival and restoration.
 
 | Crate | Role |
 |---|---|
-| `garnet-store` | `Backend`, `OpStore`, `OpHeadsStore`, index sync, packs, cache, shared refs |
+| `garnet-repo` | Repository/workspace interfaces and generic jj `RepoLoader` adapter |
+| `garnet-store` | `S3Backend` and `S3OpStore` implement jj’s backend and operation store. Owns object formats, packs and mmap cache; provides ranged file reads to FUSE. |
+| `garnet-acl` | `.owner` file parsing and evaluation, signing keys and commit signatures. No I/O, no enforcement |
 | `garnet-git` | libgit2 object database over the store; fetch/import and push |
-| `garnet-fuse` | Filesystem core plus the `fractal-fuse` io_uring binding. The mount serves the checked-out tree read-only; write buffers and reconciliation are still planned |
-| `garnet-api` | The tarpc service between command line and daemon, its wire types, and the client side as jj-lib trait implementations (stores, working copy, workspace loader) |
-| `garnet-daemon` | Library and `garnet-daemon` binary: opens the workspace from the store, runs the filesystem through `garnet-fuse`, serves `garnet-api` on the socket |
-| `garnet-cli` | The `garnet` binary (forked `jj-cli`); loads workspaces through `garnet-api` |
+| `garnet-fuse` | Filesystem core plus the `fractal-fuse` io_uring binding. The core is a tree of inodes over the checked-out tree; written contents sit in sparse scratch files until a snapshot uploads them. Reconciling concurrent edits from several mounts is still planned |
+| `garnet-api` | tarpc service, serde wire types, and the client-side jj store and workspace implementations. |
+| `garnet-daemon` | Library: opens the workspace from the store, runs the filesystem through `garnet-fuse`, serves `garnet-api` on the socket |
+| `garnet-cli` | The `garnet` binary (forked `jj-cli`); `garnet mount` runs the daemon library, and other workspace commands connect through `garnet-api` |
 
 ### Store layout
 
@@ -81,6 +84,8 @@ a git remote for archival and restoration.
   graph/segments/<hash>               jj commit-graph index segments (immutable, shared)
   graph/ops/<op-id>                   per-operation index pointers
   workspaces/<ws-id>/op_heads/<op-id> operation heads for one workspace
+  workspaces/<ws-id>/info             rkyv display name and creation time (IDs use jj reverse hex)
+  workspace_names/<name>             name-to-ID lookup for live workspaces
   trunk/op_heads/<op-id>              trunk log maintained by imports; workspaces fork from it
   git/remotes/<name>                  git remote URLs, shared by all clients
   refs/bookmarks/<name>/<seq>         shared bookmarks (versioned, create-only writes)
@@ -125,18 +130,41 @@ of standalone copies are not implemented.
 
 ### Shared workspace semantics
 
-- Each mount daemon snapshots dirty state as a jj operation amending `@`, on a
-  debounce timer and on fsync.
-- Each daemon polls its workspace's `op_heads/`. On a foreign head it flushes,
-  loads at head (jj merges the operations), reconciles `@`, then updates
-  inodes and sends kernel invalidations for changed paths.
+- Each mount daemon snapshots dirty state as a jj operation amending `@`:
+  when the mount has been idle for two seconds (at the latest 30 seconds
+  after a change while writes keep coming), on fsync, and on shutdown.
+  Closing a file uploads nothing.
+- A daemon snapshot waits while a `garnet` command is under way (a
+  connection that has taken the working-copy lock and is still open), since
+  a command expects the working copy not to move between its snapshot and
+  its checkout. An fsync waits with it.
+- The daemon's snapshot commits keep the commit's author, carry the
+  mounting user as committer, and are signed with that user's key. A mount
+  does not start without `user.name`, `user.email` and a signing key that
+  works without prompting. Every commit written through a mount must be
+  signed: the daemon refuses an unsigned `write_commit`, and the command
+  line defaults to `signing.behavior = "force"`.
+- Each daemon subscribes to its workspace’s `op_heads/` and re-reads the head set on a notification or reconnect. Read-only mounts follow a superseding head; genuinely divergent heads are left for jj to reconcile.
 - Reconciling `@`: when two clients amended the same commit, do a three-way
   tree merge against the common predecessor, write one successor, abandon the
   other. This replaces jj's default outcome (a divergent change).
-- Guarantees: eventual convergence within the debounce plus poll interval;
-  non-overlapping edits merge cleanly; overlapping edits become jj conflicts
-  shown as markers; no cross-client POSIX locks; ignored paths are local to
-  each client; unflushed writes are lost on a crash.
+- A checkout (by a command, or when following another mount's head) leaves
+  alone the paths that have changes in no snapshot and counts them as
+  skipped, as jj does on disk; the next snapshot puts them on top of the
+  new tree. A changed file gets a new inode, so a file held open keeps
+  showing what it had.
+- Paths matched by `.gitignore` are local to each client: they live in
+  scratch files, are never snapshotted, and are gone after unmounting. The
+  rules are applied when a path is created or renamed and again, for paths
+  no snapshot has recorded, at each snapshot.
+- Writes that are in no snapshot are lost if the daemon crashes.
+- Not stored: hard links, extended attributes, ownership, and permission
+  bits other than a file's execute bit. Conflicted files are shown but
+  cannot be opened, moved or edited yet.
+- Planned guarantees for several writable mounts of one workspace: eventual
+  convergence after notifications are delivered; non-overlapping edits merge
+  cleanly; overlapping edits become jj conflicts shown as markers; no
+  cross-client POSIX locks.
 
 ### Trunk and workspace logs
 
@@ -157,8 +185,8 @@ of standalone copies are not implemented.
 - `jj-lib` hardcodes `.jj` in its default workspace loader and on-disk
   working copy. Garnet uses neither: `garnet-api` has the loader, which looks
   for `.gn/daemon.sock`, so `jj-lib` comes unmodified from crates.io.
-- Headless RPC/CLI integration tests use an ordinary directory. The daemon
-  binary requires a kernel mount and never falls back to a headless daemon.
+- Headless RPC/CLI integration tests use an ordinary directory. `garnet mount`
+  requires a kernel mount and never falls back to a headless daemon.
 
 ### Mount daemon
 
@@ -169,15 +197,18 @@ of standalone copies are not implemented.
 - Access: file mode 0600 plus an `SO_PEERCRED` check that the peer is the
   daemon's user.
 - Protocol: the tarpc service `garnet_api::Daemon`, as length-delimited
-  bincode frames. Requests on one connection are multiplexed and served
-  concurrently. `hello` checks the protocol version.
+  bincode frames. Views and operations use serde adapters over the stored
+  field representations; no rkyv envelopes cross the socket. Whole-file
+  RPCs are limited by the frame size. Requests are multiplexed; `hello`
+  checks the protocol version. Inside the daemon, FUSE obtains owning
+  slices of immutable file data via `garnet_repo::RawBackend`.
 - The command line has no direct access to the object store. `garnet-api`
   implements jj-lib's traits on top of the service, and its workspace loader
   assembles them into an ordinary jj `Workspace`:
 
   | jj-lib trait | Requests |
   |---|---|
-  | `Backend` | `read_file`, `write_file`, `read_symlink`, `write_symlink`, `read_tree`, `write_tree`, `read_commit`, `write_commit`, `commit_signing_data`, `backend_gc` |
+  | `Backend` | `read_file`, `read_symlink`, `read_tree`, `read_commit`, `write_file`, `write_symlink`, `write_tree`, `write_commit`, `commit_signing_data`, `backend_gc` |
   | `OpStore` | `read_view`, `write_view`, `read_operation`, `write_operation`, `resolve_operation_id_prefix`, `op_store_gc` |
   | `OpHeadsStore` | `get_op_heads`, `update_op_heads` |
   | `WorkingCopy` | `wc_state`, `wc_lock`, `wc_snapshot`, `wc_check_out`, `wc_reset`, `wc_rename_workspace`, `wc_finish`, `wc_unlock` |
@@ -191,9 +222,10 @@ of standalone copies are not implemented.
 - The lock belongs to the connection, so a crashed `garnet` process releases
   it when its socket closes. Everything but `wc_state` and `wc_lock` requires
   it.
-- Signing keys stay with the client: it asks for the bytes to sign
-  (`commit_signing_data`), signs them, and sends the signature with
-  `write_commit`.
+- A command signs the commits it writes itself: it asks for the bytes to
+  sign (`commit_signing_data`), signs them, and sends the signature with
+  `write_commit`, which the daemon requires. The daemon has the mounting
+  user's signing configuration too, for the snapshots it commits.
 - The commit index is not served over the socket. The daemon reports its
   local state directory in `hello`, and clients on the same machine read and
   extend jj's index files there directly.
@@ -217,6 +249,34 @@ of standalone copies are not implemented.
   helpers); full SSH config is not honoured.
 - An archive holds all commits reachable from bookmarks with ids and change
   ids intact. Operation logs and workspace state exist only in the store.
+
+### Permissions
+
+- A directory may hold a `.owner` file: a KDL list of SSH signing keys and
+  what each may do there. `read` and `write` cover existing entries, `create`
+  covers new ones, and `own` covers the `.owner` file itself.
+- A file states changes relative to its parent directory: `grant` and
+  `restrict` entries for a key or for `*` (everyone). An entry naming a key
+  wins over `*`, which wins over the parent. An empty file changes nothing,
+  and a tree with no `.owner` is unrestricted.
+
+  ```kdl
+  restrict * write create own
+  grant "ssh-ed25519 AAAAC3Nz..." write create own name=daniel
+  ```
+
+- `garnet-acl` parses the files, evaluates the access of a path, and
+  identifies the key behind a commit signature. It does no I/O.
+- Enforcement is not part of the object-store-backed stores
+  (`garnet-store`): they assume whoever holds the credentials may do
+  anything. A store implementation that wraps a low-level store is where
+  checks belong.
+- Planned: a daemon-like server that clients reach over the network instead
+  of the bucket. It holds the store credentials, authenticates clients by
+  their SSH key, refuses reads a key is not allowed, and accepts a commit
+  only if its signer holds `write`, `create` or `own` for every path it
+  changes, judged against the parent commit's `.owner` files. A key granted
+  `read` can read older commits too.
 
 ## Milestones
 
@@ -287,33 +347,39 @@ of standalone copies are not implemented.
 - [x] Adapt jj-fuse's read-only callbacks to upstream jj 0.47 and `fractal-fuse` 0.6
 - [x] Split the filesystem core from the `fractal-fuse` binding so it is testable without a kernel mount
 - [ ] `jj mount <url> <mountpoint> [--workspace <id>]`; create and print a workspace id when omitted
-- [ ] `jj unmount` and `jj garnet workspace list`
+- [ ] `jj garnet workspace list` (there is no unmount command: `garnet mount` runs in the foreground and unmounts when interrupted)
 - [x] Ranged reads through chunk manifests (regular-file sizes come from file IDs)
 - [x] File handles retain only a standalone mapping or a shard manifest
 - [ ] Serve files immediately while the commit-graph index downloads in the background
-- [ ] Tests: core-level tests on an in-memory store
+- [x] Tests: core-level tests on an in-memory store (`cargo test -p garnet-fuse`)
 - [x] Tests: read-only kernel mount in the sandbox (`cargo test -p garnet-daemon --test api -- --ignored`)
 - [ ] Benchmark: mount and recursive grep on the kernel import
 
 ### Phase 6: Writable mount
 
-- [ ] Per-open-file dirty-chunk buffers; upload on flush and fsync
-- [ ] `create`, `write`, `truncate`, `setattr` (mode, size), mtimes
-- [ ] `mkdir`, `unlink`, `rmdir`, `rename` (including exchange and no-replace), `symlink`
-- [ ] Debounced snapshots (idle timer, fsync, unmount) instead of one per syscall
-- [ ] Ignored paths routed to a local scratch overlay per `.gitignore`
-- [ ] Snapshot on clean shutdown; documented loss window on crash
-- [ ] Tests: write-path semantics, snapshot coalescing, ignored paths never reach the store
-- [ ] Tests: kernel-mount write tests in the sandbox
+- [x] Mutable inode tree in the filesystem core; a checkout updates it in place and keeps unsnapshotted changes
+- [x] Per-file sparse scratch files for written contents; untouched ranges read from the store; upload at snapshot time and on fsync, not on close
+- [x] `create`, `write`, `truncate`, `setattr` (mode, size), mtimes
+- [x] `mkdir`, `unlink`, `rmdir`, `rename` (including exchange and no-replace), `symlink`
+- [x] Snapshots write only changed files and directories; a moved directory is one tree entry
+- [x] Debounced snapshots (idle timer, fsync, unmount) committed by the daemon as signed amendments of `@`
+- [x] A mount requires an author and a signing key; unsigned commits are refused
+- [x] Ignored paths kept in local scratch files per `.gitignore` (not kept across unmounts)
+- [x] Snapshot on clean shutdown; writes in no snapshot are lost on a crash
+- [x] Tests: write-path semantics, ignored paths never reach the store, checkout keeps local changes (`cargo test -p garnet-fuse`)
+- [x] Tests: kernel-mount write tests in the sandbox (`cargo test -p garnet-daemon --test writes -- --ignored`, `cargo test -p garnet-cli --test cli -- --ignored`)
+- [ ] Reuse the unchanged shards of a large file instead of uploading it whole
+- [ ] Keep ignored paths across unmounts
+- [ ] Bound how long an fsync waits for a long-running command
 
 ### Phase 7: Shared workspace
 
-- [ ] Poll the workspace's `op_heads/` with idle backoff and a configurable interval
-- [ ] On a foreign head: flush, load at head, reconcile, diff, update inodes
+- [x] Subscribe to workspace head changes (memory, filesystem, or configured external S3 relay); no polling
+- [x] On a foreign head: update inodes in place, keeping unsnapshotted local changes on top (no merge yet: a path changed on both sides keeps the local version)
 - [ ] `@` reconciliation by three-way tree merge; single successor, no divergence
 - [ ] Conflicted trees materialised as conflict markers; resolution by editing the file
-- [ ] Kernel invalidation of changed entries and inodes via `FuseNotifier`
-- [ ] Follow `@` when another client runs `jj new` / `jj edit` / `jj describe`
+- [x] Kernel sees changed entries without `FuseNotifier`: lookups are revalidated and a changed file gets a new inode
+- [x] Follow a superseding `@` on another mount without running a command there
 - [ ] Tests: two filesystem cores on one in-memory store (disjoint files, disjoint hunks, overlapping lines, concurrent `jj new`)
 - [ ] Tests: two kernel mounts of one workspace in the sandbox
 - [ ] Tests: convergence under sustained concurrent writes
@@ -327,9 +393,11 @@ of standalone copies are not implemented.
 - [x] jj-lib `Backend`, `OpStore`, `OpHeadsStore` and workspace loader as daemon clients
 - [x] Connection-scoped working-copy lock
 - [x] Custom `WorkingCopy` that speaks the protocol: `check_out` swaps the root tree
-- [ ] `snapshot` flushes real file changes (needs the writable mount, Phase 6; today it returns the checked-out tree)
+- [x] `snapshot` flushes real file changes
 - [ ] Chunked or streamed file contents instead of one message per file
-- [ ] `garnet mount` / `garnet unmount` commands that start and stop the daemon
+- [x] `garnet mount` starts the daemon in the foreground and unmounts on Ctrl-C or SIGTERM
+- [x] Switch workspace and checkout without re-mounting; support prepared offline forks
+- [ ] Explicitly publish an offline fork
 - [x] Tests: `new`, `describe`, `squash`, `undo`, `op log` through the `garnet` binary against a daemon
 - [x] Tests: the same inside a kernel mount (`cargo test -p garnet-cli --test cli -- --ignored`)
 - [ ] Tests: `garnet git remote`, `fetch`, `fetch --trunk` and `push` through the binary inside a mount (the library round trips are already tested)
@@ -342,6 +410,12 @@ of standalone copies are not implemented.
 - [ ] Lazy ranged reads of commit-graph segments if the index download proves too slow
 - [ ] User documentation: setup, kernel requirements, semantics, costs
 
+### Phase 10: Permissions
+
+- [x] `garnet-acl`: `.owner` parsing with `grant` and `restrict`, evaluation of a path's access, SSH keys and commit signatures
+- [x] `garnet acl show [-r <rev>] [<path>]`, with tests headless and in a kernel mount
+- [ ] Network server that wraps a store and checks permissions (not started; design under Architecture)
+
 ## Open items
 
 None. Unverified assumptions are tracked as tasks: io_uring FUSE in the sandbox
@@ -349,7 +423,7 @@ None. Unverified assumptions are tracked as tasks: io_uring FUSE in the sandbox
 
 ## Risks and costs
 
-- Polling: about $0.40 per mount per day in S3 LIST requests at a 1 s interval, before backoff.
+- S3 live following requires an external notification relay. Head listing costs scale with notifications and reconnects, not idle time.
 - Operation log growth: each snapshot writes an operation, view, commit and trees.
 - Merge churn: two clients may both merge the same heads; converges once writes pause.
 - First mount downloads the commit-graph index (estimated 100-150 MB per million commits).

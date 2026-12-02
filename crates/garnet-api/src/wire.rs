@@ -24,7 +24,6 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::repo_path::RepoPathComponentBuf;
 use jj_lib::store::Store;
-use prost::Message as _;
 use serde::Deserialize;
 use serde::Serialize;
 use std::sync::Arc;
@@ -42,6 +41,8 @@ pub enum ApiError {
     ProtocolMismatch { daemon: u32, client: u32 },
     #[error("The working-copy lock is not held by this connection")]
     LockNotHeld,
+    #[error("The mounted workspace changed; reconnect and retry the command")]
+    WorkspaceChanged,
     #[error("Malformed request: {0}")]
     Malformed(String),
     #[error("{0}")]
@@ -175,7 +176,9 @@ impl Id {
 pub struct DaemonInfo {
     pub protocol_version: u32,
     pub daemon_version: String,
-    pub workspace_id: String,
+    pub workspace_id: garnet_repo::WorkspaceId,
+    pub workspace_name: String,
+    pub detached: bool,
     pub store_url: String,
     /// The daemon's local state directory. It holds the commit index, which
     /// clients on the same machine read and extend directly, and per-repo
@@ -435,27 +438,6 @@ pub fn path_from_wire(path: &str) -> ApiResult<RepoPathBuf> {
     RepoPathBuf::from_internal_string(path).map_err(ApiError::malformed)
 }
 
-pub fn view_to_wire(view: &op_store::View) -> serde_bytes::ByteBuf {
-    serde_bytes::ByteBuf::from(garnet_store::op_proto::view_to_proto(view).encode_to_vec())
-}
-
-pub fn view_from_wire(data: &[u8]) -> ApiResult<op_store::View> {
-    let proto = jj_lib::protos::simple_op_store::View::decode(data).map_err(ApiError::malformed)?;
-    garnet_store::op_proto::view_from_proto(proto).map_err(ApiError::malformed)
-}
-
-pub fn operation_to_wire(operation: &op_store::Operation) -> serde_bytes::ByteBuf {
-    serde_bytes::ByteBuf::from(
-        garnet_store::op_proto::operation_to_proto(operation).encode_to_vec(),
-    )
-}
-
-pub fn operation_from_wire(data: &[u8]) -> ApiResult<op_store::Operation> {
-    let proto =
-        jj_lib::protos::simple_op_store::Operation::decode(data).map_err(ApiError::malformed)?;
-    garnet_store::op_proto::operation_from_proto(proto).map_err(ApiError::malformed)
-}
-
 /// Milliseconds since the Unix epoch, for the `keep_newer` argument of gc.
 pub fn millis_since_epoch(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)
@@ -466,3 +448,19 @@ pub fn millis_since_epoch(time: std::time::SystemTime) -> u64 {
 pub fn time_from_millis(millis: u64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis)
 }
+
+/// Serde representations of jj objects for tarpc. The on-disk archive envelope
+/// and rkyv layout are not part of the wire protocol.
+#[serde_with::serde_as]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireView(
+    #[serde_as(as = "serde_with::TryFromInto<garnet_store::op_archive::StoredView>")]
+    pub  op_store::View,
+);
+
+#[serde_with::serde_as]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireOperation(
+    #[serde_as(as = "serde_with::TryFromInto<garnet_store::op_archive::StoredOperation>")]
+    pub  op_store::Operation,
+);

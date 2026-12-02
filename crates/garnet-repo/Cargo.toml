@@ -1,0 +1,14 @@
+[package]
+name = "garnet-repo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+jj-lib.workspace = true
+serde.workspace = true
+thiserror.workspace = true

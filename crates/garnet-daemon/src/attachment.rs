@@ -1,0 +1,532 @@
+//! A stable mount owns one replaceable repository/heads binding.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+
+use futures::StreamExt as _;
+use garnet_api::wire::{ApiError, ApiResult, DaemonInfo, Id};
+use garnet_repo::{HeadSubscription, Repository as _, WorkspaceHandle, WorkspaceInfo};
+use garnet_store::repository::{ObjectStoreRepository, WorkspaceLocation};
+use jj_lib::backend::CommitId;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::{OpStore, OperationId};
+use jj_lib::operation::Operation;
+use jj_lib::ref_name::WorkspaceName;
+use jj_lib::repo::{Repo as _, RepoLoader};
+use jj_lib::settings::UserSettings;
+use sha2::Digest as _;
+use tokio::sync::{Mutex, Notify, watch};
+
+use crate::server::Shared;
+use crate::working_copy::WorkingCopy;
+
+const INTERNAL: u64 = u64::MAX;
+const FOLLOW: u64 = u64::MAX - 1;
+
+pub(crate) struct Prepared {
+    pub raw: Arc<dyn garnet_repo::RawBackend>,
+    pub info: DaemonInfo,
+    pub loader: RepoLoader,
+    pub heads: WorkspaceHandle,
+    pub tree: MergedTree,
+    pub operation: OperationId,
+    pub subscription: Option<HeadSubscription>,
+}
+
+pub(crate) async fn prepare(
+    settings: &UserSettings,
+    mount: &Path,
+    state: &Path,
+    url: &str,
+    repository: Arc<ObjectStoreRepository>,
+    info: WorkspaceInfo,
+    existing_only: bool,
+    revision: Option<String>,
+) -> garnet_repo::Result<Prepared> {
+    let state = state.canonicalize()?;
+    let heads = repository.open_workspace(&info.id).await?;
+    let subscription = if revision.is_none() {
+        heads.subscribe().await?
+    } else {
+        None
+    };
+    if revision.is_none() && subscription.is_none() {
+        tracing::warn!(
+            workspace = %heads.id(),
+            "head notifications unavailable; this mount will not follow changes from other mounts"
+        );
+    }
+    let raw = repository.clone();
+    let loader = garnet_repo::repo_loader(
+        settings,
+        repository,
+        heads.clone(),
+        Some((WorkspaceName::DEFAULT, mount)),
+    )?;
+    let loader_for_task = loader.clone();
+    let workspace_name = info.name.clone();
+    let detached = revision.is_some();
+    let (tree, operation) = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async move {
+            let mut repo = if detached || existing_only {
+                let ids = loader_for_task.op_heads_store().get_op_heads().await?;
+                let op_store = loader_for_task.op_store();
+                let id = select_head(op_store.as_ref(), &ids)
+                    .await?
+                    .ok_or("Cannot switch while the workspace has divergent operation heads")?;
+                let op = Operation::new(
+                    op_store.clone(),
+                    id.clone(),
+                    op_store.read_operation(id).await?,
+                );
+                loader_for_task.load_at(&op).await?
+            } else {
+                loader_for_task
+                    .load_at_head(Some(WorkspaceName::DEFAULT))
+                    .await?
+            };
+            let commit = if let Some(revision) = revision {
+                let store = repo.store();
+                let id = CommitId::try_from_hex(&revision)
+                    .filter(|id| id.as_bytes().len() == store.commit_id_length())
+                    .ok_or("Expected a full commit ID")?;
+                if !repo.index().has_id(&id).await? {
+                    return Err("Commit is not in the requested workspace's history".into());
+                }
+                store.get_commit_async(&id).await?
+            } else {
+                if repo
+                    .view()
+                    .get_wc_commit_id(WorkspaceName::DEFAULT)
+                    .is_none()
+                {
+                    if existing_only {
+                        return Err(
+                            "The target workspace has no recorded working-copy commit".into()
+                        );
+                    }
+                    let mut tx = repo.start_transaction();
+                    tx.set_workspace_name(WorkspaceName::DEFAULT);
+                    tx.repo_mut()
+                        .check_out(
+                            WorkspaceName::DEFAULT.to_owned(),
+                            &repo.store().root_commit(),
+                        )
+                        .await?;
+                    repo = tx
+                        .commit(format!("create workspace {workspace_name}"))
+                        .await?;
+                }
+                repo.store()
+                    .get_commit_async(
+                        repo.view()
+                            .get_wc_commit_id(WorkspaceName::DEFAULT)
+                            .expect("workspace initialized"),
+                    )
+                    .await?
+            };
+            let tree = commit.tree();
+            // Fail preparation without touching the active mount if the
+            // destination checkout cannot even open its root tree.
+            tree.trees().await?;
+            Ok::<_, garnet_repo::Error>((tree, repo.op_id().clone()))
+        })
+    })
+    .await??;
+    let backend = loader.store().backend();
+    let info = DaemonInfo {
+        protocol_version: garnet_api::PROTOCOL_VERSION,
+        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+        workspace_id: *heads.id(),
+        workspace_name: info.name,
+        store_url: url.to_owned(),
+        state_dir: state,
+        detached,
+        commit_id_length: backend.commit_id_length(),
+        change_id_length: backend.change_id_length(),
+        root_commit_id: Id::of(backend.root_commit_id()),
+        root_change_id: Id::of(backend.root_change_id()),
+        empty_tree_id: Id::of(backend.empty_tree_id()),
+        root_operation_id: Id::of(loader.op_store().root_operation_id()),
+        concurrency: backend.concurrency(),
+    };
+    Ok(Prepared {
+        raw,
+        info,
+        loader,
+        heads,
+        tree,
+        operation,
+        subscription,
+    })
+}
+
+pub(crate) struct MountState {
+    pub active: RwLock<Arc<Shared>>,
+    serial: Mutex<()>,
+    /// The daemon's own snapshots take turns.
+    snapshots: Mutex<()>,
+    /// Whether something written through the mount may not be in a commit.
+    unrecorded: AtomicBool,
+    changed: Notify,
+    settings: UserSettings,
+    root: PathBuf,
+    mount: PathBuf,
+    live_url: String,
+    repository: Arc<ObjectStoreRepository>,
+}
+
+impl MountState {
+    pub fn new(
+        shared: Arc<Shared>,
+        settings: UserSettings,
+        root: PathBuf,
+        mount: PathBuf,
+        repository: Arc<ObjectStoreRepository>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            live_url: shared.info.store_url.clone(),
+            repository,
+            active: RwLock::new(shared),
+            serial: Mutex::new(()),
+            snapshots: Mutex::new(()),
+            unrecorded: AtomicBool::new(false),
+            changed: Notify::new(),
+            settings,
+            root,
+            mount,
+        })
+    }
+
+    pub fn current(&self, attachment: &Arc<Shared>) -> bool {
+        Arc::ptr_eq(attachment, &self.active.read().unwrap())
+    }
+
+    /// Records what was written through the mount as a signed amendment of
+    /// the working-copy commit. Does nothing when nothing was written.
+    pub async fn snapshot(self: &Arc<Self>) -> garnet_repo::Result<()> {
+        self.record(true).await
+    }
+
+    /// Snapshots as [`Self::snapshot`] does. A command that has snapshotted
+    /// expects the working copy to stay as it is until its own checkout, so
+    /// with `wait_for_commands` this waits until none is under way.
+    async fn record(self: &Arc<Self>, wait_for_commands: bool) -> garnet_repo::Result<()> {
+        // A task of its own, so that a caller that goes away (a cancelled
+        // request, say) does not abandon a snapshot half way.
+        let mount = self.clone();
+        tokio::spawn(async move { mount.record_now(wait_for_commands).await }).await?
+    }
+
+    async fn record_now(&self, wait_for_commands: bool) -> garnet_repo::Result<()> {
+        let shared = self.active.read().unwrap().clone();
+        if shared.info.detached {
+            return Ok(());
+        }
+        if shared.filesystem.is_dirty() {
+            self.unrecorded.store(true, Ordering::Release);
+        }
+        if !self.unrecorded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        {
+            let copy = &shared.working_copy;
+            let _lock = if wait_for_commands {
+                copy.guard_when_idle(crate::snapshot::SESSION).await
+            } else {
+                copy.guard(crate::snapshot::SWITCH_SESSION).await
+            };
+            let _turn = self.snapshots.lock().await;
+            let _requests = shared.access.read().await;
+            if !self.current(&shared) {
+                return Ok(());
+            }
+            crate::snapshot::commit(shared.clone()).await?;
+        }
+        self.unrecorded.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn state_path(&self, url: &str) -> PathBuf {
+        let digest = sha2::Sha256::digest(url.as_bytes());
+        self.root
+            .join("attachments")
+            .join(garnet_store::gitfmt::hex(&digest))
+    }
+
+    pub async fn switch(
+        self: &Arc<Self>,
+        old: &Arc<Shared>,
+        workspace: String,
+        store: Option<String>,
+        revision: Option<String>,
+    ) -> ApiResult<()> {
+        let _serial = self.serial.lock().await;
+        if !self.current(old) {
+            return Err(ApiError::WorkspaceChanged);
+        }
+        let (url, state, repository, info) = if let Some(url) = store {
+            let state = self.state_path(&url);
+            let repository =
+                Arc::new(ObjectStoreRepository::from_url(&url, &state).map_err(other)?);
+            let info = repository
+                .locate_workspace(&workspace)
+                .await
+                .map_err(other)?
+                .info()
+                .clone();
+            (url, state, repository, info)
+        } else {
+            match self
+                .repository
+                .locate_workspace(&workspace)
+                .await
+                .map_err(other)?
+            {
+                WorkspaceLocation::Live(info) => (
+                    self.live_url.clone(),
+                    self.root.join("repo"),
+                    self.repository.clone(),
+                    info,
+                ),
+                WorkspaceLocation::Local { info, objects } => {
+                    if !info.reachable {
+                        return Err(ApiError::Other(format!(
+                            "Local fork {} is not reachable",
+                            info.id
+                        )));
+                    }
+                    let url = url::Url::from_directory_path(&objects)
+                        .map_err(|_| ApiError::Other("Cannot form local fork store URL".into()))?
+                        .to_string();
+                    let state = objects.with_file_name("verify");
+                    (url, state, self.repository.clone(), info)
+                }
+            }
+        };
+        let prepared = prepare(
+            &self.settings,
+            &self.mount,
+            &state,
+            &url,
+            repository,
+            info,
+            true,
+            revision,
+        )
+        .await
+        .map_err(other)?;
+        // What was written to the old workspace stays with it. The command
+        // asking for the switch is itself under way, so do not wait for
+        // commands to finish.
+        self.record(false).await.map_err(other)?;
+        // Serialize with checkout/snapshot and briefly deny new work through
+        // the old connection. No old tree reads are needed to replace it.
+        let _lock = old.working_copy.guard(INTERNAL).await;
+        let _requests = old.access.write().await;
+        let tree = prepared.tree.clone();
+        let detached = prepared.info.detached;
+        let raw = prepared.raw.clone();
+        let (new, subscription) =
+            make_shared(prepared, old.filesystem.clone(), old.shutdown.clone());
+        {
+            let mut active = self.active.write().unwrap();
+            old.filesystem.replace_attachment(tree, raw, detached);
+            *active = new.clone();
+        }
+        self.changed.notify_waiters();
+        self.follow(&new, subscription);
+        Ok(())
+    }
+
+    pub async fn fork_local(&self, old: &Arc<Shared>, name: String) -> ApiResult<WorkspaceInfo> {
+        let _serial = self.serial.lock().await;
+        if !self.current(old) {
+            return Err(ApiError::WorkspaceChanged);
+        }
+        let base = {
+            let _lock = old.working_copy.guard(INTERNAL).await;
+            old.working_copy.current().1
+        };
+        garnet_store::offline::prepare_local_fork(
+            &self.settings,
+            &old.info.store_url,
+            old.info.workspace_id,
+            &base,
+            &self.root.join("offline"),
+            &name,
+        )
+        .await
+        .map_err(other)
+    }
+
+    pub async fn list(&self, active: &Arc<Shared>) -> ApiResult<Vec<WorkspaceInfo>> {
+        if !self.current(active) {
+            return Err(ApiError::WorkspaceChanged);
+        }
+        self.repository.list_workspaces().await.map_err(other)
+    }
+
+    pub fn follow(
+        self: &Arc<Self>,
+        attachment: &Arc<Shared>,
+        mut subscription: Option<HeadSubscription>,
+    ) {
+        if subscription.is_none() {
+            return;
+        }
+        let mount = Arc::downgrade(self);
+        let attached = Arc::downgrade(attachment);
+        let mut stopped = attachment.shutdown.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let (Some(mount), Some(attachment)) =
+                    (Weak::upgrade(&mount), Weak::upgrade(&attached))
+                else {
+                    break;
+                };
+                let changed = mount.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !mount.current(&attachment) || *stopped.borrow() {
+                    break;
+                }
+                if let Err(err) = refresh(&mount, &attachment).await {
+                    tracing::warn!(%err, "could not follow workspace heads");
+                }
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    _ = changed => break,
+                    event = subscription.as_mut().expect("watch stream").next() => {
+                        if event.is_none() {
+                            // Reconnect notification delivery, not a head polling loop.
+                            loop {
+                                tokio::select! {
+                                    _ = stopped.changed() => return,
+                                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                                }
+                                if !mount.current(&attachment) { return; }
+                                match attachment.heads.subscribe().await {
+                                    Ok(Some(new)) => { subscription = Some(new); break; }
+                                    Ok(None) => return,
+                                    Err(err) => tracing::warn!(%err, "could not reconnect workspace subscription"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn make_shared(
+    prepared: Prepared,
+    filesystem: Arc<garnet_fuse::Filesystem>,
+    shutdown: watch::Sender<bool>,
+) -> (Arc<Shared>, Option<HeadSubscription>) {
+    (
+        Arc::new(Shared {
+            info: prepared.info,
+            store: prepared.loader.store().clone(),
+            op_store: prepared.loader.op_store().clone(),
+            loader: prepared.loader,
+            heads: prepared.heads,
+            access: tokio::sync::RwLock::new(()),
+            filesystem,
+            working_copy: WorkingCopy::new(
+                WorkspaceName::DEFAULT.as_str().to_owned(),
+                prepared.operation,
+            ),
+            shutdown,
+        }),
+        prepared.subscription,
+    )
+}
+
+fn other(err: garnet_repo::Error) -> ApiError {
+    ApiError::Other(garnet_api::wire::error_chain(err.as_ref()))
+}
+
+async fn refresh(mount: &MountState, attachment: &Arc<Shared>) -> garnet_repo::Result<()> {
+    loop {
+        let (name, current) = {
+            let _lock = attachment.working_copy.guard(FOLLOW).await;
+            if !mount.current(attachment) {
+                return Ok(());
+            }
+            attachment.working_copy.current()
+        };
+        let Some((id, tree)) = read_follow_target(attachment, &name, &current).await? else {
+            return Ok(());
+        };
+        let _lock = attachment.working_copy.guard(FOLLOW).await;
+        if !mount.current(attachment) {
+            return Ok(());
+        }
+        if attachment.working_copy.current() != (name, current) {
+            // A local command finished while we read the target; don't undo its
+            // checkout based on a read from before it published.
+            continue;
+        }
+        // Files written here and not yet in a snapshot are kept; the next
+        // snapshot puts them on top of the new head.
+        crate::snapshot::check_out(attachment.filesystem.clone(), tree).await?;
+        attachment.working_copy.set_operation_id(id);
+        return Ok(());
+    }
+}
+
+async fn read_follow_target(
+    attachment: &Shared,
+    name: &str,
+    current: &OperationId,
+) -> garnet_repo::Result<Option<(OperationId, MergedTree)>> {
+    let ids = attachment.heads.get_op_heads().await?;
+    let selected = select_head(attachment.op_store.as_ref(), &ids).await?;
+    let Some(id) = selected.filter(|id| *id != current) else {
+        return Ok(None);
+    };
+    let op = Operation::new(
+        attachment.op_store.clone(),
+        id.clone(),
+        attachment.op_store.read_operation(id).await?,
+    );
+    if let Some(commit) = op.view().await?.get_wc_commit_id(WorkspaceName::new(name)) {
+        let tree = attachment.store.get_commit_async(commit).await?.tree();
+        Ok(Some((id.clone(), tree)))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn select_head<'a>(
+    ops: &dyn OpStore,
+    ids: &'a [OperationId],
+) -> garnet_repo::Result<Option<&'a OperationId>> {
+    let mut selected = None;
+    for id in ids {
+        // During add-before-delete, select the head that supersedes the old
+        // entries. Real divergence is left for jj's normal reconciliation.
+        let mut remaining: std::collections::HashSet<_> = ids.iter().cloned().collect();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![id.clone()];
+        while let Some(candidate) = stack.pop() {
+            if !visited.insert(candidate.clone()) {
+                continue;
+            }
+            remaining.remove(&candidate);
+            if remaining.is_empty() {
+                selected = Some(id);
+                break;
+            }
+            stack.extend(ops.read_operation(&candidate).await?.parents);
+        }
+        if selected.is_some() {
+            break;
+        }
+    }
+    Ok(selected)
+}

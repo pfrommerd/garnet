@@ -14,6 +14,7 @@
 
 mod abandon;
 mod absorb;
+mod acl;
 mod arrange;
 #[cfg(feature = "bench")]
 mod bench;
@@ -36,6 +37,7 @@ mod help;
 mod interdiff;
 mod log;
 mod metaedit;
+mod mount;
 mod new;
 mod next;
 mod operation;
@@ -58,6 +60,7 @@ mod undo;
 mod unsign;
 mod util;
 mod version;
+mod web;
 mod workspace;
 
 use std::fmt::Debug;
@@ -95,6 +98,8 @@ const STYLES: Styles = Styles::styled()
 enum Command {
     Abandon(abandon::AbandonArgs),
     Absorb(absorb::AbsorbArgs),
+    #[command(subcommand)]
+    Acl(acl::AclCommand),
     Arrange(arrange::ArrangeArgs),
     #[cfg(feature = "bench")]
     #[command(subcommand)]
@@ -126,6 +131,7 @@ enum Command {
     Interdiff(interdiff::InterdiffArgs),
     Log(log::LogArgs),
     Metaedit(metaedit::MetaeditArgs),
+    Mount(mount::MountArgs),
     New(new::NewArgs),
     Next(next::NextArgs),
     #[command(subcommand)]
@@ -152,6 +158,7 @@ enum Command {
     #[command(subcommand)]
     Util(util::UtilCommand),
     Version(version::VersionArgs),
+    Web(web::WebArgs),
     #[command(subcommand)]
     Workspace(workspace::WorkspaceCommand),
 }
@@ -166,6 +173,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
     match &subcommand {
         Command::Abandon(args) => abandon::cmd_abandon(ui, command_helper, args).await,
         Command::Absorb(args) => absorb::cmd_absorb(ui, command_helper, args).await,
+        Command::Acl(args) => acl::cmd_acl(ui, command_helper, args).await,
         #[cfg(feature = "bench")]
         Command::Bench(args) => bench::cmd_bench(ui, command_helper, args).await,
         Command::Bisect(args) => bisect::cmd_bisect(ui, command_helper, args).await,
@@ -188,6 +196,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Interdiff(args) => interdiff::cmd_interdiff(ui, command_helper, args).await,
         Command::Log(args) => log::cmd_log(ui, command_helper, args).await,
         Command::Metaedit(args) => metaedit::cmd_metaedit(ui, command_helper, args).await,
+        Command::Mount(args) => mount::cmd_mount(ui, command_helper, args),
         Command::New(args) => new::cmd_new(ui, command_helper, args).await,
         Command::Next(args) => next::cmd_next(ui, command_helper, args).await,
         Command::Operation(args) => operation::cmd_operation(ui, command_helper, args).await,
@@ -212,6 +221,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Unsign(args) => unsign::cmd_unsign(ui, command_helper, args).await,
         Command::Util(args) => util::cmd_util(ui, command_helper, args).await,
         Command::Version(args) => version::cmd_version(ui, command_helper, args).await,
+        Command::Web(args) => web::cmd_web(ui, command_helper, args),
         Command::Workspace(args) => workspace::cmd_workspace(ui, command_helper, args).await,
     }
 }

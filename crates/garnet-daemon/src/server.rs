@@ -22,7 +22,6 @@ use jj_lib::backend;
 use jj_lib::backend::Backend;
 use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::PrefixResolution;
-use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_store::OpStore;
 use jj_lib::signing::SignError;
 use jj_lib::store::Store;
@@ -30,6 +29,7 @@ use serde_bytes::ByteBuf;
 use tarpc::context::Context;
 use tokio::sync::watch;
 
+use crate::attachment::MountState;
 use crate::working_copy::WorkingCopy;
 
 /// State shared by every connection.
@@ -37,7 +37,10 @@ pub struct Shared {
     pub info: DaemonInfo,
     pub store: Arc<Store>,
     pub op_store: Arc<dyn OpStore>,
-    pub op_heads_store: Arc<dyn OpHeadsStore>,
+    /// Loads the repository for the snapshots the daemon commits itself.
+    pub loader: jj_lib::repo::RepoLoader,
+    pub heads: garnet_repo::WorkspaceHandle,
+    pub access: tokio::sync::RwLock<()>,
     pub filesystem: Arc<garnet_fuse::Filesystem>,
     pub working_copy: WorkingCopy,
     pub shutdown: watch::Sender<bool>,
@@ -47,17 +50,43 @@ pub struct Shared {
 #[derive(Clone)]
 pub struct Session {
     shared: Arc<Shared>,
+    mount: Arc<MountState>,
     id: u64,
 }
 
 impl Session {
-    pub fn new(shared: Arc<Shared>, id: u64) -> Self {
-        Self { shared, id }
+    pub fn new(mount: Arc<MountState>, id: u64) -> Self {
+        let shared = mount.active.read().unwrap().clone();
+        Self { mount, shared, id }
+    }
+
+    fn require_current(&self) -> ApiResult<()> {
+        if self.mount.current(&self.shared) {
+            Ok(())
+        } else {
+            Err(ApiError::WorkspaceChanged)
+        }
+    }
+
+    fn require_writable(&self) -> ApiResult<()> {
+        self.require_current()?;
+        if self.shared.info.detached {
+            return Err(ApiError::Unsupported(
+                "The mounted checkout is detached and read-only".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn write_guard(&self) -> ApiResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.shared.access.read().await;
+        self.require_writable()?;
+        Ok(guard)
     }
 
     /// Called when the connection closes.
     pub fn disconnected(&self) {
-        self.shared.working_copy.unlock(self.id);
+        self.shared.working_copy.disconnected(self.id);
     }
 
     fn backend(&self) -> &dyn Backend {
@@ -103,6 +132,7 @@ impl Daemon for Session {
     }
 
     async fn write_file(self, _: Context, path: String, contents: ByteBuf) -> ApiResult<Id> {
+        let _gate = self.write_guard().await?;
         let path = wire::path_from_wire(&path)?;
         let mut reader = Cursor::new(contents.into_vec());
         let id = self.backend().write_file(&path, &mut reader).await?;
@@ -115,6 +145,7 @@ impl Daemon for Session {
     }
 
     async fn write_symlink(self, _: Context, path: String, target: String) -> ApiResult<Id> {
+        let _gate = self.write_guard().await?;
         let path = wire::path_from_wire(&path)?;
         let id = self.backend().write_symlink(&path, &target).await?;
         Ok(Id::of(&id))
@@ -127,6 +158,7 @@ impl Daemon for Session {
     }
 
     async fn write_tree(self, _: Context, path: String, tree: WireTree) -> ApiResult<Id> {
+        let _gate = self.write_guard().await?;
         let path = wire::path_from_wire(&path)?;
         let tree = backend::Tree::try_from(tree)?;
         let id = self.backend().write_tree(&path, &tree).await?;
@@ -143,6 +175,11 @@ impl Daemon for Session {
         // the signer, so run the write with a signer that records its input
         // and refuses to sign. Nothing but objects the real write needs
         // anyway (the trees of a conflicted commit) is stored.
+        if commit.secure_sig.is_some() {
+            return Err(ApiError::Malformed(
+                "a commit to write must not carry a signature".into(),
+            ));
+        }
         let commit = backend::Commit::try_from(commit)?;
         let captured = Mutex::new(None);
         let mut capture = |data: &[u8]| {
@@ -168,40 +205,55 @@ impl Daemon for Session {
         commit: WireCommit,
         signature: Option<ByteBuf>,
     ) -> ApiResult<(Id, WireCommit)> {
+        let _gate = self.write_guard().await?;
+        if commit.secure_sig.is_some() {
+            return Err(ApiError::Malformed(
+                "a commit to write must not carry a signature".into(),
+            ));
+        }
         let commit = backend::Commit::try_from(commit)?;
-        let (id, stored) = match signature {
-            Some(signature) => {
-                let mut sign = |_data: &[u8]| Ok(signature.to_vec());
-                self.backend().write_commit(commit, Some(&mut sign)).await?
-            }
-            None => self.backend().write_commit(commit, None).await?,
+        // Every commit written through a mount is signed.
+        let Some(signature) = signature else {
+            return Err(ApiError::Unsupported(
+                "Commits must be signed: set signing.backend and signing.key, and leave \
+                 signing.behavior at \"force\""
+                    .to_owned(),
+            ));
         };
+        let mut sign = |_data: &[u8]| Ok(signature.to_vec());
+        let (id, stored) = self.backend().write_commit(commit, Some(&mut sign)).await?;
         Ok((Id::of(&id), WireCommit::from(&stored)))
     }
 
     async fn backend_gc(self, _: Context, heads: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         let heads: Vec<_> = heads.iter().map(Id::commit).collect();
         let keep_newer = wire::time_from_millis(keep_newer_millis);
         Ok(self.backend().gc(&heads, keep_newer).await?)
     }
 
-    async fn read_view(self, _: Context, id: Id) -> ApiResult<ByteBuf> {
+    async fn read_view(self, _: Context, id: Id) -> ApiResult<wire::WireView> {
         let view = self.shared.op_store.read_view(&id.view()).await?;
-        Ok(wire::view_to_wire(&view))
+        Ok(wire::WireView(view))
     }
 
-    async fn write_view(self, _: Context, view: ByteBuf) -> ApiResult<Id> {
-        let view = wire::view_from_wire(&view)?;
+    async fn write_view(self, _: Context, view: wire::WireView) -> ApiResult<Id> {
+        let _gate = self.write_guard().await?;
+        let view = view.0;
         Ok(Id::of(&self.shared.op_store.write_view(&view).await?))
     }
 
-    async fn read_operation(self, _: Context, id: Id) -> ApiResult<ByteBuf> {
+    async fn read_operation(self, _: Context, id: Id) -> ApiResult<wire::WireOperation> {
         let operation = self.shared.op_store.read_operation(&id.operation()).await?;
-        Ok(wire::operation_to_wire(&operation))
+        Ok(wire::WireOperation(operation))
     }
 
-    async fn write_operation(self, _: Context, operation: ByteBuf) -> ApiResult<Id> {
-        let operation = wire::operation_from_wire(&operation)?;
+    async fn write_operation(self, _: Context, operation: wire::WireOperation) -> ApiResult<Id> {
+        let _gate = self.write_guard().await?;
+        let operation = operation.0;
+        if operation.parents.is_empty() {
+            return Err(ApiError::Malformed("operation has no parents".into()));
+        }
         Ok(Id::of(
             &self.shared.op_store.write_operation(&operation).await?,
         ))
@@ -232,15 +284,19 @@ impl Daemon for Session {
         head_ids: Vec<Id>,
         keep_newer_millis: u64,
     ) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         let head_ids: Vec<_> = head_ids.iter().map(Id::operation).collect();
         let keep_newer = wire::time_from_millis(keep_newer_millis);
         Ok(self.shared.op_store.gc(&head_ids, keep_newer).await?)
     }
 
     async fn get_op_heads(self, _: Context) -> ApiResult<Vec<Id>> {
+        if self.shared.info.detached {
+            return Ok(vec![Id::of(&self.shared.working_copy.current().1)]);
+        }
         let heads = self
             .shared
-            .op_heads_store
+            .heads
             .get_op_heads()
             .await
             .map_err(ApiError::other)?;
@@ -248,46 +304,79 @@ impl Daemon for Session {
     }
 
     async fn update_op_heads(self, _: Context, old_ids: Vec<Id>, new_id: Id) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         let old_ids: Vec<_> = old_ids.iter().map(Id::operation).collect();
         self.shared
-            .op_heads_store
+            .heads
             .update_op_heads(&old_ids, &new_id.operation())
             .await
             .map_err(ApiError::other)
     }
 
     async fn wc_state(self, _: Context) -> ApiResult<WorkingCopyState> {
+        let _gate = self.shared.access.read().await;
+        self.require_current()?;
         Ok(self.working_copy_state())
     }
 
     async fn wc_lock(self, _: Context) -> ApiResult<WorkingCopyState> {
+        self.require_writable()?;
         self.shared.working_copy.lock(self.id).await;
+        if let Err(err) = self.require_writable() {
+            self.shared.working_copy.unlock(self.id);
+            return Err(err);
+        }
         Ok(self.working_copy_state())
     }
 
+    async fn list_workspaces(self, _: Context) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>> {
+        self.mount.list(&self.shared).await
+    }
+
+    async fn switch_workspace(
+        self,
+        _: Context,
+        id: String,
+        store: Option<String>,
+        revision: Option<String>,
+    ) -> ApiResult<()> {
+        self.mount.switch(&self.shared, id, store, revision).await
+    }
+
+    async fn fork_local(self, _: Context, id: String) -> ApiResult<garnet_repo::WorkspaceInfo> {
+        self.mount.fork_local(&self.shared, id).await
+    }
+
     async fn wc_snapshot(self, _: Context) -> ApiResult<TreeState> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.require_lock(self.id)?;
-        let tree = self.shared.filesystem.snapshot().await?;
+        let tree = crate::snapshot::tree(self.shared.filesystem.clone())
+            .await
+            .map_err(|err| ApiError::Other(wire::error_chain(err.as_ref())))?;
         Ok(TreeState::from(&tree))
     }
 
     async fn wc_check_out(self, _: Context, commit_id: Id) -> ApiResult<CheckoutCounts> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.require_lock(self.id)?;
         let commit = self
             .shared
             .store
             .get_commit_async(&commit_id.commit())
             .await?;
-        let counts = self.shared.filesystem.check_out(commit.tree()).await?;
+        let counts = crate::snapshot::check_out(self.shared.filesystem.clone(), commit.tree())
+            .await
+            .map_err(|err| ApiError::Other(wire::error_chain(err.as_ref())))?;
         Ok(CheckoutCounts {
             updated_files: counts.updated_files,
             added_files: counts.added_files,
             removed_files: counts.removed_files,
-            skipped_files: 0,
+            skipped_files: counts.skipped_files,
         })
     }
 
     async fn wc_reset(self, _: Context, commit_id: Id) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.require_lock(self.id)?;
         let commit = self
             .shared
@@ -299,12 +388,14 @@ impl Daemon for Session {
     }
 
     async fn wc_rename_workspace(self, _: Context, name: String) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.require_lock(self.id)?;
         self.shared.working_copy.set_workspace_name(name);
         Ok(())
     }
 
     async fn wc_finish(self, _: Context, operation_id: Id) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.require_lock(self.id)?;
         self.shared
             .working_copy
@@ -314,12 +405,15 @@ impl Daemon for Session {
     }
 
     async fn wc_unlock(self, _: Context) -> ApiResult<()> {
+        let _gate = self.write_guard().await?;
         self.shared.working_copy.unlock(self.id);
         Ok(())
     }
 
     async fn shutdown(self, _: Context) -> ApiResult<()> {
-        self.shared.filesystem.snapshot().await?;
+        let _gate = self.shared.access.read().await;
+        self.require_current()?;
+        // The daemon records what was written once the mount is gone.
         self.shared.shutdown.send_replace(true);
         Ok(())
     }

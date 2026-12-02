@@ -16,7 +16,7 @@ use garnet_git::GitBridge;
 use garnet_git::sync;
 use garnet_git::sync::GitSyncError;
 use garnet_git::sync::PushSelection;
-use garnet_store::GarnetBackend;
+use garnet_store::S3Backend;
 use garnet_store::local::WorkspaceChoice;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -106,7 +106,7 @@ impl GitRemote {
 fn bridge_for(repo: &Arc<ReadonlyRepo>, dir: &Path) -> GitBridge {
     let backend = repo
         .store()
-        .backend_impl::<GarnetBackend>()
+        .backend_impl::<S3Backend>()
         .expect("garnet backend");
     GitBridge::open(dir, backend.odb().clone()).unwrap()
 }

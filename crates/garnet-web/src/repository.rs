@@ -1,0 +1,451 @@
+//! Read-only repository queries using only jj's storage and graph APIs.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
+use jj_lib::backend::{
+    BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
+};
+use jj_lib::commit::Commit;
+use jj_lib::matchers::EverythingMatcher;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::{OpStoreError, OperationId, RefTarget};
+use jj_lib::operation::Operation;
+use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_lib::revset::ResolvedRevsetExpression;
+use jj_lib::store::Store;
+use jj_lib::tree::TreeMergeExt as _;
+use similar::TextDiff;
+use topcoat::router::error::{bad_request, internal_server_error, not_found};
+use url::form_urlencoded;
+
+pub(crate) type Result<T> = topcoat::Result<T>;
+
+pub(crate) struct Repository {
+    pub loader: RepoLoader,
+    pub workspace: Option<WorkspaceNameBuf>,
+}
+
+impl Repository {
+    pub async fn heads(&self) -> Result<Vec<OperationId>> {
+        let mut heads = self
+            .loader
+            .op_heads_store()
+            .get_op_heads()
+            .await
+            .map_err(read_error)?;
+        heads.sort_unstable();
+        heads.dedup();
+        Ok(heads)
+    }
+
+    pub async fn load(&self, op: &str) -> Result<Arc<ReadonlyRepo>> {
+        let store = self.loader.op_store();
+        let id = OperationId::try_from_hex(op)
+            .filter(|id| id.as_bytes().len() == store.root_operation_id().as_bytes().len())
+            .ok_or_else(not_found)?;
+        let data = store.read_operation(&id).await.map_err(|err| match err {
+            OpStoreError::ObjectNotFound { .. } => not_found().into(),
+            _ => read_error(err),
+        })?;
+        // Unlike load_at_head(), this never reconciles operation heads.
+        let operation = Operation::new(store.clone(), id, data);
+        let loader = self.loader.clone();
+        local_query(move || async move { loader.load_at(&operation).await.map_err(read_error) })
+            .await
+    }
+
+    pub async fn commit(&self, hex: &str) -> Result<Commit> {
+        let store = self.loader.store();
+        let id = CommitId::try_from_hex(hex)
+            .filter(|id| id.as_bytes().len() == store.commit_id_length())
+            .ok_or_else(not_found)?;
+        store.get_commit_async(&id).await.map_err(|err| match err {
+            BackendError::ObjectNotFound { .. } => not_found().into(),
+            _ => read_error(err),
+        })
+    }
+
+    pub fn revisions(&self, repo: &ReadonlyRepo) -> Vec<Revision> {
+        let mut revisions = Vec::new();
+        if let Some(workspace) = &self.workspace
+            && let Some(id) = repo.view().get_wc_commit_id(workspace)
+        {
+            revisions.push(Revision::new("@", "@ · Working copy", id, 0));
+        }
+        for (name, targets) in repo.view().bookmarks() {
+            let name = name.as_str();
+            let priority = if matches!(name, "main" | "master") {
+                1
+            } else {
+                3
+            };
+            add_bookmark(
+                &mut revisions,
+                format!("local:{name}"),
+                name.to_owned(),
+                targets.local_target,
+                priority,
+            );
+            for (remote, target) in targets.remote_refs {
+                let remote = remote.as_str();
+                let key: String = form_urlencoded::Serializer::new(String::from("remote:"))
+                    .append_pair("name", name)
+                    .append_pair("remote", remote)
+                    .finish();
+                add_bookmark(
+                    &mut revisions,
+                    key,
+                    format!("{name}@{remote}"),
+                    &target.target,
+                    priority + 1,
+                );
+            }
+        }
+        // Unbookmarked histories are still browseable; expose each visible head.
+        let known: BTreeSet<_> = revisions.iter().map(|rev| rev.id.clone()).collect();
+        let mut heads: Vec<_> = repo
+            .view()
+            .heads()
+            .iter()
+            .filter(|id| !known.contains(*id))
+            .collect();
+        heads.sort_unstable();
+        for id in heads {
+            let label = if id == repo.store().root_commit_id() {
+                "Empty repository".to_owned()
+            } else {
+                format!("Head {}", short(&id.hex()))
+            };
+            revisions.push(Revision::new(&format!("head:{}", id.hex()), &label, id, 6));
+        }
+        revisions.sort_by_key(|rev| rev.priority);
+        revisions
+    }
+}
+
+pub(crate) struct Revision {
+    pub key: String,
+    pub label: String,
+    pub id: CommitId,
+    priority: u8,
+}
+
+impl Revision {
+    fn new(key: &str, label: &str, id: &CommitId, priority: u8) -> Self {
+        Self {
+            key: key.to_owned(),
+            label: label.to_owned(),
+            id: id.clone(),
+            priority,
+        }
+    }
+}
+
+fn add_bookmark(
+    revisions: &mut Vec<Revision>,
+    key: String,
+    label: String,
+    target: &RefTarget,
+    priority: u8,
+) {
+    if let Some(Some(id)) = target.as_resolved() {
+        revisions.push(Revision::new(&key, &label, id, priority));
+    } else if !target.is_resolved() {
+        let ids: BTreeSet<_> = target.adds().flatten().collect();
+        for id in ids {
+            let hex = id.hex();
+            revisions.push(Revision::new(
+                &format!("conflict:{key}:{hex}"),
+                &format!("{label} · conflict ({})", short(&hex)),
+                id,
+                7,
+            ));
+        }
+    }
+}
+
+pub(crate) struct Entry {
+    pub path: RepoPathBuf,
+    pub name: String,
+    pub kind: &'static str,
+    pub directory: bool,
+}
+
+pub(crate) enum Content {
+    Directory(Vec<Entry>),
+    Text(String),
+    Symlink(String),
+    Submodule(String),
+    Unavailable(&'static str),
+}
+
+pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content> {
+    let tree = commit.tree();
+    let trees = tree.trees().await.map_err(read_error)?;
+    if let Some(dir) = trees.sub_tree_recursive(path).await.map_err(read_error)? {
+        let names: BTreeSet<_> = dir
+            .iter()
+            .flat_map(|tree| tree.entries_non_recursive().map(|entry| entry.name()))
+            .collect();
+        let mut entries = names
+            .into_iter()
+            .filter_map(|name| {
+                let value = dir.value(name);
+                let directory = value.is_tree();
+                let kind = match value.as_resolved() {
+                    Some(None) => return None,
+                    Some(Some(TreeValue::Tree(_))) => "Directory",
+                    Some(Some(TreeValue::File {
+                        executable: true, ..
+                    })) => "Executable",
+                    Some(Some(TreeValue::File { .. })) => "File",
+                    Some(Some(TreeValue::Symlink(_))) => "Symlink",
+                    Some(Some(TreeValue::GitSubmodule(_))) => "Submodule",
+                    None if directory => "Directory (conflict)",
+                    None => "Conflict",
+                };
+                Some(Entry {
+                    path: path.join(name),
+                    name: name.as_internal_str().to_owned(),
+                    kind,
+                    directory,
+                })
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| !entry.directory);
+        return Ok(Content::Directory(entries));
+    }
+    let value = tree.path_value(path).await.map_err(read_error)?;
+    match value.as_resolved() {
+        Some(Some(TreeValue::File { .. })) => Ok(
+            match preview(commit.store(), path, &value, 256 * 1024).await? {
+                Ok(text) => Content::Text(text),
+                Err(message) => Content::Unavailable(message),
+            },
+        ),
+        Some(Some(TreeValue::Symlink(id))) => Ok(Content::Symlink(
+            commit
+                .store()
+                .read_symlink(path, id)
+                .await
+                .map_err(read_error)?,
+        )),
+        Some(Some(TreeValue::GitSubmodule(id))) => Ok(Content::Submodule(id.hex())),
+        Some(None | Some(TreeValue::Tree(_))) => Err(not_found().into()),
+        None => Ok(Content::Unavailable(
+            "This path is conflicted in the selected revision.",
+        )),
+    }
+}
+
+async fn preview(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    value: &MergedTreeValue,
+    limit: u64,
+) -> Result<std::result::Result<String, &'static str>> {
+    match value.as_resolved() {
+        Some(Some(TreeValue::File { id, .. })) => {
+            let mut contents = Vec::new();
+            let reader = store.read_file(path, id).await.map_err(read_error)?;
+            reader
+                .take(limit + 1)
+                .read_to_end(&mut contents)
+                .await
+                .map_err(read_error)?;
+            if contents.len() as u64 > limit {
+                Ok(Err("File exceeds the preview size limit."))
+            } else if contents.contains(&0) {
+                Ok(Err("Binary file; no text preview available."))
+            } else {
+                Ok(String::from_utf8(contents)
+                    .map_err(|_| "Binary or non-UTF-8 file; no text preview available."))
+            }
+        }
+        Some(Some(TreeValue::Symlink(id))) => Ok(Ok(store
+            .read_symlink(path, id)
+            .await
+            .map_err(read_error)?)),
+        Some(Some(TreeValue::GitSubmodule(id))) => {
+            Ok(Ok(format!("Submodule commit {}\n", id.hex())))
+        }
+        Some(None) => Ok(Ok(String::new())),
+        Some(Some(TreeValue::Tree(_))) => Ok(Err("Directory; no text preview available.")),
+        None => Ok(Err("Conflicted path; no text preview available.")),
+    }
+}
+
+pub(crate) const HISTORY_LENGTH: usize = 50;
+
+pub(crate) async fn history(
+    repo: &Arc<ReadonlyRepo>,
+    from: &CommitId,
+    offset: usize,
+) -> Result<Vec<Commit>> {
+    let repo_for_query = repo.clone();
+    let from = from.clone();
+    let ids = local_query(move || async move {
+        if !repo_for_query
+            .index()
+            .has_id(&from)
+            .await
+            .map_err(read_error)?
+        {
+            return Err(not_found().into());
+        }
+        let revset = ResolvedRevsetExpression::commit(from)
+            .ancestors()
+            .evaluate(repo_for_query.as_ref())
+            .map_err(read_error)?;
+        revset
+            .stream()
+            .skip(offset)
+            .take(HISTORY_LENGTH + 1)
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(read_error)
+    })
+    .await?;
+    let mut commits = Vec::with_capacity(ids.len());
+    for id in ids {
+        commits.push(
+            repo.store()
+                .get_commit_async(&id)
+                .await
+                .map_err(read_error)?,
+        );
+    }
+    Ok(commits)
+}
+
+pub(crate) struct Change {
+    pub path: RepoPathBuf,
+    pub status: &'static str,
+}
+
+pub(crate) struct Changes {
+    pub files: Vec<Change>,
+    pub truncated: bool,
+    pub patch: Option<(RepoPathBuf, std::result::Result<String, &'static str>)>,
+}
+
+pub(crate) async fn changes(
+    commit: &Commit,
+    parent: Option<&Commit>,
+    selected: Option<&RepoPath>,
+) -> Result<Changes> {
+    const FILE_LIMIT: usize = 250;
+    let mut files = Vec::new();
+    let mut patch = None;
+    let mut truncated = false;
+    if let Some(parent) = parent {
+        let mut diff = parent.tree().diff(&commit.tree(), &EverythingMatcher);
+        while let Some(entry) = diff.next().await {
+            if files.len() == FILE_LIMIT {
+                truncated = true;
+                break;
+            }
+            let values = entry.values.map_err(read_error)?;
+            if selected.map_or(files.is_empty(), |path| path == entry.path.as_ref()) {
+                let path = entry.path.clone();
+                patch = Some((
+                    path,
+                    unified_diff(commit.store(), &entry.path, &values.before, &values.after)
+                        .await?,
+                ));
+            }
+            let status = if !values.before.is_resolved() || !values.after.is_resolved() {
+                "Conflict"
+            } else if values.before.is_absent() {
+                "Added"
+            } else if values.after.is_absent() {
+                "Deleted"
+            } else {
+                "Modified"
+            };
+            files.push(Change {
+                path: entry.path,
+                status,
+            });
+        }
+    }
+    if selected.is_some() && patch.is_none() {
+        return Err(not_found().into());
+    }
+    Ok(Changes {
+        files,
+        truncated,
+        patch,
+    })
+}
+
+async fn unified_diff(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    before: &MergedTreeValue,
+    after: &MergedTreeValue,
+) -> Result<std::result::Result<String, &'static str>> {
+    let before = preview(store, path, before, 64 * 1024).await?;
+    let after = preview(store, path, after, 64 * 1024).await?;
+    match (before, after) {
+        (Ok(before), Ok(after)) if before == after => {
+            Ok(Err("File metadata changed; no text changes."))
+        }
+        (Ok(before), Ok(after)) => {
+            let diff = TextDiff::configure()
+                .deadline(Instant::now() + Duration::from_millis(75))
+                .diff_lines(&before, &after);
+            let patch = diff.unified_diff().to_string();
+            if patch.lines().count() > 4000 {
+                Ok(Err("Patch exceeds the preview size limit."))
+            } else {
+                Ok(Ok(patch))
+            }
+        }
+        (Err(message), _) | (_, Err(message)) => Ok(Err(message)),
+    }
+}
+
+pub(crate) fn parse_path(path: String) -> Result<RepoPathBuf> {
+    if path.contains('\0') || path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(bad_request("Invalid repository path").into());
+    }
+    RepoPathBuf::from_internal_string(path)
+        .map_err(|_| bad_request("Invalid repository path").into())
+}
+
+pub(crate) fn short(hex: &str) -> &str {
+    hex.get(..12).unwrap_or(hex)
+}
+
+pub(crate) fn date(timestamp: Timestamp, format: &str) -> String {
+    // Guard the offset before jj-lib converts the stored number of minutes.
+    if !(-1439..=1439).contains(&timestamp.tz_offset) {
+        return "Unknown date".to_owned();
+    }
+    timestamp
+        .to_zoned()
+        .map(|t| t.strftime(format).to_string())
+        .unwrap_or_else(|_| "Unknown date".to_owned())
+}
+
+fn read_error(error: impl std::error::Error + Send + Sync + 'static) -> topcoat::Error {
+    tracing::debug!(%error, "repository read failed");
+    internal_server_error(std::io::Error::other("Could not read the repository")).into()
+}
+
+// jj's index load and revset stream are !Send. Construct and drive each on the
+// same worker thread while Topcoat's request task awaits the result.
+async fn local_query<T: Send + 'static, F: Future<Output = Result<T>>>(
+    query: impl FnOnce() -> F + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(query()))
+        .await
+        .map_err(read_error)?
+}

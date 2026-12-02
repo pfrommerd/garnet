@@ -23,11 +23,11 @@ use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use rand::Rng as _;
 use thiserror::Error;
 
-use crate::backend::GarnetBackend;
+use crate::backend::S3Backend;
 use crate::op_heads::GarnetOpHeadsStore;
 use crate::op_heads::TRUNK_LOG;
 use crate::op_heads::workspace_log;
-use crate::op_store::GarnetOpStore;
+use crate::op_store::S3OpStore;
 use crate::remote::Remote;
 
 /// File in each store directory that holds the store URL.
@@ -77,15 +77,13 @@ fn open_remote(dir: &Path) -> Result<Arc<Remote>, BackendLoadError> {
 pub fn store_factories() -> StoreFactories {
     let mut factories = StoreFactories::empty();
     factories.add_backend(
-        GarnetBackend::NAME,
-        Box::new(|_settings, store_path| {
-            Ok(Box::new(GarnetBackend::new(open_remote(store_path)?)))
-        }),
+        S3Backend::NAME,
+        Box::new(|_settings, store_path| Ok(Box::new(S3Backend::new(open_remote(store_path)?)))),
     );
     factories.add_op_store(
-        GarnetOpStore::NAME,
+        S3OpStore::NAME,
         Box::new(|_settings, store_path, root_data| {
-            Ok(Box::new(GarnetOpStore::new(
+            Ok(Box::new(S3OpStore::new(
                 open_remote(store_path)?,
                 root_data,
             )))
@@ -136,8 +134,8 @@ pub fn write_repo_dir(repo_dir: &Path, url: &str, log: &str) -> Result<(), Local
     let write = |path: PathBuf, contents: &str| fs::write(&path, contents).map_err(io_at(&path));
     fs::create_dir_all(repo_dir).map_err(io_at(repo_dir))?;
     let stores = [
-        ("store", GarnetBackend::NAME),
-        ("op_store", GarnetOpStore::NAME),
+        ("store", S3Backend::NAME),
+        ("op_store", S3OpStore::NAME),
         ("op_heads", GarnetOpHeadsStore::NAME),
         ("index", DefaultIndexStore::NAME),
         ("submodule_store", DefaultSubmoduleStore::NAME),
@@ -198,7 +196,7 @@ pub async fn ensure_workspace_log(
     let trunk = GarnetOpHeadsStore::new(remote.clone(), TRUNK_LOG);
     let mut fork_points = trunk.stored_heads().await.map_err(other)?;
     if fork_points.is_empty() {
-        fork_points.push(GarnetOpStore::root_operation_id_value());
+        fork_points.push(S3OpStore::root_operation_id_value());
     }
     for op_id in &fork_points {
         heads.add_head(op_id).await.map_err(other)?;

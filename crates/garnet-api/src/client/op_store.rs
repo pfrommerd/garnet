@@ -18,10 +18,6 @@ use crate::client::Connection;
 use crate::wire::Id;
 use crate::wire::PrefixMatch;
 use crate::wire::millis_since_epoch;
-use crate::wire::operation_from_wire;
-use crate::wire::operation_to_wire;
-use crate::wire::view_from_wire;
-use crate::wire::view_to_wire;
 
 /// Operation store whose operations and views are kept by a mount daemon.
 #[derive(Debug)]
@@ -55,11 +51,11 @@ impl OpStore for DaemonOpStore {
             .conn
             .call(move |client, ctx| async move { client.read_view(ctx, id).await })
             .await?;
-        Ok(view_from_wire(&data)?)
+        Ok(data.0)
     }
 
     async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId> {
-        let data = view_to_wire(contents);
+        let data = crate::wire::WireView(contents.clone());
         let id = self
             .conn
             .call(move |client, ctx| async move { client.write_view(ctx, data).await })
@@ -73,11 +69,11 @@ impl OpStore for DaemonOpStore {
             .conn
             .call(move |client, ctx| async move { client.read_operation(ctx, id).await })
             .await?;
-        Ok(operation_from_wire(&data)?)
+        Ok(data.0)
     }
 
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
-        let data = operation_to_wire(contents);
+        let data = crate::wire::WireOperation(contents.clone());
         let id = self
             .conn
             .call(move |client, ctx| async move { client.write_operation(ctx, data).await })

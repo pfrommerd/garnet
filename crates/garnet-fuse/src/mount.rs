@@ -1,37 +1,33 @@
-//! Read-only FUSE adapter. The lookup/forget and read/readdir callbacks are
-//! adapted from Ralith/jj-fuse (228b1b01); see `licenses/jj-fuse`.
+//! FUSE adapter: translates kernel requests into [`Filesystem`] operations
+//! and adds the mount's virtual `.gn` directory. Started from the callbacks
+//! of Ralith/jj-fuse (228b1b01); see `licenses/jj-fuse`.
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fractal_fuse::abi::FUSE_ROOT_ID;
 use fractal_fuse::{
-    DirectoryEntry, DirectoryEntryPlus, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, FileAttr,
-    FileHandleId, FileType, FsResult, InodeId, MountOptions, ReplyAttr, ReplyEntry, ReplyInit,
-    ReplyOpen, ReplyReadlink, Request, Session, SessionShutdownHandle, Timestamp,
+    DirectoryEntry, DirectoryEntryPlus, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, EPERM, FileAttr,
+    FileHandleId, FileType, FsResult, InodeId, MountOptions, ReplyAttr, ReplyCreate, ReplyEntry,
+    ReplyInit, ReplyOpen, ReplyReadlink, ReplyStatfs, Request, Session, SessionShutdownHandle,
+    SetAttrTime, Timestamp,
 };
-use garnet_store::{GarnetBackend, odb::BlobReader};
-use jj_lib::backend::{FileId, MergedTreeValue, MergedTreeValueExt as _, SymlinkId, TreeValue};
-use jj_lib::merged_tree::{MergedTree, all_merged_tree_entries};
-use jj_lib::object_id::ObjectId as _;
-use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponent};
-use jj_lib::tree::ToTreeMergeExt as _;
 use tokio::runtime::Handle;
-use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 
-use crate::Filesystem;
+use crate::{Attr, Filesystem, NodeKind, SetAttr};
 
 const ROOT: InodeId = InodeId(FUSE_ROOT_ID);
 const DOT: InodeId = InodeId(2);
 const SOCKET: InodeId = InodeId(3);
-// Lookups revalidate against the current checkout. File inodes are immutable,
-// so the kernel may still cache their pages across opens.
+// Lookups revalidate against the current checkout. A checkout gives a changed
+// file a new inode and nothing but the kernel's own writes changes an
+// existing one, so the kernel may keep an inode's pages across opens.
 const TTL: Duration = Duration::ZERO;
 
 pub struct Mount {
@@ -65,8 +61,6 @@ impl Mount {
             dot_name,
             socket_name,
             socket_exists: AtomicBool::new(false),
-            inodes: Mutex::new(Inodes::default()),
-            handles: Mutex::new(Handles::default()),
             // SAFETY: These libc functions have no preconditions.
             uid: unsafe { libc::geteuid() },
             gid: unsafe { libc::getegid() },
@@ -75,10 +69,11 @@ impl Mount {
             let result = session.run(fs);
             // fractal-fuse attempts a normal unmount. An open fd (including
             // an active RPC connection) or a shell's cwd can make it busy.
-            // Detach only if the mount is still there and disconnected.
-            if std::fs::metadata(&mount_path)
-                .is_err_and(|err| err.raw_os_error() == Some(libc::ENOTCONN))
-            {
+            // Detach it then. Whether it is still there is read from the
+            // mount table: asking the mount itself gives a different error
+            // depending on how far the kernel has got with tearing the
+            // connection down.
+            if is_mounted(&mount_path) {
                 let status = std::process::Command::new("fusermount3")
                     .args(["-uz", "--"])
                     .arg(&mount_path)
@@ -108,86 +103,44 @@ impl Mount {
     }
 }
 
+/// Whether something is mounted at `path`, which must be canonical.
+fn is_mounted(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(mounts) = std::fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    mounts.split(|byte| *byte == b'\n').any(|line| {
+        // The fifth field is the mount point, with space, tab, newline and
+        // backslash written as octal escapes.
+        let Some(field) = line.split(|byte| *byte == b' ').nth(4) else {
+            return false;
+        };
+        let mut point = Vec::with_capacity(field.len());
+        let mut rest = field;
+        while let Some((&byte, tail)) = rest.split_first() {
+            let escape = (byte == b'\\' && tail.len() >= 3)
+                .then(|| std::str::from_utf8(&tail[..3]).ok())
+                .flatten()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+            match escape {
+                Some(decoded) => {
+                    point.push(decoded);
+                    rest = &tail[3..];
+                }
+                None => {
+                    point.push(byte);
+                    rest = tail;
+                }
+            }
+        }
+        point == path.as_os_str().as_bytes()
+    })
+}
+
 impl Drop for Mount {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Node {
-    path: RepoPathBuf,
-    kind: Kind,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum Kind {
-    Directory,
-    File { id: FileId, executable: bool },
-    Symlink(SymlinkId),
-    Unsupported,
-}
-
-impl Kind {
-    fn from_value(value: &MergedTreeValue) -> Option<Self> {
-        if value.is_tree() {
-            return Some(Self::Directory);
-        }
-        match value.as_resolved() {
-            Some(Some(TreeValue::File { id, executable, .. })) => Some(Self::File {
-                id: id.clone(),
-                executable: *executable,
-            }),
-            Some(Some(TreeValue::Symlink(id))) => Some(Self::Symlink(id.clone())),
-            Some(None) => None,
-            _ => Some(Self::Unsupported),
-        }
-    }
-
-    fn file_type(&self) -> FileType {
-        match self {
-            Self::Directory => FileType::Directory,
-            Self::Symlink(_) => FileType::Symlink,
-            Self::File { .. } | Self::Unsupported => FileType::RegularFile,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Inodes {
-    next: u64,
-    by_node: HashMap<Node, InodeId>,
-    by_id: HashMap<InodeId, (Node, u64)>,
-}
-
-impl Inodes {
-    fn lookup(&mut self, node: Node) -> InodeId {
-        if let Some(&id) = self.by_node.get(&node) {
-            self.by_id.get_mut(&id).unwrap().1 += 1;
-            return id;
-        }
-        self.next += 1;
-        let id = InodeId(SOCKET.0 + self.next);
-        self.by_node.insert(node.clone(), id);
-        self.by_id.insert(id, (node, 1));
-        id
-    }
-
-    fn forget(&mut self, id: InodeId, count: u64) {
-        if let Some((_, refs)) = self.by_id.get_mut(&id) {
-            *refs = refs.saturating_sub(count);
-            if *refs == 0 {
-                let (node, _) = self.by_id.remove(&id).unwrap();
-                self.by_node.remove(&node);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct Handles {
-    next: u64,
-    files: HashMap<u64, Arc<OnceCell<BlobReader>>>,
 }
 
 struct Binding {
@@ -197,42 +150,53 @@ struct Binding {
     dot_name: &'static str,
     socket_name: &'static str,
     socket_exists: AtomicBool,
-    inodes: Mutex<Inodes>,
-    handles: Mutex<Handles>,
     uid: u32,
     gid: u32,
 }
 
-fn io_error(err: impl std::fmt::Display) -> i32 {
-    tracing::warn!(%err, "FUSE backing store request failed");
-    EIO
+fn file_type(kind: NodeKind) -> FileType {
+    match kind {
+        NodeKind::Directory => FileType::Directory,
+        NodeKind::File => FileType::RegularFile,
+        NodeKind::Symlink => FileType::Symlink,
+    }
+}
+
+fn name_of(name: &OsStr) -> FsResult<String> {
+    name.to_str().map(str::to_owned).ok_or(EINVAL)
 }
 
 impl Binding {
-    fn node(&self, id: InodeId) -> FsResult<Node> {
-        if id == ROOT {
-            return Ok(Node {
-                path: RepoPathBuf::root(),
-                kind: Kind::Directory,
-            });
-        }
-        self.inodes
-            .lock()
-            .unwrap()
-            .by_id
-            .get(&id)
-            .map(|(node, _)| node.clone())
-            .ok_or(ENOENT)
+    /// Runs a filesystem operation on the Tokio runtime.
+    async fn run<T, F>(&self, operation: impl FnOnce(Arc<Filesystem>) -> F) -> FsResult<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = FsResult<T>> + Send + 'static,
+    {
+        self.runtime
+            .spawn(operation(self.filesystem.clone()))
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, "mount operation did not finish");
+                EIO
+            })?
     }
 
-    fn attr(&self, kind: FileType, ino: InodeId, perm: u32, size: u64) -> FileAttr {
+    fn raw_attr(
+        &self,
+        kind: FileType,
+        ino: u64,
+        perm: u32,
+        size: u64,
+        mtime: Timestamp,
+    ) -> FileAttr {
         FileAttr {
-            ino: ino.0,
+            ino,
             size,
             blocks: size.div_ceil(512),
-            atime: Timestamp::default(),
-            mtime: Timestamp::default(),
-            ctime: Timestamp::default(),
+            atime: mtime,
+            mtime,
+            ctime: mtime,
             mode: kind.to_mode() | perm,
             nlink: if kind == FileType::Directory { 2 } else { 1 },
             uid: self.uid,
@@ -242,121 +206,36 @@ impl Binding {
         }
     }
 
+    fn attr(&self, attr: Attr) -> FileAttr {
+        self.raw_attr(
+            file_type(attr.kind),
+            attr.ino,
+            attr.perm,
+            attr.size,
+            attr.mtime.into(),
+        )
+    }
+
     fn dot_attr(&self) -> FileAttr {
-        self.attr(FileType::Directory, DOT, 0o700, 0)
+        self.raw_attr(FileType::Directory, DOT.0, 0o700, 0, Timestamp::default())
     }
 
     fn socket_attr(&self) -> FileAttr {
-        self.attr(FileType::Socket, SOCKET, 0o600, 0)
+        self.raw_attr(FileType::Socket, SOCKET.0, 0o600, 0, Timestamp::default())
     }
 
-    async fn symlink(&self, path: RepoPathBuf, id: SymlinkId) -> FsResult<String> {
-        let tree = self.filesystem.visible_tree();
-        self.runtime
-            .spawn(async move {
-                tree.store()
-                    .read_symlink(&path, &id)
-                    .await
-                    .map_err(io_error)
-            })
-            .await
-            .map_err(io_error)?
+    fn is_virtual(&self, inode: InodeId) -> bool {
+        inode == DOT || inode == SOCKET
     }
 
-    async fn node_attr(&self, node: &Node, ino: InodeId) -> FsResult<FileAttr> {
-        let (perm, size) = match &node.kind {
-            Kind::Directory => (0o555, 0),
-            Kind::File { id, executable } => {
-                let (_, size) = garnet_store::gitfmt::split_file_id(id).map_err(io_error)?;
-                (if *executable { 0o555 } else { 0o444 }, size)
-            }
-            Kind::Symlink(id) => (
-                0o777,
-                self.symlink(node.path.clone(), id.clone()).await?.len() as u64,
-            ),
-            Kind::Unsupported => (0, 0),
-        };
-        Ok(self.attr(node.kind.file_type(), ino, perm, size))
-    }
-
-    /// Walks a resolved checkout using borrowed records. Conflicted trees
-    /// still use jj's merged-tree logic.
-    async fn mapped_directory(
-        tree: &MergedTree,
-        path: &RepoPath,
-    ) -> FsResult<Option<garnet_store::content_archive::MappedTree>> {
-        let Some(root) = tree.tree_ids().as_resolved() else {
-            return Ok(None);
-        };
-        let Some(backend) = tree.store().backend().downcast_ref::<GarnetBackend>() else {
-            return Ok(None);
-        };
-        let mut oid: garnet_store::gitfmt::Oid = root.as_bytes().try_into().map_err(|_| EIO)?;
-        for component in path.components() {
-            let dir = backend
-                .odb()
-                .tree_archive(&oid)
-                .await
-                .map_err(io_error)?
-                .ok_or(EIO)?;
-            let entry = dir
-                .archive()
-                .lookup(component.as_internal_str().as_bytes())
-                .ok_or(ENOENT)?;
-            if entry.mode.to_native() != garnet_store::gitfmt::MODE_TREE {
-                return Err(ENOTDIR);
-            }
-            oid = entry.oid;
-        }
-        backend
-            .odb()
-            .tree_archive(&oid)
-            .await
-            .map_err(io_error)?
-            .map(Some)
-            .ok_or(EIO)
-    }
-
-    async fn list(tree: MergedTree, path: RepoPathBuf) -> FsResult<Vec<(Vec<u8>, FileType)>> {
-        if let Some(directory) = Self::mapped_directory(&tree, &path).await? {
-            return Ok(directory
-                .archive()
-                .entries
-                .iter()
-                .map(|entry| {
-                    use garnet_store::gitfmt::{MODE_SYMLINK, MODE_TREE};
-                    let kind = match entry.mode.to_native() {
-                        MODE_TREE => FileType::Directory,
-                        MODE_SYMLINK => FileType::Symlink,
-                        _ => FileType::RegularFile,
-                    };
-                    (entry.name.to_vec(), kind)
-                })
-                .collect());
-        }
-        let trees = if path.as_ref() == RepoPath::root() {
-            tree.trees().await.map_err(io_error)?
+    /// Refuses to create, remove or rename the virtual entries or anything
+    /// inside the virtual directory.
+    fn tracked(&self, parent: InodeId, name: &OsStr) -> FsResult<()> {
+        if parent == DOT || parent == SOCKET || (parent == ROOT && name == self.dot_name) {
+            Err(EPERM)
         } else {
-            tree.path_value(&path)
-                .await
-                .map_err(io_error)?
-                .to_tree_merge(tree.store(), &path)
-                .await
-                .map_err(io_error)?
-                .ok_or(ENOENT)?
-        };
-        let same_change = tree.store().merge_options().same_change;
-        Ok(all_merged_tree_entries(&trees)
-            .filter_map(|(name, values)| {
-                let value = if let Some(resolved) = values.resolve_trivial(same_change) {
-                    jj_lib::merge::Merge::resolved(resolved.cloned())
-                } else {
-                    values.map(|term| term.cloned())
-                };
-                let kind = Kind::from_value(&value)?;
-                Some((name.as_internal_str().as_bytes().to_vec(), kind.file_type()))
-            })
-            .collect())
+            Ok(())
+        }
     }
 }
 
@@ -365,14 +244,6 @@ fn entry(attr: FileAttr) -> ReplyEntry {
         ttl: TTL,
         attr,
         generation: 0,
-    }
-}
-
-fn open_reply(fh: u64, flags: u32) -> ReplyOpen {
-    ReplyOpen {
-        fh: FileHandleId(fh),
-        flags,
-        backing_id: 0,
     }
 }
 
@@ -395,42 +266,17 @@ impl fractal_fuse::Filesystem for Binding {
         if parent == ROOT && name == self.dot_name {
             return Ok(entry(self.dot_attr()));
         }
-        let parent = self.node(parent)?;
-        if parent.kind != Kind::Directory {
-            return Err(ENOTDIR);
-        }
-        let name = RepoPathComponent::new(name.to_str().ok_or(ENOENT)?).map_err(|_| ENOENT)?;
-        let path = parent.path.join(name);
-        let tree = self.filesystem.visible_tree();
-        let node = self
-            .runtime
-            .spawn(async move {
-                if let Some(directory) =
-                    Self::mapped_directory(&tree, path.parent().expect("non-root lookup")).await?
-                {
-                    let name = path.components().last().expect("non-root lookup");
-                    let entry = directory
-                        .archive()
-                        .lookup(name.as_internal_str().as_bytes())
-                        .ok_or(ENOENT)?;
-                    let (_, value) = entry.to_jj().map_err(io_error)?;
-                    let kind = Kind::from_value(&jj_lib::merge::Merge::resolved(Some(value)))
-                        .ok_or(ENOENT)?;
-                    return Ok(Node { path, kind });
-                }
-                let value = tree.path_value(&path).await.map_err(io_error)?;
-                let kind = Kind::from_value(&value).ok_or(ENOENT)?;
-                Ok::<_, i32>(Node { path, kind })
-            })
-            .await
-            .map_err(io_error)??;
-        let mut attr = self.node_attr(&node, InodeId(0)).await?;
-        attr.ino = self.inodes.lock().unwrap().lookup(node).0;
-        Ok(entry(attr))
+        let name = name.to_str().ok_or(ENOENT)?.to_owned();
+        let attr = self
+            .run(|fs| async move { fs.lookup(parent.0, &name).await })
+            .await?;
+        Ok(entry(self.attr(attr)))
     }
 
     fn forget(&self, _: Request, inode: InodeId, count: u64) {
-        self.inodes.lock().unwrap().forget(inode, count);
+        if inode != ROOT && !self.is_virtual(inode) {
+            self.filesystem.forget(inode.0, count);
+        }
     }
 
     async fn getattr(
@@ -442,12 +288,50 @@ impl fractal_fuse::Filesystem for Binding {
     ) -> FsResult<ReplyAttr> {
         let attr = if inode == DOT {
             self.dot_attr()
-        } else if inode == SOCKET && self.socket_exists.load(Ordering::Acquire) {
+        } else if inode == SOCKET {
+            if !self.socket_exists.load(Ordering::Acquire) {
+                return Err(ENOENT);
+            }
             self.socket_attr()
         } else {
-            self.node_attr(&self.node(inode)?, inode).await?
+            self.attr(
+                self.run(|fs| async move { fs.getattr(inode.0).await })
+                    .await?,
+            )
         };
         Ok(ReplyAttr { ttl: TTL, attr })
+    }
+
+    async fn setattr(
+        &self,
+        _: Request,
+        inode: InodeId,
+        _: Option<FileHandleId>,
+        set: fractal_fuse::SetAttr,
+    ) -> FsResult<ReplyAttr> {
+        if self.is_virtual(inode) {
+            return Err(EPERM);
+        }
+        // Files belong to whoever mounted the workspace.
+        if set.uid.is_some_and(|uid| uid != self.uid) || set.gid.is_some_and(|gid| gid != self.gid)
+        {
+            return Err(EPERM);
+        }
+        let set = SetAttr {
+            size: set.size,
+            mode: set.mode,
+            mtime: set.mtime.map(|time| match time {
+                SetAttrTime::Now => crate::node::now(),
+                SetAttrTime::Specific(time) => Duration::new(time.sec, time.nsec),
+            }),
+        };
+        let attr = self
+            .run(|fs| async move { fs.setattr(inode.0, set).await })
+            .await?;
+        Ok(ReplyAttr {
+            ttl: TTL,
+            attr: self.attr(attr),
+        })
     }
 
     // bind(2) creates the virtual socket via FUSE MKNOD. Its fixed inode
@@ -460,48 +344,151 @@ impl fractal_fuse::Filesystem for Binding {
         mode: u32,
         _: u32,
     ) -> FsResult<ReplyEntry> {
-        if req.uid != self.uid
-            || parent != DOT
-            || name != self.socket_name
-            || mode & libc::S_IFMT != libc::S_IFSOCK
-        {
-            return Err(libc::EROFS);
+        if parent == DOT {
+            if req.uid != self.uid
+                || name != self.socket_name
+                || mode & libc::S_IFMT != libc::S_IFSOCK
+            {
+                return Err(EPERM);
+            }
+            if self.socket_exists.swap(true, Ordering::AcqRel) {
+                return Err(EEXIST);
+            }
+            return Ok(entry(self.socket_attr()));
         }
-        if self.socket_exists.swap(true, Ordering::AcqRel) {
+        self.tracked(parent, name)?;
+        // The tree holds files, directories and symlinks only.
+        if mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(EPERM);
+        }
+        let name = name_of(name)?;
+        let attr = self
+            .run(|fs| async move { fs.create(parent.0, &name, mode, libc::O_EXCL, false).await })
+            .await?;
+        Ok(entry(self.attr(attr)))
+    }
+
+    async fn mkdir(
+        &self,
+        _: Request,
+        parent: InodeId,
+        name: &OsStr,
+        _: u32,
+        _: u32,
+    ) -> FsResult<ReplyEntry> {
+        if parent == ROOT && name == self.dot_name {
             return Err(EEXIST);
         }
-        Ok(entry(self.socket_attr()))
+        self.tracked(parent, name)?;
+        let name = name_of(name)?;
+        let attr = self
+            .run(|fs| async move { fs.mkdir(parent.0, &name).await })
+            .await?;
+        Ok(entry(self.attr(attr)))
+    }
+
+    async fn symlink(
+        &self,
+        _: Request,
+        parent: InodeId,
+        name: &OsStr,
+        link: &OsStr,
+    ) -> FsResult<ReplyEntry> {
+        self.tracked(parent, name)?;
+        let name = name_of(name)?;
+        let link = name_of(link)?;
+        let attr = self
+            .run(|fs| async move { fs.symlink(parent.0, &name, &link).await })
+            .await?;
+        Ok(entry(self.attr(attr)))
+    }
+
+    async fn unlink(&self, _: Request, parent: InodeId, name: &OsStr) -> FsResult<()> {
+        self.tracked(parent, name)?;
+        let name = name.to_str().ok_or(ENOENT)?.to_owned();
+        self.run(|fs| async move { fs.remove(parent.0, &name, false).await })
+            .await
+    }
+
+    async fn rmdir(&self, _: Request, parent: InodeId, name: &OsStr) -> FsResult<()> {
+        self.tracked(parent, name)?;
+        let name = name.to_str().ok_or(ENOENT)?.to_owned();
+        self.run(|fs| async move { fs.remove(parent.0, &name, true).await })
+            .await
+    }
+
+    async fn rename(
+        &self,
+        _: Request,
+        parent: InodeId,
+        name: &OsStr,
+        new_parent: InodeId,
+        new_name: &OsStr,
+        flags: u32,
+    ) -> FsResult<()> {
+        self.tracked(parent, name)?;
+        self.tracked(new_parent, new_name)?;
+        let name = name.to_str().ok_or(ENOENT)?.to_owned();
+        let new_name = name_of(new_name)?;
+        self.run(|fs| async move {
+            fs.rename(parent.0, &name, new_parent.0, &new_name, flags)
+                .await
+        })
+        .await
+    }
+
+    // A tree entry has one path, so there is nothing to record a hard link
+    // as.
+    async fn link(&self, _: Request, _: InodeId, _: InodeId, _: &OsStr) -> FsResult<ReplyEntry> {
+        Err(EPERM)
     }
 
     async fn open(&self, _: Request, inode: InodeId, flags: u32) -> FsResult<ReplyOpen> {
-        if flags & (libc::O_ACCMODE | libc::O_TRUNC) as u32 != 0 {
-            return Err(libc::EROFS);
+        if self.is_virtual(inode) {
+            return Err(libc::ENXIO);
         }
-        match self.node(inode)?.kind {
-            Kind::File { .. } => {
-                let mut handles = self.handles.lock().unwrap();
-                handles.next += 1;
-                let fh = handles.next;
-                handles.files.insert(fh, Arc::new(OnceCell::new()));
-                Ok(open_reply(fh, fractal_fuse::abi::FOPEN_KEEP_CACHE))
-            }
-            Kind::Directory => Err(EISDIR),
-            Kind::Symlink(_) => Err(EINVAL),
-            Kind::Unsupported => Err(libc::EOPNOTSUPP),
-        }
+        self.run(|fs| async move { fs.open(inode.0, flags as i32).await })
+            .await?;
+        Ok(ReplyOpen {
+            fh: FileHandleId(0),
+            flags: fractal_fuse::abi::FOPEN_KEEP_CACHE,
+            backing_id: 0,
+        })
+    }
+
+    async fn create(
+        &self,
+        _: Request,
+        parent: InodeId,
+        name: &OsStr,
+        mode: u32,
+        flags: u32,
+    ) -> FsResult<ReplyCreate> {
+        self.tracked(parent, name)?;
+        let name = name_of(name)?;
+        let attr = self
+            .run(|fs| async move { fs.create(parent.0, &name, mode, flags as i32, true).await })
+            .await?;
+        Ok(ReplyCreate {
+            ttl: TTL,
+            attr: self.attr(attr),
+            generation: 0,
+            fh: FileHandleId(0),
+            flags: fractal_fuse::abi::FOPEN_KEEP_CACHE,
+        })
     }
 
     async fn release(
         &self,
         _: Request,
-        _: InodeId,
-        fh: FileHandleId,
+        inode: InodeId,
+        _: FileHandleId,
         _: u32,
         _: u64,
         _: bool,
         _: bool,
     ) -> FsResult<()> {
-        self.handles.lock().unwrap().files.remove(&fh.0);
+        self.filesystem.release(inode.0);
         Ok(())
     }
 
@@ -509,83 +496,72 @@ impl fractal_fuse::Filesystem for Binding {
         &self,
         _: Request,
         inode: InodeId,
-        fh: FileHandleId,
+        _: FileHandleId,
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize> {
-        let Node {
-            kind: Kind::File { id, .. },
-            ..
-        } = self.node(inode)?
-        else {
-            return Err(EINVAL);
-        };
-        let (oid, size) = garnet_store::gitfmt::split_file_id(&id).map_err(io_error)?;
-        if offset >= size {
-            return Ok(0);
-        }
-        let cache = self
-            .handles
-            .lock()
-            .unwrap()
-            .files
-            .get(&fh.0)
-            .cloned()
-            .ok_or(libc::EBADF)?;
-        let tree = self.filesystem.visible_tree();
-        let end = offset.saturating_add(buf.len() as u64).min(size);
-        let parts = self
-            .runtime
-            .spawn(async move {
-                let reader = cache
-                    .get_or_try_init(|| async {
-                        let backend = tree
-                            .store()
-                            .backend()
-                            .downcast_ref::<GarnetBackend>()
-                            .ok_or(EIO)?;
-                        backend
-                            .odb()
-                            .open_blob(&oid)
-                            .await
-                            .map_err(io_error)?
-                            .ok_or(EIO)
-                    })
-                    .await?;
-                if reader.size() != size {
-                    return Err(EIO);
-                }
-                reader.read_range(offset..end).await.map_err(io_error)
-            })
+        let len = buf.len();
+        let data = self
+            .run(|fs| async move { fs.read(inode.0, offset, len).await })
+            .await?;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+
+    async fn write(
+        &self,
+        _: Request,
+        inode: InodeId,
+        _: FileHandleId,
+        offset: u64,
+        data: &[u8],
+        _: u32,
+        _: u32,
+    ) -> FsResult<usize> {
+        let data = data.to_vec();
+        self.run(|fs| async move { fs.write(inode.0, offset, &data).await })
             .await
-            .map_err(io_error)??;
-        let mut written = 0;
-        for part in parts {
-            let end = written + part.len();
-            buf[written..end].copy_from_slice(&part);
-            written = end;
+    }
+
+    // `flush` is deliberately left unimplemented. Written data is uploaded
+    // by snapshots and fsync, not when a file is closed, and the first
+    // ENOSYS makes the kernel stop sending FLUSH. That matters at shutdown:
+    // a FLUSH for a file some process still has open would wait for an
+    // answer from a session that no longer serves requests.
+    async fn fsync(&self, _: Request, inode: InodeId, _: FileHandleId, _: bool) -> FsResult<()> {
+        self.run(|fs| async move { fs.fsync(inode.0).await }).await
+    }
+
+    async fn fsyncdir(&self, _: Request, inode: InodeId, _: FileHandleId, _: bool) -> FsResult<()> {
+        if self.is_virtual(inode) {
+            return Ok(());
         }
-        Ok(written)
+        self.run(|fs| async move { fs.fsync(inode.0).await }).await
     }
 
     async fn readlink(&self, _: Request, inode: InodeId) -> FsResult<ReplyReadlink> {
-        let Node {
-            path,
-            kind: Kind::Symlink(id),
-        } = self.node(inode)?
-        else {
-            return Err(EINVAL);
-        };
+        let target = self
+            .run(|fs| async move { fs.readlink(inode.0).await })
+            .await?;
         Ok(ReplyReadlink {
-            data: self.symlink(path, id).await?.into_bytes(),
+            data: target.into_bytes(),
         })
     }
 
     async fn opendir(&self, _: Request, inode: InodeId, _: u32) -> FsResult<ReplyOpen> {
-        if inode != DOT && self.node(inode)?.kind != Kind::Directory {
-            return Err(ENOTDIR);
+        if inode != DOT {
+            let attr = self
+                .run(|fs| async move { fs.getattr(inode.0).await })
+                .await?;
+            if attr.kind != NodeKind::Directory {
+                return Err(ENOTDIR);
+            }
         }
-        Ok(open_reply(0, 0))
+        Ok(ReplyOpen {
+            fh: FileHandleId(0),
+            flags: 0,
+            backing_id: 0,
+        })
     }
 
     async fn readdir(
@@ -605,23 +581,17 @@ impl fractal_fuse::Filesystem for Binding {
                 entries.push((self.socket_name.as_bytes().to_vec(), FileType::Socket));
             }
         } else {
-            let node = self.node(inode)?;
-            if node.kind != Kind::Directory {
-                return Err(ENOTDIR);
-            }
-            let tree = self.filesystem.visible_tree();
             let children = self
-                .runtime
-                .spawn(Self::list(tree, node.path))
-                .await
-                .map_err(io_error)??;
+                .run(|fs| async move { fs.readdir(inode.0).await })
+                .await?;
             if inode == ROOT {
                 entries.push((self.dot_name.as_bytes().to_vec(), FileType::Directory));
             }
             entries.extend(
                 children
                     .into_iter()
-                    .filter(|(name, _)| inode != ROOT || name != self.dot_name.as_bytes()),
+                    .filter(|(name, _)| inode != ROOT || name != self.dot_name)
+                    .map(|(name, kind)| (name.into_bytes(), file_type(kind))),
             );
         }
         Ok(entries
@@ -665,9 +635,24 @@ impl fractal_fuse::Filesystem for Binding {
                 kind: dirent.kind,
                 name: dirent.name,
                 entry_ttl: TTL,
-                attr: self.attr(dirent.kind, InodeId(0), 0, 0),
+                attr: self.raw_attr(dirent.kind, 0, 0, 0, Timestamp::default()),
                 generation: 0,
             })
             .collect())
+    }
+
+    // Space is the object store's; report plenty so that tools which check
+    // before writing go ahead.
+    async fn statfs(&self, _: Request, _: InodeId) -> FsResult<ReplyStatfs> {
+        Ok(ReplyStatfs {
+            blocks: 1 << 40,
+            bfree: 1 << 39,
+            bavail: 1 << 39,
+            files: 1 << 32,
+            ffree: 1 << 31,
+            bsize: 4096,
+            namelen: 255,
+            frsize: 4096,
+        })
     }
 }

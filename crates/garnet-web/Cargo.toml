@@ -1,0 +1,20 @@
+[package]
+name = "garnet-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures.workspace = true
+jj-lib.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+similar = "2.7"
+tokio = { workspace = true, features = ["net"] }
+# Topcoat 0.7+ requires a newer compiler than Garnet's workspace MSRV.
+topcoat = { version = "=0.6.2", default-features = false, features = ["serve", "ui"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

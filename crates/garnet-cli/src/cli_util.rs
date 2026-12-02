@@ -364,9 +364,8 @@ impl CommandHelper {
 
     /// Settings for the current command and workspace.
     ///
-    /// This may be different from the settings for new workspace created by
-    /// e.g. `garnet git init`. There may be conditional variables and repo config
-    /// loaded for the cwd workspace.
+    /// This may be different from the settings for a new workspace. There may
+    /// be conditional variables and repo config loaded for the cwd workspace.
     pub fn settings(&self) -> &UserSettings {
         &self.data.settings
     }
@@ -477,10 +476,10 @@ impl CommandHelper {
         // operation whose refs should be synchronized with the Git repo. This
         // prevents races with other processes during Git HEAD and refs
         // import/export.
-        let git_import_export_lock = self
-            .is_working_copy_writable()
-            .then(|| env.base.lock_git_import_export(&workspace))
-            .transpose()?;
+        let git_import_export_lock = (self.is_working_copy_writable()
+            && !detached_checkout(&workspace))
+        .then(|| env.base.lock_git_import_export(&workspace))
+        .transpose()?;
         let mut workspace_command = self.load_from_workspace(ui, workspace, env).await?;
         let Some(git_import_export_lock) = git_import_export_lock else {
             return Ok((workspace_command, SnapshotStats::default(), false));
@@ -558,7 +557,8 @@ impl CommandHelper {
             // loaded, and the fallback can't add new ones.
             base_env.reload_revset_expressions(&mut WorkspaceEnvironmentDiagnostics::new())?;
         }
-        let may_snapshot_working_copy = self.is_working_copy_writable();
+        let may_snapshot_working_copy =
+            self.is_working_copy_writable() && !detached_checkout(&workspace);
         WorkspaceCommandHelper::new(
             ui,
             workspace,
@@ -2645,6 +2645,13 @@ pub fn find_workspace_dir(cwd: &Path) -> &Path {
         .unwrap_or(cwd)
 }
 
+fn detached_checkout(workspace: &Workspace) -> bool {
+    workspace
+        .working_copy()
+        .downcast_ref::<garnet_api::client::DaemonWorkingCopy>()
+        .is_some_and(garnet_api::client::DaemonWorkingCopy::is_detached)
+}
+
 fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>) -> CommandError {
     match err {
         WorkspaceLoadError::NoWorkspaceHere(wc_path) => {
@@ -2654,16 +2661,10 @@ fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>)
                 r#"There is no garnet repo in "{}""#,
                 short_wc_path.display()
             );
-            let git_dir = wc_path.join(".git");
-            if git_dir.is_dir() {
-                user_error(message).hinted(
-                    "It looks like this is a git repo. You can create a garnet repo backed by it by \
-                     running this:
-garnet git init",
-                )
-            } else {
-                user_error(message)
-            }
+            user_error(message).hinted(
+                "Run `garnet mount <STORE_URL> <MOUNT_POINT>` in a separate terminal to mount \
+                 a workspace, then run `garnet` from the mount point or use `garnet -R <MOUNT_POINT>`.",
+            )
         }
         WorkspaceLoadError::RepoDoesNotExist(repo_dir) => user_error(format!(
             "The repository directory at {} is missing. Was it moved?",
@@ -3750,7 +3751,6 @@ impl<'a> CliRunner<'a> {
     /// as early as possible.
     pub fn init() -> Self {
         let tracing_subscription = TracingSubscription::init();
-        crate::cleanup_guard::init();
         Self {
             tracing_subscription,
             app: crate::commands::default_app(),
@@ -3974,6 +3974,11 @@ impl<'a> CliRunner<'a> {
 
         let (matches, args) = parse_args(&self.app, &string_args)
             .map_err(|err| map_clap_cli_error(err, ui, &config))?;
+        // The ordinary handler exits immediately after running cleanup guards.
+        // Mount handles signals itself so it can await the kernel unmount.
+        if matches.subcommand_name() != Some("mount") {
+            crate::cleanup_guard::init();
+        }
         if args.global_args.debug {
             // TODO: set up debug logging as early as possible
             self.tracing_subscription.enable_debug_logging()?;

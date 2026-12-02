@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod attachment;
 mod root;
 
 use clap::Subcommand;
@@ -31,6 +32,10 @@ use crate::ui::Ui;
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum WorkspaceCommand {
     Root(WorkspaceRootArgs),
+    /// List workspace IDs in the mounted repository and prepared local forks
+    List,
+    Switch(attachment::SwitchArgs),
+    ForkLocal(attachment::ForkArgs),
 }
 
 #[instrument(skip_all)]
@@ -41,5 +46,8 @@ pub(crate) async fn cmd_workspace(
 ) -> Result<(), CommandError> {
     match subcommand {
         WorkspaceCommand::Root(args) => cmd_workspace_root(ui, command, args).await,
+        WorkspaceCommand::List => attachment::list(ui, command).await,
+        WorkspaceCommand::Switch(args) => attachment::switch(ui, command, args).await,
+        WorkspaceCommand::ForkLocal(args) => attachment::fork(ui, command, args).await,
     }
 }

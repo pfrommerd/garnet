@@ -6,11 +6,17 @@
 //! `<mount>/.gn/daemon.sock`, which is how the `garnet` command line reads
 //! and writes the repository and drives the working copy.
 //!
-//! The filesystem exposes the checked-out tree read-only. The daemon
-//! socket is a virtual entry in the mount, separate from tracked files.
+//! Files written through the mount are recorded by the daemon itself: it
+//! amends the working-copy commit when the mount has been idle for a
+//! moment, on `fsync`, and when it shuts down. Those commits carry the
+//! mounting user as committer and are always signed, so a daemon does not
+//! start without an author and a working signing key. The daemon socket is
+//! a virtual entry in the mount, separate from tracked files.
 
+mod attachment;
 mod server;
 mod settings;
+mod snapshot;
 mod working_copy;
 
 use std::io;
@@ -18,44 +24,48 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures::StreamExt as _;
-use garnet_api::Daemon as _;
 use garnet_api::wire::DaemonInfo;
-use garnet_api::wire::Id;
 use garnet_store::local;
-use garnet_store::local::WorkspaceChoice;
-use jj_lib::ref_name::WorkspaceName;
-use jj_lib::repo::Repo as _;
+use garnet_store::repository::ObjectStoreRepository;
 use jj_lib::settings::UserSettings;
 use sha2::Digest as _;
-use tarpc::server::BaseChannel;
-use tarpc::server::Channel as _;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
+use crate::attachment::MountState;
 use crate::server::Session;
-use crate::server::Shared;
-pub use crate::settings::default_settings;
-use crate::working_copy::WorkingCopy;
+
+/// How long the mount must be quiet before its changes are snapshotted.
+const SNAPSHOT_IDLE: Duration = Duration::from_secs(2);
+/// The longest a change waits for a snapshot while writes keep coming.
+const SNAPSHOT_MAX_DELAY: Duration = Duration::from_secs(30);
+/// How long to wait before trying a failed snapshot again.
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
 
 /// What to mount and where.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     /// Store location, e.g. `s3://bucket/repo` or `file:///path/to/store`.
     pub store_url: String,
-    /// The workspace to mount; `None` creates a new one.
+    /// A workspace name or full ID; `None` creates a new workspace.
     pub workspace_id: Option<String>,
     /// The directory the workspace appears in.
     pub mount_point: PathBuf,
     /// Where to keep local state (the commit index). Defaults to a
     /// per-workspace directory under the user's cache directory.
     pub state_dir: Option<PathBuf>,
+    /// How long the mount must be quiet before the daemon snapshots what
+    /// was written. Defaults to two seconds.
+    pub snapshot_idle: Option<Duration>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    #[error("Cannot open workspace")]
+    Open(#[source] garnet_repo::Error),
     #[error("Cannot access {path}")]
     Io {
         path: PathBuf,
@@ -66,6 +76,15 @@ pub enum DaemonError {
     AlreadyRunning(PathBuf),
     #[error("Cannot find a cache directory; set XDG_CACHE_HOME or HOME, or pass a state directory")]
     NoCacheDir,
+    #[error("A mount needs an author: set user.name and user.email")]
+    NoAuthor,
+    #[error(
+        "A mount signs every commit it writes: set signing.backend (and signing.key) to a key \
+         that can sign without prompting"
+    )]
+    NoSigning,
+    #[error("Cannot sign with the configured key: {0}")]
+    Signing(String),
     #[error(transparent)]
     Store(#[from] local::LocalError),
     #[error(transparent)]
@@ -115,8 +134,10 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    /// Opens the workspace and starts serving it. Must be called on a tokio
-    /// runtime; requests are handled on that runtime.
+    /// Opens the workspace and starts serving it. `settings` are the
+    /// mounting user's: they must name an author (`user.name`,
+    /// `user.email`) and a signing key that works without prompting. Must
+    /// be called on a tokio runtime; requests are handled on that runtime.
     pub async fn start(config: DaemonConfig, settings: &UserSettings) -> Result<Self, DaemonError> {
         Self::start_inner(config, settings, true).await
     }
@@ -135,50 +156,51 @@ impl RunningDaemon {
         settings: &UserSettings,
         mount_filesystem: bool,
     ) -> Result<Self, DaemonError> {
+        let settings = &settings::daemon_settings(settings)?;
         let workspace_id = config
             .workspace_id
             .clone()
             .unwrap_or_else(local::new_workspace_id);
+        local::validate_workspace_id(&workspace_id)?;
         let state_dir = match &config.state_dir {
             Some(dir) => dir.clone(),
             None => default_state_dir(&config.store_url, &workspace_id)?,
         };
-        std::fs::create_dir_all(&state_dir).map_err(io_at(&state_dir))?;
-        let repo_dir = state_dir.join("repo");
-        let opened = local::open_workspace(
-            settings,
-            &repo_dir,
-            &config.store_url,
-            &WorkspaceChoice::Named(workspace_id),
-        )
-        .await?;
-        let repo_dir = std::fs::canonicalize(&repo_dir).map_err(io_at(&repo_dir))?;
-
-        let repo = &opened.repo;
-        let store = repo.store().clone();
-        let wc_commit_id = repo
-            .view()
-            .get_wc_commit_id(WorkspaceName::DEFAULT)
-            .expect("an opened workspace has a working-copy commit")
-            .clone();
-        let wc_commit = store.get_commit_async(&wc_commit_id).await?;
-        let filesystem = Arc::new(garnet_fuse::Filesystem::new(wc_commit.tree()));
-
-        let backend = store.backend();
-        let info = DaemonInfo {
-            protocol_version: garnet_api::PROTOCOL_VERSION,
-            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-            workspace_id: opened.id.clone(),
-            store_url: config.store_url.clone(),
-            state_dir: repo_dir,
-            commit_id_length: backend.commit_id_length(),
-            change_id_length: backend.change_id_length(),
-            root_commit_id: Id::of(backend.root_commit_id()),
-            root_change_id: Id::of(backend.root_change_id()),
-            empty_tree_id: Id::of(backend.empty_tree_id()),
-            root_operation_id: Id::of(opened.loader.op_store().root_operation_id()),
-            concurrency: backend.concurrency(),
+        let root = if state_dir.is_absolute() {
+            state_dir
+        } else {
+            std::env::current_dir()
+                .map_err(io_at(&state_dir))?
+                .join(state_dir)
         };
+        let repository = Arc::new(
+            ObjectStoreRepository::from_url(&config.store_url, &root.join("repo"))
+                .map_err(DaemonError::Open)?
+                .with_local_forks(root.join("offline")),
+        );
+        let workspace = repository
+            .ensure_workspace(config.workspace_id.as_deref())
+            .await
+            .map_err(DaemonError::Open)?;
+        let prepared = attachment::prepare(
+            settings,
+            &config.mount_point,
+            &root.join("repo"),
+            &config.store_url,
+            repository.clone(),
+            workspace,
+            false,
+            None,
+        )
+        .await
+        .map_err(DaemonError::Open)?;
+        let info = prepared.info.clone();
+        let filesystem = Arc::new(garnet_fuse::Filesystem::new(
+            prepared.tree.clone(),
+            prepared.raw.clone(),
+            root.join("scratch"),
+            false,
+        ));
 
         let socket_path = garnet_api::socket_path(&config.mount_point);
         let (shutdown, shutdown_receiver) = watch::channel(false);
@@ -220,23 +242,39 @@ impl RunningDaemon {
             std::fs::create_dir_all(&dot_dir).map_err(io_at(&dot_dir))?;
             (bind_socket(&socket_path).await?, None)
         };
-        let shared = Arc::new(Shared {
-            info: info.clone(),
-            store,
-            op_store: opened.loader.op_store().clone(),
-            op_heads_store: opened.loader.op_heads_store().clone(),
-            filesystem,
-            working_copy: WorkingCopy::new(
-                WorkspaceName::DEFAULT.as_str().to_owned(),
-                repo.op_id().clone(),
-            ),
-            shutdown: shutdown.clone(),
+        let (shared, subscription) =
+            attachment::make_shared(prepared, filesystem.clone(), shutdown.clone());
+        let attachment = MountState::new(
+            shared.clone(),
+            settings.clone(),
+            root,
+            config.mount_point,
+            repository,
+        );
+        attachment.follow(&shared, subscription);
+        // `fsync` on a file in the mount waits for a snapshot.
+        let mut syncs = filesystem.sync_requests();
+        let syncing = attachment.clone();
+        let sync_task = tokio::spawn(async move {
+            while let Some(request) = syncs.recv().await {
+                let mount = syncing.clone();
+                tokio::spawn(async move {
+                    let result = mount.snapshot().await.map_err(|err| err.to_string());
+                    request.send(result).ok();
+                });
+            }
         });
+        tokio::spawn(snapshot_when_idle(
+            attachment.clone(),
+            filesystem.clone(),
+            config.snapshot_idle.unwrap_or(SNAPSHOT_IDLE),
+            shutdown.subscribe(),
+        ));
         let stop = shutdown.clone();
         let path = socket_path.clone();
         let task = tokio::spawn(async move {
-            let serve = accept_loop(listener, shared, shutdown_receiver);
-            if let Some(mut mount) = mount {
+            let serve = accept_loop(listener, attachment.clone(), shutdown_receiver);
+            let result = if let Some(mut mount) = mount {
                 tokio::select! {
                     result = mount.stopped() => {
                         stop.send_replace(true);
@@ -250,7 +288,17 @@ impl RunningDaemon {
             } else {
                 serve.await;
                 std::fs::remove_file(path)
+            };
+            // The files are out of reach now, so nothing more can be
+            // written: record what was.
+            sync_task.abort();
+            if let Err(err) = attachment.snapshot().await {
+                tracing::error!(%err, "could not snapshot the mount on shutdown");
+                return result.and(Err(io::Error::other(format!(
+                    "changes written through the mount were not recorded: {err}"
+                ))));
             }
+            result
         });
         Ok(Self {
             info,
@@ -260,7 +308,8 @@ impl RunningDaemon {
         })
     }
 
-    /// The description clients get from `hello`.
+    /// Information about the initial attachment. New RPC connections get the
+    /// currently attached workspace in `hello`.
     pub fn info(&self) -> &DaemonInfo {
         &self.info
     }
@@ -299,6 +348,50 @@ impl Drop for RunningDaemon {
     }
 }
 
+/// Snapshots the mount once writes to it pause. A snapshot that fails is
+/// tried again; what was written stays in the scratch files meanwhile.
+async fn snapshot_when_idle(
+    mount: Arc<MountState>,
+    filesystem: Arc<garnet_fuse::Filesystem>,
+    idle: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut changes = filesystem.changes();
+    let stopped = async |shutdown: &mut watch::Receiver<bool>| {
+        shutdown.wait_for(|stop| *stop).await.ok();
+    };
+    loop {
+        tokio::select! {
+            _ = stopped(&mut shutdown) => return,
+            changed = changes.changed() => if changed.is_err() { return },
+        }
+        loop {
+            // Wait for a pause, but not forever while writes keep coming.
+            let deadline = tokio::time::Instant::now() + SNAPSHOT_MAX_DELAY.max(idle);
+            loop {
+                tokio::select! {
+                    _ = stopped(&mut shutdown) => return,
+                    _ = tokio::time::sleep(idle) => break,
+                    changed = changes.changed() => {
+                        if changed.is_err() || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+            }
+            changes.borrow_and_update();
+            match mount.snapshot().await {
+                Ok(()) => break,
+                Err(err) => tracing::warn!(%err, "could not snapshot the mount; will retry"),
+            }
+            tokio::select! {
+                _ = stopped(&mut shutdown) => return,
+                _ = tokio::time::sleep(SNAPSHOT_RETRY) => {}
+            }
+        }
+    }
+}
+
 /// Only the user who runs the daemon may talk to it.
 fn peer_is_owner(stream: &UnixStream) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -314,7 +407,7 @@ fn peer_is_owner(stream: &UnixStream) -> bool {
 
 async fn accept_loop(
     listener: UnixListener,
-    shared: Arc<Shared>,
+    mount: Arc<MountState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut next_session_id = 0u64;
@@ -333,17 +426,17 @@ async fn accept_loop(
             continue;
         }
         next_session_id += 1;
-        let session = Session::new(shared.clone(), next_session_id);
+        let session = Session::new(mount.clone(), next_session_id);
         tokio::spawn(async move {
-            let channel = BaseChannel::with_defaults(garnet_api::transport::wrap(stream));
-            channel
+            use futures::StreamExt as _;
+            use garnet_api::Daemon as _;
+            use tarpc::server::{BaseChannel, Channel as _};
+            BaseChannel::with_defaults(garnet_api::transport::wrap(stream))
                 .execute(session.clone().serve())
-                .for_each(|request| async {
-                    tokio::spawn(request);
+                .for_each(|req| async {
+                    tokio::spawn(req);
                 })
                 .await;
-            // The connection is gone; a client that died must not keep the
-            // working copy locked.
             session.disconnected();
         });
     }

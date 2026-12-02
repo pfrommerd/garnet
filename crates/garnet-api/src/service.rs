@@ -9,8 +9,8 @@ use crate::wire::Id;
 use crate::wire::PrefixMatch;
 use crate::wire::TreeState;
 use crate::wire::WireCommit;
-use crate::wire::WireTree;
 use crate::wire::WorkingCopyState;
+use crate::wire::{WireOperation, WireTree, WireView};
 
 /// Everything a client can ask of a mount daemon.
 ///
@@ -19,8 +19,7 @@ use crate::wire::WorkingCopyState;
 /// (the `wc_*` calls).
 ///
 /// Paths are jj's internal repo-path strings (`dir/file`, empty for the
-/// root). Views and operations are protobuf-encoded with jj's
-/// `simple_op_store` schema.
+/// root). Views and operations use serde wire wrappers.
 #[tarpc::service]
 pub trait Daemon {
     /// Checks the protocol version and describes the daemon. Must be the
@@ -47,16 +46,25 @@ pub trait Daemon {
     async fn backend_gc(heads: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
     // Operation store.
-    async fn read_view(id: Id) -> ApiResult<ByteBuf>;
-    async fn write_view(view: ByteBuf) -> ApiResult<Id>;
-    async fn read_operation(id: Id) -> ApiResult<ByteBuf>;
-    async fn write_operation(operation: ByteBuf) -> ApiResult<Id>;
+    async fn read_view(id: Id) -> ApiResult<WireView>;
+    async fn write_view(view: WireView) -> ApiResult<Id>;
+    async fn read_operation(id: Id) -> ApiResult<WireOperation>;
+    async fn write_operation(operation: WireOperation) -> ApiResult<Id>;
     async fn resolve_operation_id_prefix(hex_prefix: String) -> ApiResult<PrefixMatch>;
     async fn op_store_gc(head_ids: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
     // Operation heads of this workspace's log.
     async fn get_op_heads() -> ApiResult<Vec<Id>>;
     async fn update_op_heads(old_ids: Vec<Id>, new_id: Id) -> ApiResult<()>;
+
+    /// Management requests operate on the mount, not on jj's working copy.
+    async fn list_workspaces() -> ApiResult<Vec<garnet_repo::WorkspaceInfo>>;
+    async fn switch_workspace(
+        id: String,
+        store: Option<String>,
+        revision: Option<String>,
+    ) -> ApiResult<()>;
+    async fn fork_local(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
 
     // Working copy. Everything but `wc_state` and `wc_lock` requires the
     // lock, which belongs to the connection and is released when the

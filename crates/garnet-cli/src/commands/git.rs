@@ -11,11 +11,10 @@ use garnet_git::GitBridge;
 use garnet_git::remotes;
 use garnet_git::sync;
 use garnet_git::sync::PushSelection;
-use garnet_store::GarnetBackend;
 use garnet_store::Remote;
-use garnet_store::local;
+use garnet_store::S3Backend;
 use garnet_store::odb::Odb;
-use garnet_store::op_heads::TRUNK_LOG;
+use garnet_store::repository::ObjectStoreRepository;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
@@ -85,7 +84,7 @@ pub struct PushArgs {
 /// the mount daemon, which only tells us where the store is.
 fn store_of(repo: &ReadonlyRepo) -> Result<(Arc<Odb>, Arc<Remote>), CommandError> {
     let store = repo.store();
-    if let Some(backend) = store.backend_impl::<GarnetBackend>() {
+    if let Some(backend) = store.backend_impl::<S3Backend>() {
         return Ok((backend.odb().clone(), backend.odb().remote().clone()));
     }
     let backend = store
@@ -202,10 +201,13 @@ async fn cmd_fetch(
         // The trunk log has no working copy, so it gets its own local repo
         // directory (for the commit index) next to the workspace's.
         let trunk_dir = workspace_command.repo_path().join("garnet_trunk");
-        if !trunk_dir.exists() {
-            local::write_repo_dir(&trunk_dir, store.url(), TRUNK_LOG).map_err(user_error)?;
-        }
-        let loader = local::load_repo_loader(command.settings(), &trunk_dir).map_err(user_error)?;
+        let repo_error =
+            |err: garnet_repo::Error| user_error(garnet_api::wire::error_chain(err.as_ref()));
+        let repository =
+            Arc::new(ObjectStoreRepository::from_url(store.url(), &trunk_dir).map_err(repo_error)?);
+        let trunk = repository.trunk();
+        let loader = garnet_repo::repo_loader(command.settings(), repository, trunk, None)
+            .map_err(repo_error)?;
         let repo = loader.load_at_head(None).await.map_err(user_error)?;
         let mut tx = repo.start_transaction();
         let stats = sync::fetch(&bridge, tx.repo_mut(), remote, &url)

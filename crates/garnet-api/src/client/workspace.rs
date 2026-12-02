@@ -9,12 +9,12 @@ use jj_lib::backend::BackendLoadError;
 use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::default_submodule_store::DefaultSubmoduleStore;
 use jj_lib::file_util::PathError;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::RepoLoader;
 use jj_lib::repo::StoreFactories;
 use jj_lib::repo::StoreLoadError;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
-use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use jj_lib::store::Store;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_lib::workspace::Workspace;
@@ -101,12 +101,12 @@ impl WorkspaceLoader for DaemonWorkspaceLoader {
         // share between processes on one machine.
         let index_store = DefaultIndexStore::load(&self.repo_path.join("index"));
         let submodule_store = DefaultSubmoduleStore::load(&self.repo_path.join("submodule_store"));
-        let workspace_store = SimpleWorkspaceStore::load(&self.repo_path.join("workspace_store"))
-            .map_err(StoreLoadError::Backend)?;
+        let workspace_store =
+            garnet_repo::checkout_path(Some((WorkspaceName::DEFAULT, &self.workspace_root)));
         let repo_loader = RepoLoader::new(
             user_settings.clone(),
             store.clone(),
-            Arc::new(workspace_store),
+            workspace_store,
             Arc::new(DaemonOpStore::new(self.conn.clone())),
             Arc::new(DaemonOpHeadsStore::new(self.conn.clone())),
             Arc::new(index_store),

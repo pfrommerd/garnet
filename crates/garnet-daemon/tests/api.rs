@@ -4,12 +4,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::AsyncReadExt as _;
 use garnet_api::ApiError;
 use garnet_api::client::Connection;
+use garnet_api::client::DaemonBackend;
 use garnet_api::wire::Id;
 use garnet_api::wire::WireCommit;
 use garnet_daemon::DaemonConfig;
 use garnet_daemon::RunningDaemon;
+use jj_lib::backend::Backend as _;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::TreeValue;
 use jj_lib::config::ConfigLayer;
@@ -28,15 +31,38 @@ use pollster::FutureExt as _;
 use serde_bytes::ByteBuf;
 
 fn settings() -> UserSettings {
+    use std::os::unix::fs::PermissionsExt as _;
+    // Commits must be signed. This stands in for gpg.
+    static SIGNER: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let signer = SIGNER
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sign");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\ncat >/dev/null\necho '-----BEGIN PGP SIGNATURE-----'\necho test\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        })
+        .path()
+        .join("sign");
     let mut config = StackedConfig::with_defaults();
     let layer = ConfigLayer::parse(
         ConfigSource::User,
-        r#"
+        &format!(
+            r#"
         user.name = "Test User"
         user.email = "test@example.com"
         operation.hostname = "host"
         operation.username = "user"
+        signing.backend = "gpg"
+        signing.behavior = "force"
+        signing.backends.gpg.program = "{}"
         "#,
+            signer.display()
+        ),
     )
     .unwrap();
     config.add_layer(layer);
@@ -66,6 +92,7 @@ impl TestDaemon {
             workspace_id: Some("demo".to_owned()),
             mount_point: root.path().join("mount"),
             state_dir: Some(root.path().join("state")),
+            snapshot_idle: Some(Duration::from_millis(100)),
         };
         let daemon = runtime
             .block_on(async {
@@ -152,12 +179,10 @@ async fn write_file_in_wc(
         .await
         .unwrap();
     tx.repo_mut().rebase_descendants().await.unwrap();
+    let mut locked = workspace.start_working_copy_mutation().await.unwrap();
     let repo = tx.commit("write a file").await.unwrap();
-
-    let stats = workspace
-        .check_out(repo.op_id().clone(), Some(&wc_commit.tree()), &new_commit)
-        .await
-        .unwrap();
+    let stats = locked.locked_wc().check_out(&new_commit).await.unwrap();
+    locked.finish(repo.op_id().clone()).await.unwrap();
     assert_eq!(stats.added_files + stats.updated_files, 1);
     repo
 }
@@ -191,7 +216,6 @@ fn workspace_loads_and_commits_through_the_daemon() {
         panic!("dir/file.txt is not a file");
     };
     let mut content = String::new();
-    use futures::AsyncReadExt as _;
     other_repo
         .store()
         .read_file(path, &id)
@@ -201,6 +225,222 @@ fn workspace_loads_and_commits_through_the_daemon() {
         .block_on()
         .unwrap();
     assert_eq!(content, "hello\n");
+}
+
+#[test]
+fn mounts_follow_shared_heads_without_running_a_command_on_the_follower() {
+    let first = TestDaemon::start();
+    let mount = first.root.path().join("follower");
+    std::fs::create_dir(&mount).unwrap();
+    let follower = first
+        .runtime
+        .block_on(RunningDaemon::start_headless(
+            DaemonConfig {
+                store_url: first.connect().info().store_url.clone(),
+                workspace_id: Some("demo".to_owned()),
+                mount_point: mount.clone(),
+                state_dir: Some(first.root.path().join("follower-state")),
+                snapshot_idle: Some(Duration::from_millis(100)),
+            },
+            &settings(),
+        ))
+        .unwrap();
+    let conn = Connection::connect(&garnet_api::socket_path(&mount)).unwrap();
+    let repo = write_file_in_wc(&mut first.workspace(), "shared.txt", "hello\n").block_on();
+    let expected = Id::of(repo.op_id());
+    first.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = conn
+                    .call(|rpc, ctx| async move { rpc.wc_state(ctx).await })
+                    .await
+                    .unwrap();
+                if state.operation_id == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("follower did not advance");
+        follower.shutdown();
+        follower.wait().await.unwrap();
+    });
+}
+
+#[test]
+fn switches_to_a_prepared_fork_without_the_source_store() {
+    switch_to_offline(false);
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
+fn kernel_mount_switches_to_a_prepared_fork_in_place() {
+    switch_to_offline(true);
+}
+
+fn switch_to_offline(kernel: bool) {
+    use jj_lib::object_id::ObjectId as _;
+    let daemon = TestDaemon::start_with_mount(kernel);
+    let original = daemon.connect();
+    let live_id = original.info().workspace_id;
+    let repo = write_file_in_wc(&mut daemon.workspace(), "file.txt", "forked\n").block_on();
+    let original_head = repo.op_id().clone();
+    let fork = original
+        .call_blocking(|rpc, ctx| async move { rpc.fork_local(ctx, "demo".to_owned()).await })
+        .unwrap();
+    let fork_id = fork.id;
+    assert_ne!(live_id, fork_id);
+    let fork_dir = daemon
+        .root
+        .path()
+        .join("state/offline")
+        .join(fork_id.to_string());
+    let info = std::fs::read(fork_dir.join(format!("objects/workspaces/{fork_id}/info"))).unwrap();
+    let stored =
+        garnet_store::workspace_archive::StoredWorkspaceInfo::decode_record(info.into()).unwrap();
+    assert_eq!(stored.name, "demo");
+    assert!(stored.created_at_millis > 0);
+    assert!(!fork_dir.join("name").exists());
+    let ids = original
+        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx).await })
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        ids.iter()
+            .all(|entry| entry.name == "demo" && entry.reachable)
+    );
+    assert!(
+        original
+            .call_blocking(|rpc, ctx| async move {
+                rpc.switch_workspace(ctx, "demo".into(), None, None).await
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    let original_store = daemon.root.path().join("store");
+    let unavailable = daemon.root.path().join("unavailable");
+    std::fs::rename(&original_store, &unavailable).unwrap();
+
+    original
+        .call_blocking(move |rpc, ctx| async move {
+            rpc.switch_workspace(ctx, fork_id.to_string(), None, None)
+                .await
+        })
+        .unwrap();
+    let now = daemon.connect();
+    assert_eq!(now.info().workspace_id, fork_id);
+    let entries = now
+        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx).await })
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        !entries
+            .iter()
+            .find(|entry| entry.id == live_id)
+            .unwrap()
+            .reachable
+    );
+    assert!(
+        entries
+            .iter()
+            .find(|entry| entry.id == fork_id)
+            .unwrap()
+            .reachable
+    );
+    assert_eq!(
+        original
+            .call_blocking(|rpc, ctx| async move { rpc.wc_lock(ctx).await })
+            .unwrap_err(),
+        ApiError::WorkspaceChanged
+    );
+    assert_eq!(
+        original
+            .call_blocking(|rpc, ctx| async move {
+                rpc.write_file(ctx, "file".into(), ByteBuf::from(vec![1]))
+                    .await
+            })
+            .unwrap_err(),
+        ApiError::WorkspaceChanged
+    );
+
+    let mut workspace = daemon.workspace();
+    let offline = workspace.load_at_head().block_on().unwrap();
+    assert_eq!(offline.op_id(), &original_head);
+    let commit = offline
+        .store()
+        .get_commit(
+            offline
+                .view()
+                .get_wc_commit_id(WorkspaceName::DEFAULT)
+                .unwrap(),
+        )
+        .unwrap();
+    let path = RepoPath::from_internal_string("file.txt").unwrap();
+    let value = commit
+        .tree()
+        .path_value(path)
+        .block_on()
+        .unwrap()
+        .into_resolved()
+        .unwrap();
+    let Some(TreeValue::File { id, .. }) = value else {
+        panic!("missing forked file")
+    };
+    let mut contents = String::new();
+    offline
+        .store()
+        .read_file(path, &id)
+        .block_on()
+        .unwrap()
+        .read_to_string(&mut contents)
+        .block_on()
+        .unwrap();
+    assert_eq!(contents, "forked\n");
+    if kernel {
+        assert_eq!(
+            std::fs::read_to_string(daemon.mount().join("file.txt")).unwrap(),
+            contents
+        );
+    }
+    let edited = write_file_in_wc(&mut workspace, "file.txt", "local edit\n").block_on();
+    assert_ne!(edited.op_id(), &original_head);
+    let pinned = commit.id().hex();
+    now.call_blocking(move |rpc, ctx| async move {
+        rpc.switch_workspace(ctx, fork_id.to_string(), None, Some(pinned))
+            .await
+    })
+    .unwrap();
+    let detached = daemon.connect();
+    assert!(detached.info().detached);
+    assert!(matches!(
+        detached.call_blocking(|rpc, ctx| async move { rpc.wc_lock(ctx).await }),
+        Err(ApiError::Unsupported(_))
+    ));
+    if kernel {
+        assert_eq!(
+            std::fs::read_to_string(daemon.mount().join("file.txt")).unwrap(),
+            "forked\n"
+        );
+    }
+    std::fs::rename(unavailable, original_store).unwrap();
+    detached
+        .call_blocking(move |rpc, ctx| async move {
+            rpc.switch_workspace(ctx, live_id.to_string(), None, None)
+                .await
+        })
+        .unwrap();
+    assert_eq!(daemon.connect().info().workspace_id, live_id);
+    assert_eq!(
+        daemon
+            .workspace()
+            .load_at_head()
+            .block_on()
+            .unwrap()
+            .op_id(),
+        &original_head
+    );
 }
 
 #[test]
@@ -226,7 +466,6 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
     write_file_in_wc(&mut workspace, "dir/file.txt", "hello from FUSE\n").block_on();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello from FUSE\n");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
-    assert!(std::fs::write(&path, "no").is_err());
     assert_eq!(
         std::fs::read_dir(mount.join("dir"))
             .unwrap()
@@ -236,7 +475,7 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
             .file_name(),
         "file.txt",
     );
-    assert_eq!(daemon.connect().info().workspace_id, "demo");
+    assert_eq!(daemon.connect().info().workspace_name, "demo");
 
     let mut old_file = std::fs::File::open(&path).unwrap();
     write_file_in_wc(&mut workspace, "dir/file.txt", "new checkout\n").block_on();
@@ -350,6 +589,8 @@ fn commits_are_signed_by_the_client() {
         .get_wc_commit_id(WorkspaceName::DEFAULT)
         .unwrap();
     let mut commit = WireCommit::from(&**repo.store().get_commit(wc_id).unwrap().store_commit());
+    // The mount signs its own commits; this one is to be signed afresh.
+    commit.secure_sig = None;
     commit.description = "signed\n".to_owned();
 
     let to_sign = commit.clone();
@@ -366,11 +607,15 @@ fn commits_are_signed_by_the_client() {
         .unwrap();
     assert_eq!(stored.secure_sig, Some((data, signature.clone())));
 
-    let read = conn
-        .call_blocking(|client, ctx| async move { client.read_commit(ctx, id).await })
+    let read = DaemonBackend::new(conn)
+        .read_commit(&id.commit())
+        .block_on()
         .unwrap();
     assert_eq!(read.description, "signed\n");
-    assert_eq!(read.secure_sig.map(|(_data, sig)| sig), Some(signature));
+    assert_eq!(
+        read.secure_sig.map(|sig| sig.sig),
+        Some(signature.into_vec())
+    );
 }
 
 #[test]

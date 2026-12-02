@@ -30,6 +30,11 @@ object-hash = "sha1"
 private-commits = "none()"
 track-default-bookmark-on-clone = true
 
+# A mount accepts only signed commits, whoever wrote the commit being
+# rewritten.
+[signing]
+behavior = "force"
+
 [ui]
 color = "auto"
 diff-formatter = ":color-words"

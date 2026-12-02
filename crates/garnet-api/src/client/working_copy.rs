@@ -46,6 +46,9 @@ pub struct DaemonWorkingCopy {
 }
 
 impl DaemonWorkingCopy {
+    pub fn is_detached(&self) -> bool {
+        self.conn.info().detached
+    }
     /// Asks the daemon what its mount currently shows.
     pub fn load(conn: Arc<Connection>, store: Arc<Store>) -> Result<Self, WorkingCopyStateError> {
         let state = conn

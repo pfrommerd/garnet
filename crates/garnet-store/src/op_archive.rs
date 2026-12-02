@@ -22,9 +22,12 @@ pub struct StoredOpHead {
 }
 record!(StoredOpHead, ArchivedStoredOpHead, b"GNHD");
 
-#[derive(Archive, Serialize, Deserialize)]
+#[serde_with::serde_as]
+#[derive(Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
 pub struct StoredOperation {
+    #[serde_as(as = "[_; VIEW_ID_LENGTH]")]
     pub view: [u8; VIEW_ID_LENGTH],
+    #[serde_as(as = "Vec<[_; OPERATION_ID_LENGTH]>")]
     pub parents: Vec<[u8; OPERATION_ID_LENGTH]>,
     start: (i64, i32),
     end: (i64, i32),
@@ -117,21 +120,21 @@ impl From<StoredOperation> for Operation {
     }
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
 struct StoredRemoteRef {
     name: String,
     target: Target,
     tracked: bool,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
 struct StoredRemoteView {
     name: String,
     bookmarks: Vec<StoredRemoteRef>,
     tags: Vec<StoredRemoteRef>,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
 pub struct StoredView {
     pub heads: Vec<Commit>,
     pub working_copies: Vec<(String, Commit)>,
@@ -265,5 +268,25 @@ impl TryFrom<StoredView> for View {
                 })
                 .collect::<std::io::Result<_>>()?,
         })
+    }
+}
+
+impl From<View> for StoredView {
+    fn from(view: View) -> Self {
+        Self::from(&view)
+    }
+}
+impl TryFrom<Operation> for StoredOperation {
+    type Error = std::io::Error;
+    fn try_from(op: Operation) -> Result<Self, Self::Error> {
+        if op.view_id.as_bytes().len() != VIEW_ID_LENGTH
+            || op
+                .parents
+                .iter()
+                .any(|id| id.as_bytes().len() != OPERATION_ID_LENGTH)
+        {
+            return Err(std::io::Error::other("invalid operation or view ID length"));
+        }
+        Ok(Self::from(&op))
     }
 }

@@ -144,13 +144,7 @@ pub fn make_file_id(oid: &Oid, size: u64) -> FileId {
 
 /// Splits a file id into the blob's object id and size.
 pub fn split_file_id(id: &FileId) -> Result<(Oid, u64), FormatError> {
-    let bytes = id.as_bytes();
-    if bytes.len() != FILE_ID_LEN {
-        return Err(FormatError::IdLength(bytes.len()));
-    }
-    let oid = oid_from_slice(&bytes[..OID_LEN])?;
-    let size = u64::from_be_bytes(bytes[OID_LEN..].try_into().unwrap());
-    Ok((oid, size))
+    garnet_repo::blob_reference(id).ok_or_else(|| FormatError::IdLength(id.as_bytes().len()))
 }
 
 /// One entry of a git tree object.

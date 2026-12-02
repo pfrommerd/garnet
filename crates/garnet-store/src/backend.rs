@@ -42,8 +42,8 @@ use crate::remote::Remote;
 
 /// Commit backend whose objects live in an object store and are addressed by
 /// git SHA-256 ids.
-#[derive(Debug)]
-pub struct GarnetBackend {
+#[derive(Debug, Clone)]
+pub struct S3Backend {
     odb: Arc<Odb>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
@@ -91,7 +91,7 @@ fn oid_of(id: &impl ObjectId) -> BackendResult<Oid> {
         })
 }
 
-impl GarnetBackend {
+impl S3Backend {
     pub const NAME: &str = "garnet";
 
     pub fn new(remote: Arc<Remote>) -> Self {
@@ -167,7 +167,7 @@ impl GarnetBackend {
 }
 
 #[async_trait]
-impl Backend for GarnetBackend {
+impl Backend for S3Backend {
     fn name(&self) -> &str {
         Self::NAME
     }
@@ -380,5 +380,30 @@ impl Backend for GarnetBackend {
     async fn gc(&self, _heads: &[CommitId], _keep_newer: SystemTime) -> BackendResult<()> {
         // Garbage collection of remote objects is not implemented yet.
         Ok(())
+    }
+}
+
+#[async_trait]
+impl garnet_repo::RawBackend for S3Backend {
+    async fn open_blob(
+        &self,
+        id: &garnet_repo::BlobId,
+    ) -> std::io::Result<Arc<dyn garnet_repo::RawBlob>> {
+        let reader = self
+            .odb
+            .open_blob(id)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        Ok(Arc::new(reader))
+    }
+}
+#[async_trait]
+impl garnet_repo::RawBlob for crate::odb::BlobReader {
+    fn size(&self) -> u64 {
+        self.size()
+    }
+    async fn map_range(&self, range: std::ops::Range<u64>) -> std::io::Result<Vec<bytes::Bytes>> {
+        self.read_range(range).await.map_err(std::io::Error::other)
     }
 }

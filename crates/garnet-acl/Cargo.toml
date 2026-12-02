@@ -1,0 +1,11 @@
+[package]
+name = "garnet-acl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kdl.workspace = true
+ssh-key.workspace = true
+thiserror.workspace = true

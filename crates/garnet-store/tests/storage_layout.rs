@@ -4,7 +4,7 @@ use bytes::Bytes;
 use garnet_store::gitfmt;
 use garnet_store::mmap_store::{MappableObjectStore, MappingCache, MmapStore};
 use garnet_store::odb::{Kind, Odb};
-use garnet_store::{GarnetOpHeadsStore, GarnetOpStore, Remote};
+use garnet_store::{GarnetOpHeadsStore, Remote, S3OpStore};
 use jj_lib::object_id::ObjectId as _;
 use object_store::ObjectStoreExt as _;
 use object_store::memory::InMemory;
@@ -109,7 +109,7 @@ async fn local_mapping_and_download_cache_keep_slices_alive() {
         .unwrap();
     let mapping = local
         .object_store()
-        .map_immutable(&Path::from_absolute_path(dir.path().join("object")).unwrap())
+        .map_immutable(&Path::from("object"))
         .await
         .unwrap()
         .unwrap();
@@ -142,7 +142,7 @@ async fn local_mapping_and_download_cache_keep_slices_alive() {
 async fn head_body_is_archived_but_listing_uses_only_keys() {
     let remote = Remote::with_store("memory://heads", Arc::new(InMemory::new()), "repo");
     let heads = GarnetOpHeadsStore::new(remote.clone(), "workspaces/test");
-    let id = GarnetOpStore::root_operation_id_value();
+    let id = S3OpStore::root_operation_id_value();
     heads.add_head(&id).await.unwrap();
     let data = remote
         .get(&format!("workspaces/test/op_heads/{}", id.hex()))

@@ -13,15 +13,12 @@
 // limitations under the License.
 
 mod root;
-mod update_stale;
 
 use clap::Subcommand;
 use tracing::instrument;
 
 use self::root::WorkspaceRootArgs;
 use self::root::cmd_workspace_root;
-use self::update_stale::WorkspaceUpdateStaleArgs;
-use self::update_stale::cmd_workspace_update_stale;
 use crate::cli_util::CommandHelper;
 use crate::command_error::CommandError;
 use crate::ui::Ui;
@@ -34,7 +31,6 @@ use crate::ui::Ui;
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum WorkspaceCommand {
     Root(WorkspaceRootArgs),
-    UpdateStale(WorkspaceUpdateStaleArgs),
 }
 
 #[instrument(skip_all)]
@@ -45,6 +41,5 @@ pub(crate) async fn cmd_workspace(
 ) -> Result<(), CommandError> {
     match subcommand {
         WorkspaceCommand::Root(args) => cmd_workspace_root(ui, command, args).await,
-        WorkspaceCommand::UpdateStale(args) => cmd_workspace_update_stale(ui, command, args).await,
     }
 }

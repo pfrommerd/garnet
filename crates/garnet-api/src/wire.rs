@@ -408,7 +408,7 @@ impl TreeState {
     }
 }
 
-/// What the mount currently shows.
+/// The mount's recorded workspace, operation and base tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingCopyState {
     pub workspace_name: String,

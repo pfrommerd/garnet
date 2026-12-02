@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fractal-fuse = "0.6"
+futures.workspace = true
+garnet-store.workspace = true
 jj-lib.workspace = true
-object_store.workspace = true
+libc = "0.2"
+tokio.workspace = true
+tracing.workspace = true

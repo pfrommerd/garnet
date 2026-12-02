@@ -26,7 +26,6 @@ pub fn init() {
             }
         }
 
-
         std::process::exit(1);
     }) {
         eprintln!("couldn't register signal handler: {e}");

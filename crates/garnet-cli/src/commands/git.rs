@@ -6,6 +6,7 @@ use crate::cli_util::CommandHelper;
 use crate::command_error::CommandError;
 use crate::command_error::user_error;
 use crate::ui::Ui;
+use garnet_api::client::DaemonBackend;
 use garnet_git::GitBridge;
 use garnet_git::remotes;
 use garnet_git::sync;
@@ -80,12 +81,18 @@ pub struct PushArgs {
     all: bool,
 }
 
+/// Git sync reads and writes the object store directly rather than through
+/// the mount daemon, which only tells us where the store is.
 fn store_of(repo: &ReadonlyRepo) -> Result<(Arc<Odb>, Arc<Remote>), CommandError> {
-    let backend = repo
-        .store()
-        .backend_impl::<GarnetBackend>()
+    let store = repo.store();
+    if let Some(backend) = store.backend_impl::<GarnetBackend>() {
+        return Ok((backend.odb().clone(), backend.odb().remote().clone()));
+    }
+    let backend = store
+        .backend_impl::<DaemonBackend>()
         .ok_or_else(|| user_error("This repository is not stored in a Garnet object store"))?;
-    Ok((backend.odb().clone(), backend.odb().remote().clone()))
+    let remote = Remote::open(&backend.connection().info().store_url).map_err(user_error)?;
+    Ok((Arc::new(Odb::new(remote.clone())), remote))
 }
 
 fn open_bridge(repo_path: &Path, odb: Arc<Odb>) -> Result<GitBridge, CommandError> {

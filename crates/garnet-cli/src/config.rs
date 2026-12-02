@@ -602,9 +602,7 @@ impl ConfigEnv {
 
     /// Sets the directory where the workspace-specific config file is stored.
     pub fn reset_workspace_path(&mut self, path: &Path) {
-        self.workspace_config = Some(SecureConfig::new_workspace(
-            path.join(crate::workspace_dir::DOT_DIR),
-        ));
+        self.workspace_config = Some(SecureConfig::new_workspace(path.join(garnet_api::DOT_DIR)));
         self.workspace_path = Some(path.to_owned());
     }
 

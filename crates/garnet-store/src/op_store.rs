@@ -6,6 +6,9 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::archive;
+use crate::op_archive::{OPERATION_ID_LENGTH, StoredOperation, StoredView, VIEW_ID_LENGTH};
+use crate::remote::Remote;
 use async_trait::async_trait;
 use bytes::Bytes;
 use jj_lib::content_hash::blake2b_hash;
@@ -20,12 +23,6 @@ use jj_lib::op_store::OperationId;
 use jj_lib::op_store::RootOperationData;
 use jj_lib::op_store::View;
 use jj_lib::op_store::ViewId;
-use prost::Message as _;
-
-use crate::op_proto;
-use crate::op_proto::OPERATION_ID_LENGTH;
-use crate::op_proto::VIEW_ID_LENGTH;
-use crate::remote::Remote;
 
 #[derive(Debug)]
 pub struct GarnetOpStore {
@@ -83,6 +80,31 @@ impl GarnetOpStore {
     pub fn root_operation_id_value() -> OperationId {
         OperationId::from_bytes(&[0; OPERATION_ID_LENGTH])
     }
+
+    async fn map_record(&self, dir: &str, id: &impl ObjectId) -> OpStoreResult<Bytes> {
+        self.remote
+            .get_immutable(&key(dir, &id.hex()))
+            .await
+            .map_err(|err| read_err(id, err))?
+            .map(archive::aligned)
+            .ok_or_else(|| not_found(id))
+    }
+
+    /// Fetches the archived view bytes. The synthetic root has no record.
+    pub async fn map_view(&self, id: &ViewId) -> OpStoreResult<Option<Bytes>> {
+        if *id == self.root_view_id {
+            return Ok(None);
+        }
+        self.map_record("views", id).await.map(Some)
+    }
+
+    /// Fetches the archived operation bytes. The synthetic root has no record.
+    pub async fn map_operation(&self, id: &OperationId) -> OpStoreResult<Option<Bytes>> {
+        if *id == self.root_operation_id {
+            return Ok(None);
+        }
+        self.map_record("operations", id).await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -96,51 +118,45 @@ impl OpStore for GarnetOpStore {
     }
 
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
-        if *id == self.root_view_id {
+        let Some(data) = self.map_view(id).await? else {
             return Ok(View::make_root(self.root_data.root_commit_id.clone()));
-        }
-        let data = self
-            .remote
-            .get(&key("views", &id.hex()))
-            .await
-            .map_err(|err| read_err(id, err))?
-            .ok_or_else(|| not_found(id))?;
-        let proto = jj_lib::protos::simple_op_store::View::decode(&*data)
+        };
+        let value = StoredView::access_record(&data).map_err(|err| read_err(id, err))?;
+        let value = rkyv::deserialize::<StoredView, rkyv::rancor::Error>(value)
             .map_err(|err| read_err(id, err))?;
-        op_proto::view_from_proto(proto).map_err(|err| read_err(id, err))
+        View::try_from(value).map_err(|err| read_err(id, err))
     }
 
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
         let id = ViewId::new(blake2b_hash(view).to_vec());
-        let data = Bytes::from(op_proto::view_to_proto(view).encode_to_vec());
+        let data = StoredView::from(view)
+            .encode_record()
+            .map_err(|err| write_err("view", err))?;
         self.remote
-            .put(&key("views", &id.hex()), data)
+            .put_if_absent(&key("views", &id.hex()), data)
             .await
             .map_err(|err| write_err("view", err))?;
         Ok(id)
     }
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
-        if *id == self.root_operation_id {
+        let Some(data) = self.map_operation(id).await? else {
             return Ok(Operation::make_root(self.root_view_id.clone()));
-        }
-        let data = self
-            .remote
-            .get(&key("operations", &id.hex()))
-            .await
-            .map_err(|err| read_err(id, err))?
-            .ok_or_else(|| not_found(id))?;
-        let proto = jj_lib::protos::simple_op_store::Operation::decode(&*data)
-            .map_err(|err| read_err(id, err))?;
-        op_proto::operation_from_proto(proto).map_err(|err| read_err(id, err))
+        };
+        let value = StoredOperation::access_record(&data).map_err(|err| read_err(id, err))?;
+        rkyv::deserialize::<StoredOperation, rkyv::rancor::Error>(value)
+            .map(Into::into)
+            .map_err(|err| read_err(id, err))
     }
 
     async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
         assert!(!operation.parents.is_empty());
         let id = OperationId::new(blake2b_hash(operation).to_vec());
-        let data = Bytes::from(op_proto::operation_to_proto(operation).encode_to_vec());
+        let data = StoredOperation::from(operation)
+            .encode_record()
+            .map_err(|err| write_err("operation", err))?;
         self.remote
-            .put(&key("operations", &id.hex()), data)
+            .put_if_absent(&key("operations", &id.hex()), data)
             .await
             .map_err(|err| write_err("operation", err))?;
         Ok(id)

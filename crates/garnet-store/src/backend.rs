@@ -6,8 +6,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::AsyncRead;
-use futures::AsyncReadExt as _;
-use futures::io::Cursor;
+use futures::TryStreamExt as _;
 use futures::stream;
 use futures::stream::BoxStream;
 use jj_lib::backend::Backend;
@@ -32,6 +31,7 @@ use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 
+use crate::content_archive::CommitRecord;
 use crate::gitfmt;
 use crate::gitfmt::GitTreeEntry;
 use crate::gitfmt::Oid;
@@ -207,13 +207,27 @@ impl Backend for GarnetBackend {
             source,
         };
         let (oid, _size) = gitfmt::split_file_id(id).map_err(|err| file_err(err.into()))?;
-        let content = self
+        let reader = self
             .odb
-            .read_kind(&oid, Kind::Blob)
+            .open_blob(&oid)
             .await
             .map_err(|err| file_err(err.into()))?
             .ok_or_else(|| not_found(id))?;
-        Ok(Box::pin(Cursor::new(content)))
+        let stream = stream::try_unfold((reader, 0u64), |(reader, offset)| async move {
+            if offset == reader.size() {
+                return Ok(None);
+            }
+            let end = (offset + reader.read_unit()).min(reader.size());
+            let mut parts = reader
+                .read_range(offset..end)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(Some((
+                parts.pop().expect("one nonempty read unit"),
+                (reader, end),
+            )))
+        });
+        Ok(Box::pin(stream.into_async_read()))
     }
 
     async fn write_file(
@@ -221,17 +235,12 @@ impl Backend for GarnetBackend {
         _path: &RepoPath,
         contents: &mut (dyn AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
-        let mut data = Vec::new();
-        contents
-            .read_to_end(&mut data)
-            .await
-            .map_err(|err| write_err("file", err))?;
-        let oid = self
+        let (oid, size) = self
             .odb
-            .write_blob(&data)
+            .write_blob_stream(contents)
             .await
             .map_err(|err| write_err("file", err))?;
-        Ok(gitfmt::make_file_id(&oid, data.len() as u64))
+        Ok(gitfmt::make_file_id(&oid, size))
     }
 
     async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
@@ -281,11 +290,11 @@ impl Backend for GarnetBackend {
         }
         let stored = self
             .odb
-            .read_tree(&oid_of(id)?)
+            .tree_archive(&oid_of(id)?)
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
-        stored.to_jj().map_err(|err| read_err(id, err))
+        stored.archive().to_jj().map_err(|err| read_err(id, err))
     }
 
     async fn write_tree(&self, _path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
@@ -307,11 +316,13 @@ impl Backend for GarnetBackend {
         }
         let data = self
             .odb
-            .read_kind(&oid_of(id)?, Kind::Commit)
+            .map_commit(&oid_of(id)?)
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
-        gitfmt::commit_to_jj(id.as_bytes(), &data, &self.root_commit_id)
+        CommitRecord::access_record(&data)
+            .map_err(|err| read_err(id, err))?
+            .to_jj(id.as_bytes(), &self.root_commit_id)
             .map_err(|err| read_err(id, err))
     }
 

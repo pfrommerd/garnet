@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use garnet_store::content_archive::TreeRecord;
 use garnet_store::gitfmt;
 use garnet_store::gitfmt::GitCommit;
 use garnet_store::gitfmt::Oid;
@@ -175,7 +175,7 @@ struct Uploader {
 }
 
 impl Uploader {
-    const MAX_OBJECTS: usize = 256;
+    const MAX_OBJECTS: usize = 1024;
     const MAX_BYTES: usize = 64 << 20;
 
     fn new(store: Arc<Odb>) -> Self {
@@ -204,10 +204,7 @@ impl Uploader {
     fn flush(&mut self) -> Result<(), GitSyncError> {
         let batch = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
-        let store = &self.store;
-        pollster::block_on(try_join_all(batch.iter().map(
-            |(kind, id, git_size, payload)| store.write(*kind, id, *git_size, payload),
-        )))?;
+        pollster::block_on(self.store.write_batch(batch))?;
         Ok(())
     }
 }
@@ -315,7 +312,10 @@ fn import_tree(
                 sizes: tree_sizes,
             };
             stats.trees += 1;
-            uploader.add(Kind::Tree, oid, stored.git.len() as u64, stored.encode())?;
+            let record = TreeRecord::from_git(&stored)?
+                .encode_record()
+                .map_err(other)?;
+            uploader.add(Kind::Tree, oid, stored.git.len() as u64, record.to_vec())?;
             continue;
         }
         if oid == gitfmt::empty_tree_oid() || !seen.insert(oid) {

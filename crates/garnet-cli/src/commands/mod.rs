@@ -31,7 +31,7 @@ mod edit;
 mod evolog;
 mod file;
 mod fix;
-mod garnet;
+mod git;
 mod help;
 mod interdiff;
 mod log;
@@ -119,8 +119,9 @@ enum Command {
     #[command(subcommand)]
     File(file::FileCommand),
     Fix(fix::FixArgs),
+    /// Sync with a SHA-256 git remote, for archival and restoration
     #[command(subcommand)]
-    Garnet(garnet::GarnetCommand),
+    Git(git::GitCommand),
     Help(help::HelpArgs),
     Interdiff(interdiff::InterdiffArgs),
     Log(log::LogArgs),
@@ -181,7 +182,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Evolog(args) => evolog::cmd_evolog(ui, command_helper, args).await,
         Command::File(args) => file::cmd_file(ui, command_helper, args).await,
         Command::Fix(args) => fix::cmd_fix(ui, command_helper, args).await,
-        Command::Garnet(args) => garnet::cmd_garnet(ui, command_helper, args).await,
+        Command::Git(args) => git::cmd_git(ui, command_helper, args).await,
         Command::Help(args) => help::cmd_help(ui, command_helper, args).await,
         Command::Arrange(args) => arrange::cmd_arrange(ui, command_helper, args).await,
         Command::Interdiff(args) => interdiff::cmd_interdiff(ui, command_helper, args).await,

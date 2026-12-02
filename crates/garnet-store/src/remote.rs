@@ -18,8 +18,11 @@ use object_store::PutOptions;
 use object_store::PutPayload;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use url::Url;
+
+use crate::mmap_store::{MapObjectError, MappableObjectStore, MappingCache, MmapStore};
 
 #[derive(Debug, Error)]
 pub enum RemoteError {
@@ -37,6 +40,12 @@ pub enum RemoteError {
     },
     #[error("Object store task failed")]
     Join(#[source] tokio::task::JoinError),
+    #[error("Could not map object '{key}'")]
+    Map {
+        key: String,
+        #[source]
+        source: MapObjectError,
+    },
 }
 
 impl RemoteError {
@@ -86,7 +95,7 @@ static OPEN_REMOTES: LazyLock<Mutex<HashMap<String, Arc<Remote>>>> =
 #[derive(Debug)]
 pub struct Remote {
     url: String,
-    store: Arc<dyn ObjectStore>,
+    store: Arc<dyn MappableObjectStore>,
     prefix: ObjPath,
 }
 
@@ -96,6 +105,8 @@ impl Remote {
     ///
     /// Supported schemes are whatever `object_store` was built with (`s3://`,
     /// `file://`), plus `memory://<name>[/<prefix>]` for in-process stores.
+    /// A `file://` directory must be trusted: never edit or truncate published
+    /// object files in place while Garnet is using the store.
     pub fn open(url: &str) -> RemoteResult<Arc<Self>> {
         let mut open = OPEN_REMOTES.lock().unwrap();
         if let Some(remote) = open.get(url) {
@@ -131,9 +142,30 @@ impl Remote {
                 .map_err(|err| invalid(err.into()))?;
             (Arc::from(store), prefix)
         };
+        let cache = if matches!(parsed.scheme(), "file" | "memory") {
+            None
+        } else {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|dir| std::path::PathBuf::from(dir).join(".cache"))
+                })
+                .map(|dir| MappingCache {
+                    directory: dir
+                        .join("garnet")
+                        .join("objects")
+                        .join(crate::gitfmt::hex(&Sha256::digest(url.as_bytes()))),
+                    max_bytes: 4 * 1024 * 1024 * 1024,
+                    max_files: 65_536,
+                })
+        };
+        let mut store = MmapStore::new(store, cache);
+        if parsed.scheme() == "file" {
+            store = store.trust_local_files();
+        }
         let remote = Arc::new(Self {
             url: url.to_owned(),
-            store,
+            store: Arc::new(store),
             prefix,
         });
         open.insert(url.to_owned(), remote.clone());
@@ -142,6 +174,14 @@ impl Remote {
 
     /// Wraps an existing store. Intended for tests.
     pub fn with_store(url: &str, store: Arc<dyn ObjectStore>, prefix: &str) -> Arc<Self> {
+        Self::with_mappable_store(url, Arc::new(MmapStore::new(store, None)), prefix)
+    }
+
+    pub fn with_mappable_store(
+        url: &str,
+        store: Arc<dyn MappableObjectStore>,
+        prefix: &str,
+    ) -> Arc<Self> {
         Arc::new(Self {
             url: url.to_owned(),
             store,
@@ -153,7 +193,7 @@ impl Remote {
         &self.url
     }
 
-    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+    pub fn object_store(&self) -> &Arc<dyn MappableObjectStore> {
         &self.store
     }
 
@@ -183,6 +223,30 @@ impl Remote {
         .await
     }
 
+    /// Reads immutable contents, using mmap where the backend supports it.
+    pub async fn get_immutable(&self, key: &str) -> RemoteResult<Option<Bytes>> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let owned_key = key.to_owned();
+        match on_runtime(async move {
+            store
+                .map_immutable(&path)
+                .await
+                .map_err(|source| RemoteError::Map {
+                    key: owned_key,
+                    source,
+                })
+        })
+        .await
+        {
+            Err(RemoteError::Map {
+                source: MapObjectError::Io(_) | MapObjectError::CacheDisabled,
+                ..
+            }) => self.get(key).await,
+            result => result,
+        }
+    }
+
     /// Reads a byte range of an object.
     pub async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> RemoteResult<Bytes> {
         let store = self.store.clone();
@@ -193,6 +257,21 @@ impl Remote {
                 .get_range(&path, range)
                 .await
                 .map_err(|source| RemoteError::Store { key, source })
+        })
+        .await
+    }
+
+    /// Checks for an object without downloading its body.
+    pub async fn exists(&self, key: &str) -> RemoteResult<bool> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            match store.head(&path).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(source) => Err(RemoteError::Store { key, source }),
+            }
         })
         .await
     }

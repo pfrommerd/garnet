@@ -16,10 +16,10 @@ use std::collections::HashSet;
 use std::io::BufRead as _;
 use std::path::Path;
 
-use crate::workspace_dir::workspace_loader_factory as default_workspace_loader_factory;
 use clap::FromArgMatches as _;
 use clap::builder::StyledStr;
 use clap_complete::CompletionCandidate;
+use garnet_api::client::workspace_loader_factory as default_workspace_loader_factory;
 use indoc::indoc;
 use itertools::Itertools as _;
 use jj_lib::config::ConfigNamePathBuf;

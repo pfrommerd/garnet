@@ -20,15 +20,17 @@ a git remote for archival and restoration.
 | Operation log | One log per workspace, stored remotely under the workspace id |
 | Sharing between workspaces | Shared bookmarks in the store, exposed as a jj remote named `cloud`, with explicit fetch and push |
 | Same workspace on several clients | Serverless: clients poll and merge; overlapping edits become jj conflicts |
-| FUSE layer | jj-fuse vendored and ported as a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
-| Git sync | `jj garnet git fetch|push` using libgit2 with a custom object database over the store |
+| FUSE layer | jj-fuse callbacks adapted into a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
+| Git sync | `garnet git fetch|push` using libgit2 with a custom object database over the store |
 | CLI | Our own binary: `jj-cli` 0.47.1 ported into `garnet-cli` (Apache-2.0), with the `garnet` subcommands and store factories built in |
 | jj version | Upstream `jj-lib` 0.47.x from crates.io; `jj-cli` is forked at 0.47.1; no dependency on the jj-fuse fork |
 | Mount tests | Run inside the development sandbox, which now exposes `/dev/fuse` |
 | Working copy | Always a mount. There is no on-disk working copy and no command that creates one |
-| State directory | `.gn` at the workspace root, not `.jj`; handled by our own workspace loader in `garnet-cli` (`workspace_dir.rs`), on stock `jj-lib` |
+| CLI command set | jj's commands minus anything that needs files on local disk or jj's own git backend: no `run`, `file edit`, `sparse`, `git`, `gerrit`, external diff editors, directory-mode diff tools, or multi-workspace management |
+| State directory | `.gn` at the workspace root, not `.jj`; it holds the daemon socket, and `garnet-api` has the workspace loader that connects to it, on stock `jj-lib` |
 | Trunk log | `trunk/op_heads` at the top level of the store; there are no other shared logs |
 | Daemon socket | `<mount>/.gn/daemon.sock`, inside the mounted filesystem itself |
+| Daemon protocol | tarpc service defined in `garnet-api` (bincode frames over the Unix socket). The command line reaches the store only through it: `garnet-api` implements jj's `Backend`, `OpStore`, `OpHeadsStore` and `WorkingCopy` as clients of the daemon |
 
 ## Background findings
 
@@ -61,19 +63,21 @@ a git remote for archival and restoration.
 |---|---|
 | `garnet-store` | `Backend`, `OpStore`, `OpHeadsStore`, index sync, packs, cache, shared refs |
 | `garnet-git` | libgit2 object database over the store; fetch/import and push |
-| `garnet-fuse` | Filesystem core (inodes, trees, write buffers, reconciliation) plus the `fractal-fuse` binding |
-| `garnet-cli` | jj binary with store factories, custom working copy, and the `garnet` / `mount` subcommands |
+| `garnet-fuse` | Filesystem core plus the `fractal-fuse` io_uring binding. The mount serves the checked-out tree read-only; write buffers and reconciliation are still planned |
+| `garnet-api` | The tarpc service between command line and daemon, its wire types, and the client side as jj-lib trait implementations (stores, working copy, workspace loader) |
+| `garnet-daemon` | Library and `garnet-daemon` binary: opens the workspace from the store, runs the filesystem through `garnet-fuse`, serves `garnet-api` on the socket |
+| `garnet-cli` | The `garnet` binary (forked `jj-cli`); loads workspaces through `garnet-api` |
 
 ### Store layout
 
 ```
 <prefix>/
-  loose/<oid>                         individually addressed objects (interactive writes)
-  packs/<pack-id>                     large immutable packs, read by ranged GET
-  index/<shard>/<run-id>              id -> (pack, offset, len, type), sharded by id prefix
-  chunks/...                          chunk manifests and chunks for large files
-  ops/operations/<op-id>              operations (content-addressed, repo-wide)
-  ops/views/<view-id>                 views (content-addressed, repo-wide)
+  content/<aa>/<rest>                 standalone records or manifests
+  packs/data/<aa>/<rest>              capped immutable packs, mapped whole
+  packs/index/<nibble>/<run-id>       id -> (pack, offset, len, type, Git size)
+  chunks/<aa>/<rest>                  independently addressed raw shards
+  ops/operations/<aa>/<rest>          rkyv operations (content-addressed, repo-wide)
+  ops/views/<aa>/<rest>               rkyv views (content-addressed, repo-wide)
   graph/segments/<hash>               jj commit-graph index segments (immutable, shared)
   graph/ops/<op-id>                   per-operation index pointers
   workspaces/<ws-id>/op_heads/<op-id> operation heads for one workspace
@@ -91,17 +95,24 @@ a git remote for archival and restoration.
   header, conflict trees). An archive is readable by plain git. Stock jj
   cannot open it unless its git backend supports SHA-256 repositories (to be
   checked).
-- Storage format is ours: tree entries carry file sizes (no fetch for `stat`),
-  large files are chunked behind a manifest, small files are inline.
+- Storage format is ours: trees, commits, manifests, pack indexes, operations,
+  views and head records use versioned rkyv archives. Tree entries carry file
+  sizes (no fetch for `stat`). Small blobs are raw and may be packed by bulk
+  imports; oversized payloads use independently addressed fixed-size shards.
+- Content objects, packs, shards and pack index runs are capped at 4 MiB by
+  default. Set `GARNET_OBJECT_CAP_BYTES` (64 KiB–128 MiB) consistently across
+  writers to benchmark other caps or preserve shard reuse across edits.
 - Cost: a modified file is SHA-256 hashed in full at snapshot time.
 
 ### Object lookup
 
-Local disk cache -> sharded pack index (lazily fetched, cached) -> loose key.
-Nothing ever lists the object namespace. A repack step, runnable by any client
-or a scheduled job, moves loose objects into packs, publishes index runs, and
-then deletes the loose copies. Everything is immutable and content-addressed,
-so concurrent repacks are safe.
+Look up cached pack locations, then try the direct `content/` key. On a miss,
+load newly published index runs for the object's ID shard. The reader maps the
+entire capped pack and slices out the record; large-file reads fetch only the
+shards they intersect. Native `file://` stores map the backing inode directly;
+remote stores download immutable objects to the local Garnet cache before
+mapping. Head listings bypass the cache. Background repacking and deletion
+of standalone copies are not implemented.
 
 ### Operation logs and workspaces
 
@@ -144,35 +155,51 @@ so concurrent repacks are safe.
 - A client's local state (a pointer to the store and log, plus the rebuildable
   commit index) lives in a cache directory owned by the mount daemon.
 - `jj-lib` hardcodes `.jj` in its default workspace loader and on-disk
-  working copy. Garnet uses neither: `garnet-cli` has its own loader for
-  `.gn` (`workspace_dir.rs`), so `jj-lib` comes unmodified from crates.io.
+  working copy. Garnet uses neither: `garnet-api` has the loader, which looks
+  for `.gn/daemon.sock`, so `jj-lib` comes unmodified from crates.io.
+- Headless RPC/CLI integration tests use an ordinary directory. The daemon
+  binary requires a kernel mount and never falls back to a headless daemon.
 
 ### Mount daemon
 
 - A mount presents a virtual `.gn` directory at its root. It is not part of
   the repository tree and is never snapshotted.
-- The daemon listens on `<mount>/.gn/daemon.sock`. It binds the socket through
-  its own mount and keeps a descriptor open on it so the kernel never evicts
-  the inode the binding is attached to. (To be proven early in Phase 8.)
+- The daemon listens on `<mount>/.gn/daemon.sock`. It binds its listener
+  through the mount; the adapter creates a reserved socket inode on `MKNOD`.
 - Access: file mode 0600 plus an `SO_PEERCRED` check that the peer is the
   daemon's user.
-- Wire format: each message is a 4-byte big-endian length followed by a
-  protobuf body; strictly request then response on one connection.
-- Requests mirror jj's `WorkingCopy` interface:
+- Protocol: the tarpc service `garnet_api::Daemon`, as length-delimited
+  bincode frames. Requests on one connection are multiplexed and served
+  concurrently. `hello` checks the protocol version.
+- The command line has no direct access to the object store. `garnet-api`
+  implements jj-lib's traits on top of the service, and its workspace loader
+  assembles them into an ordinary jj `Workspace`:
 
-  | Request | Effect | Response |
-  |---|---|---|
-  | `Hello {protocol_version}` | Version check | Workspace id, store URL, daemon version |
-  | `State` | None | Current operation id and working-copy tree ids |
-  | `Lock` | Takes the working-copy lock for this connection | Operation id and tree at lock time |
-  | `Snapshot` | Flushes dirty buffers and writes the tree | New tree ids |
-  | `CheckOut {commit_id}` | Swaps the mounted tree; invalidates kernel caches | Counts of changed paths |
-  | `Reset {commit_id}` | Changes the recorded base without touching files | none |
-  | `Finish {operation_id}` | Records the new operation; releases the lock | none |
-  | `Shutdown` | Final snapshot, then unmount | none |
+  | jj-lib trait | Requests |
+  |---|---|
+  | `Backend` | `read_file`, `write_file`, `read_symlink`, `write_symlink`, `read_tree`, `write_tree`, `read_commit`, `write_commit`, `commit_signing_data`, `backend_gc` |
+  | `OpStore` | `read_view`, `write_view`, `read_operation`, `write_operation`, `resolve_operation_id_prefix`, `op_store_gc` |
+  | `OpHeadsStore` | `get_op_heads`, `update_op_heads` |
+  | `WorkingCopy` | `wc_state`, `wc_lock`, `wc_snapshot`, `wc_check_out`, `wc_reset`, `wc_rename_workspace`, `wc_finish`, `wc_unlock` |
 
-- The lock belongs to the connection, so a crashed jj process releases it when
-  its socket closes. `Snapshot`, `CheckOut`, `Reset` and `Finish` require it.
+- Working-copy requests: `wc_lock` takes the lock for the connection and
+  returns the operation and tree at that moment; `wc_snapshot` flushes dirty
+  buffers and returns the tree; `wc_check_out` swaps the mounted tree and
+  returns counts of changed paths; `wc_reset` changes the recorded base
+  without touching files; `wc_finish` records the new operation and releases
+  the lock. `shutdown` takes a final snapshot and stops the daemon.
+- The lock belongs to the connection, so a crashed `garnet` process releases
+  it when its socket closes. Everything but `wc_state` and `wc_lock` requires
+  it.
+- Signing keys stay with the client: it asks for the bytes to sign
+  (`commit_signing_data`), signs them, and sends the signature with
+  `write_commit`.
+- The commit index is not served over the socket. The daemon reports its
+  local state directory in `hello`, and clients on the same machine read and
+  extend jj's index files there directly.
+- Current limits: a file's contents travel in one message (1 GiB cap); copy
+  tracking is not carried; `garnet git` commands open the store themselves,
+  using the URL the daemon reports.
 
 ### Git sync
 
@@ -197,7 +224,7 @@ so concurrent repacks are safe.
 
 - [x] Create the Cargo workspace with the four crates
 - [x] Pin `jj-lib` / `jj-cli` 0.47.x, `object_store` 0.14, `fractal-fuse` 0.6
-- [ ] Add jj-fuse's licence texts and attribution for the vendored code
+- [x] Add jj-fuse's licence texts and attribution for the adapted callbacks
 - [x] Set up check commands: `cargo fmt`, `cargo test` (clippy is not installed in the sandbox)
 - [x] Add a test helper that builds a repo on an in-memory or tempdir store
 - [x] Port `jj-cli` into `garnet-cli` with its own `.gn` workspace loader; `jj-lib` is unpatched
@@ -214,7 +241,7 @@ so concurrent repacks are safe.
 - [x] `OpStore` implementation, including id prefix resolution by key-prefix listing
 - [x] `OpHeadsStore` implementation namespaced by workspace id
 - [x] Opening a workspace from the store with only a local cache directory (`local::open_workspace`)
-- [ ] Tests: ordinary jj commands (new, describe, rebase, squash, op log, undo) through the `garnet` binary. These passed against the on-disk working copy; that mode was removed, so they return with the mount (Phase 8)
+- [x] Tests: ordinary jj commands (new, describe, squash, op log, undo) through the `garnet` binary, against a daemon (`crates/garnet-cli/tests/cli.rs`)
 - [x] Tests: two writers on one store produce divergent operations that jj merges (library level)
 
 ### Phase 2: Git bridge
@@ -222,7 +249,7 @@ so concurrent repacks are safe.
 - [x] Build libgit2 with SHA-256 support (`git2` feature `unstable-sha256`); confirm fetch and push work against a SHA-256 remote
 - [x] Verify whether `git2` exposes custom object databases; otherwise write the `libgit2-sys` layer
 - [x] libgit2 object database backend reading from the store (read, read-header, exists)
-- [x] `garnet garnet git remote add|remove|list`
+- [x] `garnet git remote add|remove|list`
 - [x] Fetch into a local scratch pack, then bulk import into the store
 - [x] Import maintains the trunk operation log and remote bookmarks (`garnet git fetch --trunk`)
 - [x] Push with the same safety checks as `jj git push` (expected remote positions)
@@ -235,12 +262,12 @@ so concurrent repacks are safe.
 
 ### Phase 3: Scale
 
-- [ ] Pack format and writer; ranged-GET reader
-- [ ] Sharded pack index with immutable runs; lazy fetch and local caching
+- [x] Capped pack writer and whole-pack mmap reader
+- [x] Sharded pack index with immutable runs; lazy fetch and local caching
 - [ ] `jj garnet repack`: loose to packs, publish index runs, delete loose; safe under concurrency
-- [ ] Bulk import writes packs directly; repack orders file contents by path
-- [ ] Chunked large files: manifest format, chunked reads, dirty-chunk-only uploads
-- [ ] Size-bounded local disk cache and in-memory LRU
+- [x] Bulk import writes packs directly
+- [x] Chunked storage: manifest format, bounded reads, and shard reuse
+- [x] Bounded local disk cache and in-memory mapping cache
 - [ ] Concurrent and batched fetches; `Backend::concurrency` tuned
 - [ ] Commit-graph index: upload and download jj index segments and per-operation pointers
 - [ ] New workspaces fork an existing operation so the index is extended incrementally
@@ -257,15 +284,15 @@ so concurrent repacks are safe.
 
 ### Phase 5: Read-only mount
 
-- [ ] Vendor jj-fuse into `garnet-fuse`; port to upstream jj 0.47 and `fractal-fuse` 0.6
-- [ ] Split the filesystem core from the `fractal-fuse` binding so it is testable without a kernel mount
+- [x] Adapt jj-fuse's read-only callbacks to upstream jj 0.47 and `fractal-fuse` 0.6
+- [x] Split the filesystem core from the `fractal-fuse` binding so it is testable without a kernel mount
 - [ ] `jj mount <url> <mountpoint> [--workspace <id>]`; create and print a workspace id when omitted
 - [ ] `jj unmount` and `jj garnet workspace list`
-- [ ] Ranged reads through chunk manifests; sizes from tree entries, no per-file fetch for `stat`
-- [ ] Lazy inode creation, `forget`, bounded memory
+- [x] Ranged reads through chunk manifests (regular-file sizes come from file IDs)
+- [x] File handles retain only a standalone mapping or a shard manifest
 - [ ] Serve files immediately while the commit-graph index downloads in the background
 - [ ] Tests: core-level tests on an in-memory store
-- [ ] Tests: kernel-mount tests in the sandbox
+- [x] Tests: read-only kernel mount in the sandbox (`cargo test -p garnet-daemon --test api -- --ignored`)
 - [ ] Benchmark: mount and recursive grep on the kernel import
 
 ### Phase 6: Writable mount
@@ -294,11 +321,17 @@ so concurrent repacks are safe.
 ### Phase 8: jj inside the mount
 
 - [ ] Prototype: bind a Unix socket through the mount at `.gn/daemon.sock` and confirm clients can connect after cache pressure
-- [ ] Virtual `.gn` directory at the mount root, hidden from snapshots, so jj commands find the repo
-- [ ] Daemon protocol: length-prefixed protobuf messages, version handshake, peer-credential check
-- [ ] Connection-scoped working-copy lock
-- [ ] Custom `WorkingCopy` that speaks the protocol: `snapshot` flushes and returns the tree; `check_out` swaps the root tree
-- [ ] Tests: `new`, `edit`, `squash`, `describe`, `op restore` inside a mount
+- [x] Virtual `.gn` directory at the mount root, hidden from snapshots, so jj commands find the repo
+- [x] Daemon protocol: tarpc service in `garnet-api`, version handshake, peer-credential check
+- [x] `garnet-daemon`: opens the workspace and serves the socket through the mount
+- [x] jj-lib `Backend`, `OpStore`, `OpHeadsStore` and workspace loader as daemon clients
+- [x] Connection-scoped working-copy lock
+- [x] Custom `WorkingCopy` that speaks the protocol: `check_out` swaps the root tree
+- [ ] `snapshot` flushes real file changes (needs the writable mount, Phase 6; today it returns the checked-out tree)
+- [ ] Chunked or streamed file contents instead of one message per file
+- [ ] `garnet mount` / `garnet unmount` commands that start and stop the daemon
+- [x] Tests: `new`, `describe`, `squash`, `undo`, `op log` through the `garnet` binary against a daemon
+- [x] Tests: the same inside a kernel mount (`cargo test -p garnet-cli --test cli -- --ignored`)
 - [ ] Tests: `garnet git remote`, `fetch`, `fetch --trunk` and `push` through the binary inside a mount (the library round trips are already tested)
 
 ### Phase 9: Housekeeping

@@ -30,7 +30,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::workspace_dir::workspace_loader_factory as default_workspace_loader_factory;
 use bstr::ByteVec as _;
 use clap::ArgMatches;
 use clap::Command;
@@ -44,6 +43,7 @@ use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
 use futures::stream;
+use garnet_api::client::workspace_loader_factory as default_workspace_loader_factory;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 use indoc::indoc;
@@ -379,9 +379,7 @@ impl CommandHelper {
     ) -> Result<(UserSettings, ConfigEnv), CommandError> {
         let mut config_env = self.data.config_env.clone();
         let mut raw_config = self.data.raw_config.clone();
-        let repo_path = workspace_root
-            .join(crate::workspace_dir::DOT_DIR)
-            .join("repo");
+        let repo_path = workspace_root.join(garnet_api::DOT_DIR).join("repo");
         config_env.reset_repo_path(&repo_path);
         config_env.reload_repo_config(ui, &mut raw_config)?;
         config_env.reset_workspace_path(workspace_root);
@@ -495,16 +493,11 @@ impl CommandHelper {
             .await
         {
             Ok(stats) => (workspace_command, stats),
-            Err(err @ RunnerError::StaleWorkingCopy(_)) => {
-                let auto_update_stale = self.settings().get_bool("snapshot.auto-update-stale")?;
-                if !auto_update_stale {
-                    return Err(err.into());
-                }
-
-                // We detected the working copy was stale and the client is configured to
-                // auto-update-stale, so let's do that now. We need to do it up here, not at a
-                // lower level (e.g. inside snapshot_working_copy()) to avoid recursive locking
-                // of the working copy.
+            Err(RunnerError::StaleWorkingCopy(_)) => {
+                // A stale working copy is always brought up to date here; there
+                // is no separate command for it. We need to do it up here, not at a
+                // lower level (e.g. inside snapshot_working_copy()) to avoid recursive
+                // locking of the working copy.
                 let WorkspaceCommandHelper { workspace, env, .. } = workspace_command;
                 self.recover_stale_working_copy_impl(ui, workspace, env, &git_import_export_lock)
                     .await?
@@ -619,20 +612,6 @@ impl CommandHelper {
                 &self.data.working_copy_factories,
             )
             .map_err(|err| map_workspace_load_error(err, None))
-    }
-
-    /// Note that unless you have a good reason not to do so, you should always
-    /// call [`print_snapshot_stats`] with the [`SnapshotStats`] returned by
-    /// this function to present possible untracked files to the user.
-    pub async fn recover_stale_working_copy(
-        &self,
-        ui: &Ui,
-    ) -> Result<(WorkspaceCommandHelper, SnapshotStats), CommandError> {
-        let workspace = self.load_workspace()?;
-        let env = self.workspace_environment(ui, &workspace)?;
-        let git_import_export_lock = env.base.lock_git_import_export(&workspace)?;
-        self.recover_stale_working_copy_impl(ui, workspace, env, &git_import_export_lock)
-            .await
     }
 
     async fn recover_stale_working_copy_impl(
@@ -1075,7 +1054,6 @@ impl WorkspaceCommandEnvironment {
         Ok(GitIgnoreFile::empty())
     }
 
-
     pub fn template_aliases_map(&self) -> &TemplateAliasesMap {
         &self.template_aliases_map
     }
@@ -1422,11 +1400,11 @@ impl WorkspaceCommandHelper {
             locked_ws.locked_wc(),
             &self.user_repo.repo,
             workspace_name,
-            "RECOVERY COMMIT FROM `garnet workspace update-stale`
+            "RECOVERY COMMIT FROM A STALE WORKING COPY
 
 This commit contains changes that were written to the working copy by an
-operation that was subsequently lost (or was at least unavailable when you ran
-`garnet workspace update-stale`). Because the operation was lost, we don't know
+operation that was subsequently lost (or was at least unavailable when the
+working copy was brought up to date). Because the operation was lost, we don't know
 what the parent commits are supposed to be. That means that the diff compared
 to the current parents may contain changes from multiple commits.
 ",
@@ -1920,8 +1898,7 @@ to the current parents may contain changes from multiple commits.
         &mut self,
         ui: &Ui,
         config: &SnapshotConfig,
-        #[expect(unused_variables)]
-        git_import_export_lock: &GitImportExportLock,
+        #[expect(unused_variables)] git_import_export_lock: &GitImportExportLock,
     ) -> Result<SnapshotStats, RunnerError> {
         let workspace_name = self.workspace_name().to_owned();
         let repo = self.repo().clone();
@@ -1995,7 +1972,6 @@ to the current parents may contain changes from multiple commits.
                 .map_err(RunnerError::event_sink)?;
             }
 
-
             let repo = self
                 .options
                 .maybe_commit_transaction(tx, "snapshot working copy")
@@ -2012,7 +1988,6 @@ to the current parents may contain changes from multiple commits.
                 .map_err(RunnerError::event_sink)?;
             }
         }
-
 
         if self.options.integrate_operation {
             locked_ws
@@ -2076,8 +2051,7 @@ to the current parents may contain changes from multiple commits.
         ui: &Ui,
         mut tx: Transaction,
         description: impl Into<String>,
-        #[expect(unused_variables)]
-        git_import_export_lock: &GitImportExportLock,
+        #[expect(unused_variables)] git_import_export_lock: &GitImportExportLock,
     ) -> Result<(), RunnerError> {
         let old_repo = tx.base_repo().clone();
 
@@ -2125,7 +2099,6 @@ to the current parents may contain changes from multiple commits.
         } else {
             maybe_new_wc_commit
         };
-
 
         self.user_repo = ReadonlyUserRepo::new(
             self.options
@@ -2240,7 +2213,6 @@ pub async fn export_working_copy_changes_to_git(
 ) -> Result<(), CommandError> {
     Ok(())
 }
-
 
 /// Reports changes to the repo and the working copy using the workspace's
 /// templates.
@@ -2669,7 +2641,7 @@ impl WorkspaceCommandTransaction<'_> {
 
 pub fn find_workspace_dir(cwd: &Path) -> &Path {
     cwd.ancestors()
-        .find(|path| path.join(crate::workspace_dir::DOT_DIR).is_dir())
+        .find(|path| path.join(garnet_api::DOT_DIR).is_dir())
         .unwrap_or(cwd)
 }
 

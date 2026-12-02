@@ -211,6 +211,5 @@ pub async fn cmd_bookmark_list(
         )?;
     }
 
-
     Ok(())
 }

@@ -293,9 +293,8 @@ impl From<RunnerError> for CommandError {
                     short_operation_hash(&wc_op_id)
                 ))
                 .hinted(
-                    "Run `garnet workspace update-stale` to update it.
-See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy \
-                     for more information.",
+                    "It is updated automatically by the next command that snapshots the working \
+                     copy.",
                 ),
                 StaleWorkingCopyError::SiblingOperation {
                     repo_op_id,
@@ -313,9 +312,8 @@ See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy \
                 )),
                 StaleWorkingCopyError::OperationNotFound(_) => {
                     user_error("Could not read working copy's operation.").hinted(
-                        "Run `garnet workspace update-stale` to recover.
-See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy \
-                         for more information.",
+                        "It is recovered automatically by the next command that snapshots the \
+                         working copy.",
                     )
                 }
             },
@@ -682,7 +680,6 @@ impl From<TrailerParseError> for CommandError {
         user_error(err)
     }
 }
-
 
 impl From<RevsetEvaluationError> for CommandError {
     fn from(err: RevsetEvaluationError) -> Self {

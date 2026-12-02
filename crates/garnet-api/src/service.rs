@@ -61,7 +61,7 @@ pub trait Daemon {
     // Working copy. Everything but `wc_state` and `wc_lock` requires the
     // lock, which belongs to the connection and is released when the
     // connection closes.
-    /// The operation and tree the mount currently shows.
+    /// The operation and base tree recorded for the mount.
     async fn wc_state() -> ApiResult<WorkingCopyState>;
     /// Waits for the working-copy lock and returns the state at that moment.
     async fn wc_lock() -> ApiResult<WorkingCopyState>;

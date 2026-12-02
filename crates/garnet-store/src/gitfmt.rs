@@ -153,32 +153,6 @@ pub fn split_file_id(id: &FileId) -> Result<(Oid, u64), FormatError> {
     Ok((oid, size))
 }
 
-pub fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-pub fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    let mut shift = 0;
-    loop {
-        let byte = *data.get(*pos)?;
-        *pos += 1;
-        value |= u64::from(byte & 0x7f).checked_shl(shift)?;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-        shift += 7;
-    }
-}
-
 /// One entry of a git tree object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitTreeEntry {
@@ -267,33 +241,6 @@ impl StoredTree {
         hash_object("tree", &self.git)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.git.len() + self.sizes.len() * 3 + 5);
-        write_varint(&mut out, self.git.len() as u64);
-        out.extend_from_slice(&self.git);
-        for size in &self.sizes {
-            write_varint(&mut out, *size);
-        }
-        out
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
-        let err = |msg: &str| FormatError::Stored(msg.to_owned());
-        let mut pos = 0;
-        let git_len =
-            read_varint(data, &mut pos).ok_or_else(|| err("missing tree length"))? as usize;
-        let git = data
-            .get(pos..pos + git_len)
-            .ok_or_else(|| err("truncated tree"))?
-            .to_vec();
-        pos += git_len;
-        let mut sizes = Vec::new();
-        while pos < data.len() {
-            sizes.push(read_varint(data, &mut pos).ok_or_else(|| err("bad size"))?);
-        }
-        Ok(Self { git, sizes })
-    }
-
     /// Builds a stored tree from git entries, each regular file paired with
     /// its size.
     pub fn from_entries(mut entries: Vec<(GitTreeEntry, Option<u64>)>) -> Self {
@@ -331,32 +278,26 @@ impl StoredTree {
     /// Converts a jj tree into its stored form.
     pub fn from_jj(tree: &Tree) -> Result<Self, FormatError> {
         let mut entries = Vec::new();
-        let mut sizes_by_name = Vec::new();
         for entry in tree.entries() {
             let name = entry.name().as_internal_str().as_bytes().to_vec();
-            let (mode, oid) = match entry.value() {
+            let (mode, oid, size) = match entry.value() {
                 TreeValue::File { id, executable, .. } => {
                     let (oid, size) = split_file_id(id)?;
-                    sizes_by_name.push((name.clone(), size));
-                    (if *executable { MODE_EXEC } else { MODE_FILE }, oid)
+                    (
+                        if *executable { MODE_EXEC } else { MODE_FILE },
+                        oid,
+                        Some(size),
+                    )
                 }
-                TreeValue::Symlink(id) => (MODE_SYMLINK, oid_from_slice(id.as_bytes())?),
-                TreeValue::Tree(id) => (MODE_TREE, oid_from_slice(id.as_bytes())?),
-                TreeValue::GitSubmodule(id) => (MODE_SUBMODULE, oid_from_slice(id.as_bytes())?),
+                TreeValue::Symlink(id) => (MODE_SYMLINK, oid_from_slice(id.as_bytes())?, None),
+                TreeValue::Tree(id) => (MODE_TREE, oid_from_slice(id.as_bytes())?, None),
+                TreeValue::GitSubmodule(id) => {
+                    (MODE_SUBMODULE, oid_from_slice(id.as_bytes())?, None)
+                }
             };
-            entries.push(GitTreeEntry { mode, name, oid });
+            entries.push((GitTreeEntry { mode, name, oid }, size));
         }
-        let git = encode_git_tree(&mut entries);
-        // Sizes follow git entry order, which the sort above established.
-        let mut sizes = Vec::with_capacity(sizes_by_name.len());
-        for entry in entries.iter().filter(|e| e.is_regular_file()) {
-            let (_, size) = sizes_by_name
-                .iter()
-                .find(|(name, _)| *name == entry.name)
-                .expect("size recorded for every regular file");
-            sizes.push(*size);
-        }
-        Ok(Self { git, sizes })
+        Ok(Self::from_entries(entries))
     }
 
     /// Converts the stored form into a jj tree.
@@ -592,7 +533,7 @@ pub fn synthetic_change_id(commit_id: &[u8]) -> ChangeId {
 
 /// Removes the signature header from raw commit bytes, yielding the data that
 /// was signed.
-fn strip_signature(data: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_signature(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0;
     let mut skipping = false;
@@ -626,6 +567,15 @@ pub fn commit_to_jj(
     root_commit_id: &CommitId,
 ) -> Result<Commit, FormatError> {
     let git = GitCommit::parse(data)?;
+    commit_fields_to_jj(id, &git, root_commit_id, || strip_signature(data))
+}
+
+pub(crate) fn commit_fields_to_jj(
+    id: &[u8],
+    git: &GitCommit,
+    root_commit_id: &CommitId,
+    signature_data: impl FnOnce() -> Vec<u8>,
+) -> Result<Commit, FormatError> {
     let change_id = git
         .header(CHANGE_ID_HEADER)
         .and_then(ChangeId::try_from_reverse_hex)
@@ -665,7 +615,7 @@ pub fn commit_to_jj(
         .header(SIGNATURE_HEADER)
         .or_else(|| git.header("gpgsig"))
         .map(|sig| SecureSig {
-            data: strip_signature(data),
+            data: signature_data(),
             sig: sig.to_vec(),
         });
     Ok(Commit {

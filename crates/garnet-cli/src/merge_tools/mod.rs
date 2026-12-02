@@ -15,7 +15,6 @@
 mod builtin;
 mod external;
 
-
 use bstr::ByteSlice as _;
 use futures::future::try_join_all;
 use jj_lib::backend::BackendError;

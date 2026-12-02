@@ -26,6 +26,7 @@ bench = ["dep:criterion"]
 test-fakes = ["jj-lib/testing"]
 
 [dependencies]
+garnet-api.workspace = true
 garnet-git.workspace = true
 garnet-store.workspace = true
 jj-lib.workspace = true
@@ -87,3 +88,5 @@ nix = { version = "0.31.3", features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+garnet-daemon.workspace = true
+tokio = { workspace = true }

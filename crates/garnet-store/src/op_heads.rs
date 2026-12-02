@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_heads_store::OpHeadsStoreLock;
 use jj_lib::op_store::OperationId;
 
+use crate::op_archive::{OPERATION_ID_LENGTH, StoredOpHead};
 use crate::op_store::GarnetOpStore;
 use crate::remote::Remote;
 
@@ -65,15 +65,34 @@ impl GarnetOpHeadsStore {
             .list(&self.dir())
             .await
             .map_err(|err| OpHeadsStoreError::Read(err.into()))?;
-        Ok(names.iter().filter_map(OperationId::try_from_hex).collect())
+        Ok(names
+            .iter()
+            .filter_map(OperationId::try_from_hex)
+            .filter(|id| id.as_bytes().len() == OPERATION_ID_LENGTH)
+            .collect())
     }
 
     /// Records `id` as a head without removing any other.
     pub async fn add_head(&self, id: &OperationId) -> Result<(), OpHeadsStoreError> {
         let hex = id.hex();
+        let write_error =
+            |source: Box<dyn std::error::Error + Send + Sync>| OpHeadsStoreError::Write {
+                new_op_id: id.clone(),
+                source,
+            };
+        let stored = StoredOpHead {
+            id: id
+                .as_bytes()
+                .try_into()
+                .map_err(|err| write_error(Box::new(err)))?,
+        };
+        let data = stored
+            .encode_record()
+            .map_err(|err| write_error(err.into()))?;
         self.remote
-            .put(&format!("{}/{hex}", self.dir()), Bytes::from(hex.clone()))
+            .put_if_absent(&format!("{}/{hex}", self.dir()), data)
             .await
+            .map(|_| ())
             .map_err(|err| OpHeadsStoreError::Write {
                 new_op_id: id.clone(),
                 source: err.into(),

@@ -1,0 +1,19 @@
+[package]
+name = "garnet-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+garnet-store.workspace = true
+jj-lib.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+tarpc.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing.workspace = true

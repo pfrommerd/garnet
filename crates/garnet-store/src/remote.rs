@@ -1,0 +1,277 @@
+//! Connection to the object store that holds a repository.
+//!
+//! All I/O runs on a dedicated tokio runtime so that callers may use any
+//! executor (jj polls backend futures from arbitrary contexts).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+
+use bytes::Bytes;
+use futures::TryStreamExt as _;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
+use object_store::PutMode;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjPath;
+use thiserror::Error;
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum RemoteError {
+    #[error("Invalid store URL '{url}'")]
+    InvalidUrl {
+        url: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Object store error at '{key}'")]
+    Store {
+        key: String,
+        #[source]
+        source: object_store::Error,
+    },
+    #[error("Object store task failed")]
+    Join(#[source] tokio::task::JoinError),
+}
+
+impl RemoteError {
+    /// Whether the error means the object doesn't exist.
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Store {
+                source: object_store::Error::NotFound { .. },
+                ..
+            }
+        )
+    }
+}
+
+pub type RemoteResult<T> = Result<T, RemoteError>;
+
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("garnet-io")
+        .enable_all()
+        .build()
+        .expect("failed to start garnet I/O runtime")
+});
+
+/// Handle to the runtime that performs object store I/O.
+pub fn runtime() -> &'static tokio::runtime::Handle {
+    RUNTIME.handle()
+}
+
+/// Runs `fut` on the I/O runtime and waits for it from any executor.
+pub async fn on_runtime<T, F>(fut: F) -> RemoteResult<T>
+where
+    F: Future<Output = RemoteResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    RUNTIME.spawn(fut).await.map_err(RemoteError::Join)?
+}
+
+static MEMORY_STORES: LazyLock<Mutex<HashMap<String, Arc<InMemory>>>> =
+    LazyLock::new(Default::default);
+static OPEN_REMOTES: LazyLock<Mutex<HashMap<String, Arc<Remote>>>> =
+    LazyLock::new(Default::default);
+
+/// A repository location inside an object store.
+#[derive(Debug)]
+pub struct Remote {
+    url: String,
+    store: Arc<dyn ObjectStore>,
+    prefix: ObjPath,
+}
+
+impl Remote {
+    /// Opens the store named by `url`. Remotes are shared per URL within a
+    /// process so that caches and connections are reused.
+    ///
+    /// Supported schemes are whatever `object_store` was built with (`s3://`,
+    /// `file://`), plus `memory://<name>[/<prefix>]` for in-process stores.
+    pub fn open(url: &str) -> RemoteResult<Arc<Self>> {
+        let mut open = OPEN_REMOTES.lock().unwrap();
+        if let Some(remote) = open.get(url) {
+            return Ok(remote.clone());
+        }
+        let invalid = |source: Box<dyn std::error::Error + Send + Sync>| RemoteError::InvalidUrl {
+            url: url.to_owned(),
+            source,
+        };
+        let parsed = Url::parse(url).map_err(|err| invalid(err.into()))?;
+        let (store, prefix): (Arc<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "memory" {
+            let name = parsed.host_str().unwrap_or("").to_owned();
+            let store = MEMORY_STORES
+                .lock()
+                .unwrap()
+                .entry(name)
+                .or_insert_with(|| Arc::new(InMemory::new()))
+                .clone();
+            let prefix = ObjPath::parse(parsed.path()).map_err(|err| invalid(err.into()))?;
+            (store, prefix)
+        } else {
+            // Credentials and endpoints come from the environment, using the
+            // same variable names the cloud SDKs use.
+            let options = std::env::vars().filter_map(|(key, value)| {
+                let lower = key.to_ascii_lowercase();
+                ["aws_", "google_", "azure_"]
+                    .iter()
+                    .any(|p| lower.starts_with(p))
+                    .then_some((lower, value))
+            });
+            let _guard = RUNTIME.enter();
+            let (store, prefix) = object_store::parse_url_opts(&parsed, options)
+                .map_err(|err| invalid(err.into()))?;
+            (Arc::from(store), prefix)
+        };
+        let remote = Arc::new(Self {
+            url: url.to_owned(),
+            store,
+            prefix,
+        });
+        open.insert(url.to_owned(), remote.clone());
+        Ok(remote)
+    }
+
+    /// Wraps an existing store. Intended for tests.
+    pub fn with_store(url: &str, store: Arc<dyn ObjectStore>, prefix: &str) -> Arc<Self> {
+        Arc::new(Self {
+            url: url.to_owned(),
+            store,
+            prefix: ObjPath::from(prefix),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn object_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    fn path(&self, key: &str) -> ObjPath {
+        let mut path = self.prefix.clone();
+        for part in key.split('/').filter(|part| !part.is_empty()) {
+            path = path.join(part);
+        }
+        path
+    }
+
+    /// Reads a whole object, or `None` if it doesn't exist.
+    pub async fn get(&self, key: &str) -> RemoteResult<Option<Bytes>> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            match store.get(&path).await {
+                Ok(result) => match result.bytes().await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(source) => Err(RemoteError::Store { key, source }),
+                },
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(source) => Err(RemoteError::Store { key, source }),
+            }
+        })
+        .await
+    }
+
+    /// Reads a byte range of an object.
+    pub async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> RemoteResult<Bytes> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            store
+                .get_range(&path, range)
+                .await
+                .map_err(|source| RemoteError::Store { key, source })
+        })
+        .await
+    }
+
+    /// Writes an object, replacing any existing one.
+    pub async fn put(&self, key: &str, data: Bytes) -> RemoteResult<()> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            store
+                .put(&path, PutPayload::from_bytes(data))
+                .await
+                .map(|_| ())
+                .map_err(|source| RemoteError::Store { key, source })
+        })
+        .await
+    }
+
+    /// Writes an object only if none exists at `key`. Returns whether this
+    /// call created it.
+    pub async fn put_if_absent(&self, key: &str, data: Bytes) -> RemoteResult<bool> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            let options = PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            };
+            match store
+                .put_opts(&path, PutPayload::from_bytes(data), options)
+                .await
+            {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+                Err(source) => Err(RemoteError::Store { key, source }),
+            }
+        })
+        .await
+    }
+
+    /// Deletes an object. Deleting a missing object is not an error.
+    pub async fn delete(&self, key: &str) -> RemoteResult<()> {
+        let store = self.store.clone();
+        let path = self.path(key);
+        let key = key.to_owned();
+        on_runtime(async move {
+            match store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(source) => Err(RemoteError::Store { key, source }),
+            }
+        })
+        .await
+    }
+
+    /// Lists the keys below the directory `dir`, relative to `dir`.
+    pub async fn list(&self, dir: &str) -> RemoteResult<Vec<String>> {
+        let store = self.store.clone();
+        let path = self.path(dir);
+        let dir = dir.to_owned();
+        on_runtime(async move {
+            let metas: Vec<_> = store
+                .list(Some(&path))
+                .try_collect()
+                .await
+                .map_err(|source| RemoteError::Store {
+                    key: dir.clone(),
+                    source,
+                })?;
+            let base_len = path.as_ref().len();
+            Ok(metas
+                .into_iter()
+                .map(|meta| {
+                    let full: &str = meta.location.as_ref();
+                    full[base_len..].trim_start_matches('/').to_owned()
+                })
+                .collect())
+        })
+        .await
+    }
+}

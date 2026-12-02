@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97.1"
+
+[workspace.dependencies]
+garnet-store = { path = "crates/garnet-store" }
+garnet-git = { path = "crates/garnet-git" }
+garnet-fuse = { path = "crates/garnet-fuse" }
+garnet-api = { path = "crates/garnet-api" }
+garnet-daemon = { path = "crates/garnet-daemon" }
+
+jj-lib = { version = "0.47.1", default-features = false }
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws"] }
+
+async-trait = "0.1.89"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3.32"
+itertools = "0.15"
+pollster = "1.0.1"
+prost = "0.14.3"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+smallvec = "1.16"
+tarpc = { version = "0.38", features = ["serde-transport", "serde-transport-bincode", "tokio1"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+url = "2"
+zstd = "0.13"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1

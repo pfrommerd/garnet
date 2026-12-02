@@ -1,0 +1,26 @@
+[package]
+name = "garnet-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Network transports need OpenSSL at build time, so they are opt-in.
+https = ["git2/https"]
+ssh = ["git2/ssh"]
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+garnet-store.workspace = true
+git2 = { version = "0.21", default-features = false, features = ["unstable-sha256", "vendored-libgit2"] }
+jj-lib.workspace = true
+libc = "0.2"
+libgit2-sys = { version = "0.18", default-features = false }
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+futures.workspace = true

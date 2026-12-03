@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+garnet-search = { path = "crates/garnet-search" }
 garnet-store = { path = "crates/garnet-store" }
 garnet-repo = { path = "crates/garnet-repo" }
 garnet-acl = { path = "crates/garnet-acl" }

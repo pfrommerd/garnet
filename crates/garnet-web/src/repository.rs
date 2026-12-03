@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
+use garnet_repo::WorkspaceId;
 use jj_lib::backend::{
     BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
 };
@@ -14,7 +15,22 @@ use jj_lib::matchers::EverythingMatcher;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OpStoreError, OperationId, RefTarget};
 use jj_lib::operation::Operation;
-use jj_lib::ref_name::WorkspaceNameBuf;
+
+pub(crate) fn workspace_id(key: &str) -> Result<WorkspaceId> {
+    if key == "trunk" {
+        Ok(WorkspaceId::TRUNK)
+    } else {
+        key.parse()
+            .map_err(|_| bad_request("invalid workspace").into())
+    }
+}
+fn workspace_key(id: WorkspaceId) -> String {
+    if id == WorkspaceId::TRUNK {
+        "trunk".into()
+    } else {
+        id.to_string()
+    }
+}
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::revset::ResolvedRevsetExpression;
@@ -26,9 +42,114 @@ use url::form_urlencoded;
 
 pub(crate) type Result<T> = topcoat::Result<T>;
 
+pub(crate) enum Sources {
+    Catalog {
+        repository: Arc<dyn garnet_repo::session::CommandRepository>,
+        settings: jj_lib::settings::UserSettings,
+        selected: Option<garnet_repo::WorkspaceId>,
+    },
+    #[cfg(test)]
+    Single(RepoLoader, WorkspaceId),
+}
+pub(crate) struct Selection {
+    pub source: Repository,
+    pub key: String,
+    pub choices: Vec<(String, String)>,
+}
+impl Sources {
+    pub async fn edit_file(
+        &self,
+        workspace: garnet_repo::WorkspaceId,
+        edit: garnet_repo::file_edit::FileEdit,
+    ) -> Result<garnet_repo::file_edit::Saved> {
+        match self {
+            Self::Catalog { repository, .. } => {
+                let repository = repository.clone();
+                local_query(move || async move {
+                    repository
+                        .edit_file(workspace, edit)
+                        .await
+                        .map_err(|e| bad_request(e.to_string()).into())
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Single(..) => Err(not_found().into()),
+        }
+    }
+    pub async fn workspace(&self, key: &str) -> Result<Arc<dyn garnet_repo::Workspace>> {
+        let scope = workspace_id(key)?.into();
+        match self {
+            Self::Catalog { repository, .. } => {
+                let repository = repository.clone();
+                local_query(move || async move {
+                    repository
+                        .workspace(scope)
+                        .await
+                        .map_err(|e| read_error(std::io::Error::other(e)))
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Single(..) => Err(not_found().into()),
+        }
+    }
+    pub async fn select(&self, key: Option<String>) -> Result<Selection> {
+        match self {
+            #[cfg(test)]
+            Self::Single(loader, workspace) => Ok(Selection {
+                source: Repository {
+                    loader: loader.clone(),
+                    workspace: *workspace,
+                },
+                key: "test".into(),
+                choices: vec![("test".into(), "Test".into())],
+            }),
+            Self::Catalog {
+                repository,
+                settings,
+                selected,
+            } => {
+                let repo = repository.clone();
+                let settings = settings.clone();
+                let selected = *selected;
+                local_query(move || async move {
+                    let entries = repo
+                        .list()
+                        .await
+                        .map_err(|e| read_error(std::io::Error::other(e)))?;
+                    let choices = entries
+                        .iter()
+                        .filter(|e| e.reachable)
+                        .map(|e| (workspace_key(e.id), e.name.clone()))
+                        .collect();
+                    let workspace = key
+                        .as_deref()
+                        .map(workspace_id)
+                        .transpose()?
+                        .or(selected)
+                        .unwrap_or(WorkspaceId::TRUNK);
+                    if !entries.iter().any(|e| e.reachable && e.id == workspace) {
+                        return Err(not_found().into());
+                    }
+                    let key = workspace_key(workspace);
+                    let loader = repo
+                        .loader(&settings, workspace.into())
+                        .map_err(|e| read_error(std::io::Error::other(e)))?;
+                    Ok(Selection {
+                        source: Repository { loader, workspace },
+                        key,
+                        choices,
+                    })
+                })
+                .await
+            }
+        }
+    }
+}
 pub(crate) struct Repository {
     pub loader: RepoLoader,
-    pub workspace: Option<WorkspaceNameBuf>,
+    pub workspace: WorkspaceId,
 }
 
 impl Repository {
@@ -71,11 +192,17 @@ impl Repository {
         })
     }
 
+    pub fn default_ref(&self) -> &'static str {
+        if self.workspace == WorkspaceId::TRUNK {
+            "local:main"
+        } else {
+            "@"
+        }
+    }
+
     pub fn revisions(&self, repo: &ReadonlyRepo) -> Vec<Revision> {
         let mut revisions = Vec::new();
-        if let Some(workspace) = &self.workspace
-            && let Some(id) = repo.view().get_wc_commit_id(workspace)
-        {
+        if let Some(id) = self.workspace.working_copy_commit(repo.view().store_view()) {
             revisions.push(Revision::new("@", "@ · Working copy", id, 0));
         }
         for (name, targets) in repo.view().bookmarks() {
@@ -137,7 +264,7 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    fn new(key: &str, label: &str, id: &CommitId, priority: u8) -> Self {
+    pub(crate) fn new(key: &str, label: &str, id: &CommitId, priority: u8) -> Self {
         Self {
             key: key.to_owned(),
             label: label.to_owned(),

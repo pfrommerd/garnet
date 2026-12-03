@@ -8,7 +8,8 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use futures::{AsyncRead, stream::BoxStream};
 use garnet_repo::{
-    CreateMode, Repository, Result, WorkspaceHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
+    CreateMode, Repository, Result, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo,
+    WorkspaceProvider,
 };
 use jj_lib::backend::{
     Backend, BackendResult, ChangeId, Commit, CommitId, CopyHistory, CopyId, CopyRecord, FileId,
@@ -33,10 +34,12 @@ use crate::{Remote, S3Backend, S3OpStore};
 
 #[derive(Debug)]
 pub struct ObjectStoreRepository {
+    pub search: Arc<garnet_search::Index>,
     io: Arc<Remote>,
     backend: Arc<S3Backend>,
     ops: S3OpStore,
     index: DefaultIndexStore,
+    index_admin_lock: tokio::sync::Mutex<()>,
     submodules: DefaultSubmoduleStore,
     workspaces: ObjectWorkspaceProvider,
     state: PathBuf,
@@ -63,13 +66,29 @@ impl ObjectStoreRepository {
                 root_commit_id: backend.root_commit_id().clone(),
             },
         );
+        use sha2::Digest as _;
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
+        let dir = cache.filter(|_| !location.is_empty()).map_or_else(
+            || state.join("code-search"),
+            |p| {
+                p.join("garnet/code-search")
+                    .join(crate::gitfmt::hex(&sha2::Sha256::digest(
+                        location.as_bytes(),
+                    )))
+            },
+        );
         Ok(Self {
+            search: Arc::new(garnet_search::Index::new(&dir)),
             workspaces: ObjectWorkspaceProvider::new(io.clone(), Some(state)),
             state: state.to_owned(),
             io,
             backend,
             ops,
             index: DefaultIndexStore::load(&index_path),
+            index_admin_lock: Default::default(),
             submodules: DefaultSubmoduleStore::load(&state.join("submodule_store")),
         })
     }
@@ -85,19 +104,106 @@ impl ObjectStoreRepository {
     pub fn state_dir(&self) -> &Path {
         &self.state
     }
-    pub fn trunk(&self) -> WorkspaceHandle {
-        self.workspaces.bind([0; 16].into(), TRUNK_LOG)
+    pub async fn index_admin(
+        &self,
+        op: &Operation,
+        store: &Arc<jj_lib::store::Store>,
+        action: garnet_repo::index::IndexAction,
+    ) -> Result<garnet_repo::index::IndexStats> {
+        let _guard = self.index_admin_lock.lock().await;
+        self.index_stats(op, store, action).await
+    }
+
+    pub async fn index_snapshot(
+        &self,
+        op: &Operation,
+        store: &Arc<jj_lib::store::Store>,
+        cached: Vec<String>,
+    ) -> Result<garnet_repo::index::Snapshot> {
+        use jj_lib::object_id::ObjectId as _;
+        let _guard = self.index_admin_lock.lock().await;
+        let root = self.state.join("index");
+        let stats = self
+            .index_stats(op, store, garnet_repo::index::IndexAction::Inspect)
+            .await?;
+        let cached: std::collections::HashSet<_> = cached.into_iter().collect();
+        let mut segments = vec![];
+        for (changed, levels) in [
+            (false, stats.commit_levels),
+            (true, stats.changed_path_levels),
+        ] {
+            let sub = if changed { "changed_paths" } else { "segments" };
+            for level in levels {
+                let key = format!("{sub}/{}", level.name);
+                if !cached.contains(&key) {
+                    segments.push((changed, level.name, std::fs::read(root.join(key))?));
+                }
+            }
+        }
+        let association = std::fs::read(root.join("op_links").join(op.id().hex()))?;
+        Ok(garnet_repo::index::Snapshot {
+            association,
+            segments,
+        })
+    }
+
+    async fn index_stats(
+        &self,
+        op: &Operation,
+        store: &Arc<jj_lib::store::Store>,
+        action: garnet_repo::index::IndexAction,
+    ) -> Result<garnet_repo::index::IndexStats> {
+        use garnet_repo::index::IndexAction;
+        match action {
+            IndexAction::Rebuild => {
+                self.index.reinit()?;
+                Ok(self
+                    .index
+                    .build_index_at_operation(op, store)
+                    .await?
+                    .stats()
+                    .into())
+            }
+            IndexAction::Inspect => {
+                let idx = self.index.get_index_at_op(op, store).await?;
+                Ok(idx
+                    .downcast_ref::<jj_lib::default_index::DefaultReadonlyIndex>()
+                    .ok_or("unexpected index format")?
+                    .stats()
+                    .into())
+            }
+            IndexAction::ChangedPaths(limit) => {
+                self.index.get_index_at_op(op, store).await?;
+                Ok(self
+                    .index
+                    .build_changed_path_index_at_operation(op.id(), store, limit, |_| {})
+                    .await?
+                    .stats()
+                    .into())
+            }
+        }
+    }
+    pub fn trunk(&self) -> WorkspaceHeadsHandle {
+        self.workspaces.bind(WorkspaceId::TRUNK, TRUNK_LOG)
     }
 }
 #[async_trait]
 impl WorkspaceProvider for ObjectStoreRepository {
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.workspaces.list_workspaces().await
+        let mut entries = self.workspaces.list_workspaces().await?;
+        entries.insert(0, WorkspaceInfo::trunk());
+        Ok(entries)
     }
     async fn workspace_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
+        if id == WorkspaceId::TRUNK {
+            return Ok(Some(WorkspaceInfo::trunk()));
+        }
         self.workspaces.workspace_info(id).await
     }
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle> {
+    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle> {
+        if *id == WorkspaceId::TRUNK {
+            return Ok(self.trunk());
+        }
         self.workspaces.open_workspace(id).await
     }
     async fn create_workspace(
@@ -106,14 +212,23 @@ impl WorkspaceProvider for ObjectStoreRepository {
         bases: &[OperationId],
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
+        if name == "trunk" {
+            return Err("trunk is the permanent repository workspace".into());
+        }
         self.workspaces.create_workspace(name, bases, mode).await
     }
     async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
+        if id == WorkspaceId::TRUNK {
+            return Err("trunk cannot be abandoned".into());
+        }
         self.workspaces.abandon_workspace(id).await
     }
 }
 #[async_trait]
 impl Repository for ObjectStoreRepository {
+    fn commit_aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
+        self.backend.clone()
+    }
     fn boxed_backend(&self) -> Box<dyn Backend> {
         Box::new(self.backend.as_ref().clone())
     }

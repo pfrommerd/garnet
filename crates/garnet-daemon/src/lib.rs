@@ -53,7 +53,7 @@ pub struct DaemonConfig {
     pub store_url: String,
     /// Backing URL for local/ workspace metadata. None uses daemon-private memory.
     pub local_store_url: Option<String>,
-    /// A workspace selector; `None` leaves the mount empty until create or switch.
+    /// A workspace selector; `None` leaves the mount empty until a switch.
     pub workspace_id: Option<String>,
     /// The directory the workspace appears in.
     pub mount_point: PathBuf,

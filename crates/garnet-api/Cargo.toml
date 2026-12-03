@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true
+tempfile.workspace = true
 garnet-store.workspace = true
 jj-lib.workspace = true
 serde_with.workspace = true

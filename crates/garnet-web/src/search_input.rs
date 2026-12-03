@@ -1,0 +1,154 @@
+//! One URL query for both search fields and every filter shortcut.
+use garnet_repo::search::{CommitQuery, FileQuery};
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Query {
+    pub filters: Vec<(String, String)>,
+    pub text: String,
+}
+impl Query {
+    pub fn parse(raw: &str) -> Self {
+        let mut q = Self::default();
+        let mut plain = String::new();
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let trim = rest.trim_start();
+            let space = &rest[..rest.len() - trim.len()];
+            rest = trim;
+            if rest.is_empty() {
+                break;
+            }
+            let mut consumed = false;
+            if let Some((key, tail)) = rest.split_once(':')
+                && [
+                    "type", "status", "author", "tag", "path", "-path", "language", "id", "change",
+                ]
+                .contains(&key)
+            {
+                let tail = tail.trim_start();
+                let n = token_len(tail);
+                let v = unquote(&tail[..n]);
+                if !v.is_empty()
+                    && (key != "type" || ["file", "issue", "commit"].contains(&v))
+                    && (key != "status" || ["open", "closed"].contains(&v))
+                {
+                    if key != "tag" {
+                        q.filters.retain(|(k, _)| k != key);
+                    }
+                    if !q.filters.iter().any(|(k, x)| k == key && x == v) {
+                        q.filters.push((key.into(), v.into()));
+                    }
+                    rest = &tail[n..];
+                    consumed = true;
+                }
+            }
+            if !consumed {
+                let n = token_len(rest);
+                plain.push_str(space);
+                plain.push_str(&rest[..n]);
+                rest = &rest[n..];
+            }
+        }
+        q.text = plain.trim().into();
+        q
+    }
+    pub fn get(&self, key: &str) -> &str {
+        self.filters
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |x| x.1.as_str())
+    }
+    pub fn tags(&self) -> Vec<String> {
+        self.filters
+            .iter()
+            .filter(|(k, _)| k == "tag")
+            .map(|x| x.1.clone())
+            .collect()
+    }
+    pub fn with(&self, key: &str, value: &str) -> String {
+        let mut q = self.clone();
+        q.filters
+            .retain(|(k, v)| k != key || (key == "tag" && v != value));
+        if !value.is_empty() {
+            q.filters.push((key.into(), value.into()));
+        }
+        q.render()
+    }
+    pub fn without(&self, filter_index: usize) -> String {
+        let mut q = self.clone();
+        q.filters.remove(filter_index);
+        q.render()
+    }
+    pub fn render(&self) -> String {
+        self.filters
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k}:{}",
+                    if v.contains(char::is_whitespace) {
+                        format!("\"{v}\"")
+                    } else {
+                        v.clone()
+                    }
+                )
+            })
+            .chain(std::iter::once(self.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .into()
+    }
+    pub fn files(&self, mut q: FileQuery, issues: bool) -> FileQuery {
+        q.context = true;
+        if self.get("type") == "file" {
+            q.exclude_subtree = Some(".issues".into());
+        }
+        if issues {
+            q.subtree = Some(".issues".into());
+        }
+        for (k, v) in &self.filters {
+            match k.as_str() {
+                "path" => q.include = Some(v.clone()),
+                "-path" => q.exclude = Some(v.clone()),
+                "language" => q.language = Some(v.clone()),
+                _ => {}
+            }
+        }
+        if let Some(expr) = self
+            .text
+            .strip_prefix('/')
+            .and_then(|s| s.strip_suffix('/'))
+        {
+            q.regex = true;
+            q.pattern = expr.into()
+        } else {
+            q.pattern = unquote(&self.text).into()
+        }
+        q
+    }
+    pub fn commits(&self, mut q: CommitQuery) -> CommitQuery {
+        q.author = self.get("author").into();
+        q.commit_prefix = self.get("id").into();
+        q.change_prefix = self.get("change").into();
+        q.description = unquote(&self.text).into();
+        q
+    }
+}
+fn token_len(s: &str) -> usize {
+    if let Some(first) = s.chars().next()
+        && matches!(first, '"' | '/')
+    {
+        let mut escaped = false;
+        for (i, c) in s.char_indices().skip(1) {
+            if !escaped && c == first && s[i + 1..].chars().next().is_none_or(char::is_whitespace) {
+                return i + 1;
+            }
+            escaped = c == '\\' && !escaped;
+        }
+    }
+    s.find(char::is_whitespace).unwrap_or(s.len())
+}
+fn unquote(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(s)
+}

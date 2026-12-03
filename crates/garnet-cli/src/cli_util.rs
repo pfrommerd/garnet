@@ -146,8 +146,8 @@ use jj_lib::workspace::LockedWorkspace;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace::WorkspaceLoadError;
-use jj_lib::workspace::WorkspaceLoader;
-use jj_lib::workspace::WorkspaceLoaderFactory;
+use garnet_repo::session::SessionLoader as WorkspaceLoader;
+use garnet_repo::session::SessionLoaderFactory as WorkspaceLoaderFactory;
 use jj_lib::workspace::get_working_copy_factory;
 use pollster::FutureExt as _;
 use tracing::instrument;
@@ -477,7 +477,7 @@ impl CommandHelper {
         // prevents races with other processes during Git HEAD and refs
         // import/export.
         let git_import_export_lock = (self.is_working_copy_writable()
-            && !detached_checkout(&workspace))
+            && !self.workspace_loader()?.detached())
         .then(|| env.base.lock_git_import_export(&workspace))
         .transpose()?;
         let mut workspace_command = self.load_from_workspace(ui, workspace, env).await?;
@@ -558,7 +558,7 @@ impl CommandHelper {
             base_env.reload_revset_expressions(&mut WorkspaceEnvironmentDiagnostics::new())?;
         }
         let may_snapshot_working_copy =
-            self.is_working_copy_writable() && !detached_checkout(&workspace);
+            self.is_working_copy_writable() && !self.workspace_loader()?.detached();
         WorkspaceCommandHelper::new(
             ui,
             workspace,
@@ -2645,12 +2645,6 @@ pub fn find_workspace_dir(cwd: &Path) -> &Path {
         .unwrap_or(cwd)
 }
 
-fn detached_checkout(workspace: &Workspace) -> bool {
-    workspace
-        .working_copy()
-        .downcast_ref::<garnet_api::client::DaemonWorkingCopy>()
-        .is_some_and(garnet_api::client::DaemonWorkingCopy::is_detached)
-}
 
 fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>) -> CommandError {
     match err {
@@ -3726,11 +3720,10 @@ where
     }
 }
 
-/// gn's default stores plus the object-store-backed Garnet stores.
+/// Stock jj factories for loaders that use them. Mounted sessions supply
+/// their already-bound stores directly.
 fn default_store_factories() -> StoreFactories {
-    let mut factories = default_backend_factories();
-    factories.merge(garnet_store::local::store_factories());
-    factories
+    default_backend_factories()
 }
 
 /// CLI command builder and runner.
@@ -3944,16 +3937,22 @@ impl<'a> CliRunner<'a> {
 
         // Initial load: user, repo, and workspace-level configs for
         // alias/default-command resolution
-        // Use cwd-relative workspace configs to resolve default command and
-        // aliases. WorkspaceLoader::init() won't do any heavy lifting other
-        // than the path resolution.
-        let maybe_cwd_workspace_loader = self
-            .workspace_loader_factory
-            .create(find_workspace_dir(&cwd))
-            .map_err(|err| map_workspace_load_error(err, Some(".")));
+        // An explicit store target must work even inside an unavailable mount.
+        let explicit_store = self
+            .app
+            .clone()
+            .allow_external_subcommands(true)
+            .ignore_errors(true)
+            .try_get_matches_from(env::args_os())
+            .is_ok_and(|m| m.contains_id("store"));
+        let maybe_cwd_workspace_loader = (!explicit_store).then(|| {
+            self.workspace_loader_factory
+                .create(find_workspace_dir(&cwd))
+                .map_err(|err| map_workspace_load_error(err, Some(".")))
+        });
         config_env.reload_system_config(&mut raw_config)?;
         config_env.reload_user_config(&mut raw_config)?;
-        if let Ok(loader) = &maybe_cwd_workspace_loader {
+        if let Some(Ok(loader)) = &maybe_cwd_workspace_loader {
             config_env.reset_repo_path(loader.repo_path());
             config_env.reload_repo_config(ui, &mut raw_config)?;
             config_env.reset_workspace_path(loader.workspace_root());
@@ -3980,8 +3979,19 @@ impl<'a> CliRunner<'a> {
             warn_if_args_mismatch(ui, &self.app, &config, &string_args)?;
         }
 
-        let (matches, args) = parse_args(&self.app, &string_args)
+        let (matches, mut args) = parse_args(&self.app, &string_args)
             .map_err(|err| map_clap_cli_error(err, ui, &config))?;
+        let name = command_name(&matches);
+        if args.global_args.store.is_some() {
+            if name == "workspace switch" {
+                return Err(user_error("workspace switch requires a mount and cannot be used with --store"));
+            }
+            // Clap checks conflicts within one subcommand level only.
+            if args.global_args.repository.is_some() {
+                return Err(user_error("--store and --repository cannot be used together"));
+            }
+            args.global_args.ignore_working_copy = true;
+        }
         // The ordinary handler exits immediately after running cleanup guards.
         // Mount handles signals itself so it can await the kernel unmount.
         if matches.subcommand_name() != Some("mount") {
@@ -3994,9 +4004,19 @@ impl<'a> CliRunner<'a> {
         for process_global_args_fn in self.process_global_args_fns {
             process_global_args_fn(ui, &matches)?;
         }
-        config_env.set_command_name(command_name(&matches));
+        config_env.set_command_name(name);
 
-        let maybe_workspace_loader = if let Some(path) = &args.global_args.repository {
+        let direct_state = args.global_args.store.as_deref()
+            .map(garnet_store::session::store_state_dir)
+            .transpose()
+            .map_err(user_error)?;
+        let maybe_workspace_loader = if let Some(state) = &direct_state {
+            config_env.reset_repo_path(state);
+            config_env.reload_repo_config(ui, &mut raw_config)?;
+            config_env.clear_workspace_path();
+            config_env.reload_workspace_config(ui, &mut raw_config)?;
+            None
+        } else if let Some(path) = &args.global_args.repository {
             // TODO: maybe path should be canonicalized by WorkspaceLoader?
             let abs_path = cwd.join(path);
             let abs_path = dunce::canonicalize(&abs_path).unwrap_or(abs_path);
@@ -4009,7 +4029,7 @@ impl<'a> CliRunner<'a> {
             config_env.reload_repo_config(ui, &mut raw_config)?;
             config_env.reset_workspace_path(loader.workspace_root());
             config_env.reload_workspace_config(ui, &mut raw_config)?;
-            Ok(loader)
+            Some(Ok(loader))
         } else {
             maybe_cwd_workspace_loader
         };
@@ -4044,6 +4064,14 @@ impl<'a> CliRunner<'a> {
             config,
             config_env.home_dir().map(ToOwned::to_owned),
         )?;
+        let maybe_workspace_loader = match (&args.global_args.store, direct_state) {
+            (Some(store), Some(state)) => {
+                let loader = garnet_store::session::session_loader(store, &state, &cwd, &settings)
+                    .map_err(user_error)?;
+                Ok(loader)
+            }
+            _ => maybe_workspace_loader.ok_or_else(|| user_error("No workspace selected"))?,
+        };
         let command_helper_data = CommandHelperData {
             app: self.app,
             cwd,

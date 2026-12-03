@@ -1,7 +1,6 @@
 //! Types that cross the daemon socket, and their conversions to jj's types.
 
 use std::error::Error;
-use std::path::PathBuf;
 
 use jj_lib::backend;
 use jj_lib::backend::BackendError;
@@ -128,6 +127,8 @@ impl From<ApiError> for OpStoreError {
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
+pub use garnet_repo::index::Snapshot as IndexSnapshot;
+
 impl std::fmt::Debug for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for byte in &self.0 {
@@ -179,11 +180,8 @@ pub struct DaemonInfo {
     pub workspace_id: Option<garnet_repo::WorkspaceId>,
     pub workspace_name: String,
     pub detached: bool,
-    pub store_url: String,
-    /// The daemon's local state directory. It holds the commit index, which
-    /// clients on the same machine read and extend directly, and per-repo
-    /// configuration.
-    pub state_dir: PathBuf,
+    /// Opaque namespace for client-owned configuration and scratch data.
+    pub cache_key: [u8; 32],
     pub commit_id_length: usize,
     pub change_id_length: usize,
     pub root_commit_id: Id,

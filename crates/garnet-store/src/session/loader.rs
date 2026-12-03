@@ -1,0 +1,140 @@
+//! Adapt trunk to jj's workspace-oriented commands without a filesystem checkout.
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use super::Direct;
+use async_trait::async_trait;
+use garnet_repo::{
+    Result, WorkspaceId,
+    session::{CommandRepository, Heads, SessionLoader},
+};
+use jj_lib::{
+    backend::BackendLoadError,
+    merged_tree::MergedTree,
+    op_store::OperationId,
+    ref_name::WorkspaceName,
+    repo::{StoreFactories, StoreLoadError},
+    repo_path::RepoPathBuf,
+    settings::UserSettings,
+    working_copy::{LockedWorkingCopy, WorkingCopy, WorkingCopyStateError},
+    workspace::{WorkingCopyFactories, Workspace, WorkspaceLoadError, WorkspaceLoader},
+};
+use sha2::{Digest as _, Sha256};
+
+pub fn store_state_dir(store: &str) -> Result<PathBuf> {
+    let url = url::Url::parse(store).map_err(|_| "Invalid Garnet store URL")?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+        return Err("Use environment credentials, not credentials in the store URL".into());
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+        .ok_or("Cannot locate user cache directory")?;
+    Ok(cache
+        .join("garnet/direct")
+        .join(crate::gitfmt::hex(&Sha256::digest(url.as_str()))))
+}
+
+pub fn session_loader(
+    store: &str,
+    state: &Path,
+    cwd: &Path,
+    settings: &UserSettings,
+) -> Result<Box<dyn SessionLoader>> {
+    Ok(Box::new(Loader {
+        root: cwd.into(),
+        repository: Arc::new(Direct::open(store, state, settings)?),
+    }))
+}
+struct Loader {
+    root: PathBuf,
+    repository: Arc<Direct>,
+}
+impl SessionLoader for Loader {
+    fn repository(&self) -> Arc<dyn CommandRepository> {
+        self.repository.clone()
+    }
+    fn selected(&self) -> Option<WorkspaceId> {
+        None
+    }
+    fn detached(&self) -> bool {
+        true
+    }
+}
+
+impl WorkspaceLoader for Loader {
+    fn workspace_root(&self) -> &Path {
+        &self.root
+    }
+    fn repo_path(&self) -> &Path {
+        self.repository.repo.state_dir()
+    }
+    fn get_working_copy_type(&self) -> std::result::Result<String, StoreLoadError> {
+        Ok("garnet-direct".into())
+    }
+    fn load(
+        &self,
+        settings: &UserSettings,
+        _: &StoreFactories,
+        _: &WorkingCopyFactories,
+    ) -> std::result::Result<Workspace, WorkspaceLoadError> {
+        let err = |e: garnet_repo::Error| StoreLoadError::Backend(BackendLoadError::new(e));
+        let loader = self
+            .repository
+            .loader(settings, Heads::Trunk)
+            .map_err(err)?;
+        let wc = pollster::block_on(async {
+            let heads = loader.op_heads_store().get_op_heads().await?;
+            let op = heads.first().ok_or("No trunk operation head")?;
+            let view = loader.load_operation(op).await?.view().await?;
+            let tree = match WorkspaceId::TRUNK.default_commit(view.store_view()) {
+                Ok(id) => loader.store().get_commit(id)?.tree(),
+                Err(_) => loader.store().empty_merged_tree(),
+            };
+            Ok(StoreWorkingCopy {
+                op: op.clone(),
+                tree,
+            })
+        })
+        .map_err(err)?;
+        Ok(Workspace::new(
+            &self.root,
+            self.repo_path().into(),
+            Box::new(wc),
+            loader,
+        )?)
+    }
+}
+struct StoreWorkingCopy {
+    op: OperationId,
+    tree: MergedTree,
+}
+#[async_trait(?Send)]
+impl WorkingCopy for StoreWorkingCopy {
+    fn name(&self) -> &str {
+        "garnet-direct"
+    }
+    fn workspace_name(&self) -> &WorkspaceName {
+        WorkspaceName::DEFAULT
+    }
+    fn operation_id(&self) -> &OperationId {
+        &self.op
+    }
+    fn tree(&self) -> std::result::Result<&MergedTree, WorkingCopyStateError> {
+        Ok(&self.tree)
+    }
+    fn sparse_patterns(&self) -> std::result::Result<&[RepoPathBuf], WorkingCopyStateError> {
+        Ok(&[])
+    }
+    async fn start_mutation(
+        &self,
+    ) -> std::result::Result<Box<dyn LockedWorkingCopy>, WorkingCopyStateError> {
+        Err(WorkingCopyStateError {
+            message: "Cannot update a filesystem checkout".into(),
+            err: "Direct store access has no mounted working copy".into(),
+        })
+    }
+}

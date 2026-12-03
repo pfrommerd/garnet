@@ -1,5 +1,6 @@
 //! The RPC service a mount daemon exposes.
 
+use garnet_repo::records::RecordId;
 use serde_bytes::ByteBuf;
 
 use crate::wire::ApiResult;
@@ -22,9 +23,27 @@ use crate::wire::{WireOperation, WireTree, WireView};
 /// root). Views and operations use serde wire wrappers.
 #[tarpc::service]
 pub trait Daemon {
-    /// Checks the protocol version and describes the daemon. Must be the
-    /// first call on a connection.
+    /// Keep hello first so clients and daemons can negotiate the protocol
+    /// before exchanging any version-specific message.
     async fn hello(protocol_version: u32) -> ApiResult<DaemonInfo>;
+    async fn edit_file(
+        workspace: garnet_repo::WorkspaceId,
+        edit: garnet_repo::file_edit::FileEdit,
+    ) -> ApiResult<garnet_repo::file_edit::Saved>;
+    async fn search_files(
+        scope: garnet_repo::session::Heads,
+        query: garnet_repo::search::FileQuery,
+    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::FileHit>>;
+    async fn search_commits(
+        scope: garnet_repo::session::Heads,
+        query: garnet_repo::search::CommitQuery,
+    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::CommitHit>>;
+    async fn ensure_index(op: Id) -> ApiResult<()>;
+    async fn index_snapshot(op: Id, cached: Vec<String>) -> ApiResult<crate::wire::IndexSnapshot>;
+    async fn index_admin(
+        op: Id,
+        action: garnet_repo::index::IndexAction,
+    ) -> ApiResult<garnet_repo::index::IndexStats>;
 
     // Commit backend.
     async fn read_file(path: String, id: Id) -> ApiResult<ByteBuf>;
@@ -38,6 +57,8 @@ pub trait Daemon {
     /// stay with the client: it signs these bytes and passes the result to
     /// `write_commit`.
     async fn commit_signing_data(commit: WireCommit) -> ApiResult<ByteBuf>;
+    /// Preserve an external commit, including its original signature, independently of local signing.
+    async fn import_commit(commit: WireCommit) -> ApiResult<(Id, WireCommit)>;
     /// Writes a commit and returns its id and the commit as stored.
     async fn write_commit(
         commit: WireCommit,
@@ -54,8 +75,12 @@ pub trait Daemon {
     async fn op_store_gc(head_ids: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
     // Operation heads of this workspace's log.
-    async fn get_op_heads() -> ApiResult<Vec<Id>>;
-    async fn update_op_heads(old_ids: Vec<Id>, new_id: Id) -> ApiResult<()>;
+    async fn get_op_heads(heads: garnet_repo::session::Heads) -> ApiResult<Vec<Id>>;
+    async fn update_op_heads(
+        heads: garnet_repo::session::Heads,
+        old_ids: Vec<Id>,
+        new_id: Id,
+    ) -> ApiResult<()>;
 
     /// Management requests operate on the mount, not on jj's working copy.
     async fn list_workspaces(store: Option<String>) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>>;
@@ -70,6 +95,17 @@ pub trait Daemon {
     ) -> ApiResult<garnet_repo::WorkspaceInfo>;
     async fn create_workspace(name: String) -> ApiResult<()>;
     async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
+
+    async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
+    async fn git_signature(id: RecordId) -> ApiResult<Option<(ByteBuf, ByteBuf)>>;
+    async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
+    async fn register_alias(
+        ns: String,
+        fmt: String,
+        key: String,
+        id: RecordId,
+        reverse: bool,
+    ) -> ApiResult<()>;
 
     // Working copy. Everything but `wc_state` and `wc_lock` requires the
     // lock, which belongs to the connection and is released when the

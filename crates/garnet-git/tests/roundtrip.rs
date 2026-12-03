@@ -106,7 +106,7 @@ fn bridge_for(repo: &Arc<ReadonlyRepo>, dir: &Path) -> GitBridge {
         .store()
         .backend_impl::<S3Backend>()
         .expect("garnet backend");
-    GitBridge::open(dir, backend.odb().clone()).unwrap()
+    GitBridge::from_repository(dir, repo.store().clone(), Arc::new(backend.clone()))
 }
 
 /// Fetches from `url` and commits the result.
@@ -143,6 +143,39 @@ fn bookmark(repo: &ReadonlyRepo, name: &str) -> Option<CommitId> {
         .get_local_bookmark(RefName::new(name))
         .as_normal()
         .cloned()
+}
+
+#[test]
+fn fetch_restores_a_missing_aliased_commit() {
+    use garnet_store::aliases::CommitAliases as _;
+
+    block_on(async {
+        let remote = GitRemote::new();
+        let head = remote.commit(&[("file", "base\n")], "base");
+        let scratch = tempfile::tempdir().unwrap();
+        let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let bridge = bridge_for(&ws.repo, scratch.path());
+        let (repo, _) = fetch(&bridge, &ws.repo, &remote.url()).await.unwrap();
+        let main = bookmark(&repo, "main").unwrap();
+
+        let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        ws.repo
+            .store()
+            .backend_impl::<S3Backend>()
+            .unwrap()
+            .register(
+                "git-jj-v1",
+                "sha256",
+                &head,
+                main.as_bytes().try_into().unwrap(),
+            )
+            .await
+            .unwrap();
+        let bridge = bridge_for(&ws.repo, scratch.path());
+        let (repo, stats) = fetch(&bridge, &ws.repo, &remote.url()).await.unwrap();
+        assert_eq!(stats.commits, 1);
+        assert_eq!(bookmark(&repo, "main"), Some(main));
+    });
 }
 
 #[test]
@@ -238,6 +271,30 @@ fn full_history_import() {
             .await
             .unwrap();
         assert_eq!(again, Default::default());
+        // Recreate the entire reachable history from native storage, without
+        // reusing Git objects from the source. Identical branch tips cover
+        // every ancestor (including its original signatures).
+        let destination = tempfile::tempdir().unwrap();
+        git(
+            destination.path(),
+            &["init", "--bare", "-q", "--object-format=sha1"],
+        );
+        let empty_cache = tempfile::tempdir().unwrap();
+        let exporter = bridge_for(&repo, empty_cache.path());
+        push(
+            &exporter,
+            &repo,
+            destination.path().to_str().unwrap(),
+            &PushSelection::All,
+        )
+        .await
+        .unwrap();
+        let refs = [
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ];
+        assert_eq!(git(destination.path(), &refs), git(&source, &refs));
         eprintln!(
             "Imported {} commits, {} trees, {} blobs",
             stats.commits, stats.trees, stats.blobs
@@ -269,22 +326,50 @@ async fn commit_on(
 }
 
 #[test]
-fn sha1_headers_and_reverse_alias_survive_export() {
+fn sha1_roundtrip_rejects_lossy_commits_before_publishing_a_bookmark() {
     use garnet_store::aliases::CommitAliases;
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let git_repo = git2::Repository::init_bare(dir.path()).unwrap();
-        let odb = git_repo.odb().unwrap();
-        let tree = odb.write(git2::ObjectType::Tree, b"").unwrap();
-        let mut raw = format!("tree {tree}\nauthor A <a@b> 123 -0000\ncommitter B <b@b> 124 +0130\nx-example one\ngpgsig test\n continuation\nx-example two\n\n").into_bytes();
-        raw.extend(b"non-UTF8: \xff\n");
-        let source = odb.write(git2::ObjectType::Commit, &raw).unwrap();
-        git_repo
-            .reference("refs/heads/main", source, false, "fixture")
-            .unwrap();
+        use gix::objs::Write as _;
+        use gix::refs::transaction::PreviousValue;
+        let mut git_repo = gix::init_bare(dir.path()).unwrap();
+        git_repo.committer_or_set_generic_fallback().unwrap();
+        let odb = &git_repo.objects;
+        let tree = odb.write_buf(gix::objs::Kind::Tree, b"").unwrap();
+        let headers =
+            format!("tree {tree}\nauthor A <a@b> 123 +0000\ncommitter B <b@b> 124 +0130\n");
         let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
         let cache = tempfile::tempdir().unwrap();
         let bridge = bridge_for(&ws.repo, cache.path());
+        for suffix in [
+            b"\nnon-UTF8: \xff\n".as_slice(),
+            b"x-example one\n\nmessage\n",
+        ] {
+            let bad = odb
+                .write_buf(
+                    gix::objs::Kind::Commit,
+                    &[headers.as_bytes(), suffix].concat(),
+                )
+                .unwrap();
+            git_repo
+                .reference("refs/heads/main", bad, PreviousValue::Any, "fixture")
+                .unwrap();
+            let err = fetch(&bridge, &ws.repo, dir.path().to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(&bad.to_string()), "{err}");
+            assert!(bookmark(&ws.repo, "main").is_none());
+        }
+        let source = odb
+            .write_buf(
+                gix::objs::Kind::Commit,
+                format!("{headers}change-id kspwttpzonnrkyuktqzxuuotzvnqolwq\n\nmessage\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        git_repo
+            .reference("refs/heads/main", source, PreviousValue::Any, "fixture")
+            .unwrap();
         let (repo, _) = fetch(&bridge, &ws.repo, dir.path().to_str().unwrap())
             .await
             .unwrap();
@@ -293,12 +378,15 @@ fn sha1_headers_and_reverse_alias_survive_export() {
         let n = id.as_bytes().try_into().unwrap();
         assert_eq!(
             backend
-                .resolve("git", "sha1", &source.to_string())
+                .resolve("git-jj-v1", "sha1", &source.to_string())
                 .await
                 .unwrap(),
             Some(n)
         );
-        assert_eq!(backend.reverse("git", "sha1", &n).await.unwrap(), None);
+        assert_eq!(
+            backend.reverse("git-jj-v1", "sha1", &n).await.unwrap(),
+            Some(source.to_string())
+        );
         let mut tx = repo.start_transaction();
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new("copy"), RefTarget::normal(id));
@@ -311,9 +399,20 @@ fn sha1_headers_and_reverse_alias_survive_export() {
         )
         .await
         .unwrap();
-        assert_eq!(git_repo.refname_to_id("refs/heads/copy").unwrap(), source);
         assert_eq!(
-            backend.reverse("git", "sha1", &n).await.unwrap().unwrap(),
+            git_repo
+                .find_reference("refs/heads/copy")
+                .unwrap()
+                .id()
+                .detach(),
+            source
+        );
+        assert_eq!(
+            backend
+                .reverse("git-jj-v1", "sha1", &n)
+                .await
+                .unwrap()
+                .unwrap(),
             source.to_string()
         );
         let other = GitRemote::new();
@@ -330,6 +429,157 @@ fn sha1_headers_and_reverse_alias_survive_export() {
         let bridge = bridge_for(&fresh.repo, cache.path());
         let (restored, _) = fetch(&bridge, &fresh.repo, &other.url()).await.unwrap();
         assert_eq!(bookmark(&restored, "copy").unwrap().as_bytes(), n);
+    });
+}
+
+#[test]
+fn imported_git_signatures_keep_their_preimage_and_object_id() {
+    use gix::{objs::Write as _, refs::transaction::PreviousValue};
+    block_on(async {
+        for (format, field, armor) in [
+            (gix::hash::Kind::Sha1, "gpgsig", "PGP"),
+            (gix::hash::Kind::Sha256, "gpgsig-sha256", "SSH"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let init = |p: &Path| {
+                gix::ThreadSafeRepository::init(
+                    p,
+                    gix::create::Kind::Bare,
+                    gix::create::Options {
+                        object_hash: Some(format),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .to_thread_local()
+            };
+            let mut source = init(&dir.path().join("source.git"));
+            source.committer_or_set_generic_fallback().unwrap();
+            let tree = source
+                .objects
+                .write_buf(gix::objs::Kind::Tree, b"")
+                .unwrap();
+            let headers =
+                format!("tree {tree}\nauthor A <a@b> 123 +0000\ncommitter B <b@b> 124 +0130\n");
+            let rest = "change-id kspwttpzonnrkyuktqzxuuotzvnqolwq\n\nsigned message\n";
+            let sig = format!(
+                "-----BEGIN {armor} SIGNATURE-----\n\nabcd\n-----END {armor} SIGNATURE-----\n"
+            );
+            let folded = sig.split_inclusive('\n').collect::<Vec<_>>().join(" ");
+            let raw = format!("{headers}{field} {folded}{rest}");
+            let id = source
+                .objects
+                .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+                .unwrap();
+            source
+                .reference("refs/heads/main", id, PreviousValue::Any, "fixture")
+                .unwrap();
+            let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+            let scratch = tempfile::tempdir().unwrap();
+            let bridge = bridge_for(&ws.repo, scratch.path());
+            let (repo, _) = fetch(&bridge, &ws.repo, source.git_dir().to_str().unwrap())
+                .await
+                .unwrap();
+            let native = bookmark(&repo, "main").unwrap();
+            // Read through the backend, bypassing the just-written jj commit cache.
+            let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+            let bytes = backend
+                .odb()
+                .map_commit(native.as_bytes().try_into().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let record = garnet_store::native::NativeCommit::decode(&bytes).unwrap();
+            assert!(record.signature.is_none());
+            assert_eq!(record.headers.len(), 2);
+            assert_eq!(record.headers[0].key, b"projection-v1");
+            assert_eq!(record.headers[0].value.len(), 2 + format.len_in_bytes());
+            let read = repo.store().backend().read_commit(&native).await.unwrap();
+            assert!(read.secure_sig.is_none());
+            let saved = record.git_signature().unwrap().unwrap();
+            assert_eq!(saved.sig, sig.as_bytes());
+            assert_eq!(saved.data, format!("{headers}{rest}").as_bytes());
+            // An independent native signature can cover the record including its opaque Git metadata.
+            let mut both = read.clone();
+            both.secure_sig = Some(saved);
+            let (both_id, _) = repo
+                .store()
+                .backend()
+                .write_commit(
+                    both,
+                    Some(&mut |bytes| {
+                        assert_eq!(bytes, record.encode().unwrap());
+                        Ok(b"native attestation".to_vec())
+                    }),
+                )
+                .await
+                .unwrap();
+            let both = repo.store().backend().read_commit(&both_id).await.unwrap();
+            let native_sig = both.secure_sig.unwrap();
+            assert_eq!(native_sig.sig, b"native attestation");
+            assert_eq!(native_sig.data, record.encode().unwrap());
+            let mut child = read;
+            child.secure_sig = None;
+            child.parents = vec![native.clone()];
+            child.description = "native child\n".into();
+            let mut signed_bytes = Vec::new();
+            let (child_id, _) = repo
+                .store()
+                .backend()
+                .write_commit(
+                    child,
+                    Some(&mut |bytes| {
+                        signed_bytes = bytes.to_vec();
+                        Ok(sig.as_bytes().to_vec())
+                    }),
+                )
+                .await
+                .unwrap();
+            let mut tx = repo.start_transaction();
+            tx.repo_mut()
+                .add_head(&repo.store().get_commit_async(&child_id).await.unwrap())
+                .await
+                .unwrap();
+            tx.repo_mut().set_local_bookmark_target(
+                RefName::new("child"),
+                RefTarget::normal(child_id.clone()),
+            );
+            let repo = tx.commit("name signed child").await.unwrap();
+            drop(bridge);
+            drop(scratch);
+            drop(source);
+            let dst = init(&dir.path().join("dst.git"));
+            let fresh = tempfile::tempdir().unwrap();
+            let bridge = bridge_for(&repo, fresh.path());
+            push(
+                &bridge,
+                &repo,
+                dst.git_dir().to_str().unwrap(),
+                &PushSelection::All,
+            )
+            .await
+            .unwrap();
+            let exported = dst
+                .find_reference("refs/heads/main")
+                .unwrap()
+                .peel_to_commit()
+                .unwrap();
+            assert_eq!(exported.id, id);
+            assert_eq!(exported.data, raw.as_bytes());
+            let exported_child = dst
+                .find_reference("refs/heads/child")
+                .unwrap()
+                .peel_to_commit()
+                .unwrap();
+            assert!(exported_child.signature().unwrap().is_none());
+            assert!(garnet_store::native::NativeCommit::is_native(&signed_bytes));
+            let fresh_ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+            let bridge = bridge_for(&fresh_ws.repo, fresh.path());
+            let (restored, _) = fetch(&bridge, &fresh_ws.repo, dst.git_dir().to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(bookmark(&restored, "child"), Some(child_id));
+        }
     });
 }
 

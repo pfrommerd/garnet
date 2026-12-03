@@ -5,16 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Network transports need OpenSSL at build time, so they are opt-in.
-https = ["git2/https"]
-ssh = ["git2/ssh"]
+https = ["gix/blocking-http-transport-reqwest-rust-tls"]
+ssh = ["gix/blocking-network-client"]
 
 [dependencies]
 sha2.workspace = true
 url.workspace = true
 futures.workspace = true
 garnet-store.workspace = true
-git2 = { version = "0.21", default-features = false, features = ["unstable-sha256", "vendored-libgit2"] }
+garnet-repo.workspace = true
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
 jj-lib.workspace = true
 pollster.workspace = true
 thiserror.workspace = true

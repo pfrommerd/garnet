@@ -1264,6 +1264,10 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
         cmd_args.push("--repository".into());
         cmd_args.push(repository);
     }
+    if let Some(store) = args.store {
+        cmd_args.push("--store".into());
+        cmd_args.push(store);
+    }
     if let Some(at_operation) = args.at_operation {
         // We cannot assume that the value of at_operation is valid, because
         // the user may be requesting completions precisely for this invalid

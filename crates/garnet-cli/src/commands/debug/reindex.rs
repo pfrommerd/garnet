@@ -15,11 +15,8 @@
 use std::fmt::Debug;
 use std::io::Write as _;
 
-use jj_lib::default_index::DefaultIndexStore;
-
 use crate::cli_util::CommandHelper;
 use crate::command_error::CommandError;
-use crate::command_error::internal_error;
 use crate::command_error::user_error;
 use crate::ui::Ui;
 
@@ -37,23 +34,16 @@ pub async fn cmd_debug_reindex(
     let workspace = command.load_workspace()?;
     let repo_loader = workspace.repo_loader();
     let op = command.resolve_operation(ui, repo_loader, workspace.workspace_name())?;
-    let index_store = repo_loader.index_store();
-    if let Some(default_index_store) = index_store.downcast_ref::<DefaultIndexStore>() {
-        default_index_store.reinit().map_err(internal_error)?;
-        let default_index = default_index_store
-            .build_index_at_operation(&op, repo_loader.store())
-            .await
-            .map_err(internal_error)?;
-        writeln!(
-            ui.status(),
-            "Finished indexing {} commits.",
-            default_index.num_commits()
-        )?;
-    } else {
-        return Err(user_error(format!(
-            "Cannot reindex indexes of type '{}'",
-            index_store.name()
-        )));
-    }
+    let stats = command
+        .workspace_loader()?
+        .repository()
+        .index_admin(op.id().clone(), garnet_repo::index::IndexAction::Rebuild)
+        .await
+        .map_err(user_error)?;
+    writeln!(
+        ui.status(),
+        "Finished indexing {} commits.",
+        stats.num_commits
+    )?;
     Ok(())
 }

@@ -600,6 +600,11 @@ impl ConfigEnv {
         Ok(())
     }
 
+    pub fn clear_workspace_path(&mut self) {
+        self.workspace_config = None;
+        self.workspace_path = None;
+    }
+
     /// Sets the directory where the workspace-specific config file is stored.
     pub fn reset_workspace_path(&mut self, path: &Path) {
         self.workspace_config = Some(SecureConfig::new_workspace(path.join(garnet_api::DOT_DIR)));

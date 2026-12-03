@@ -1,560 +1,382 @@
-//! Translation between native records and Git objects. Only the adapter knows
-//! the external hash width. Traversal is parent-first and never retains commit
-//! bodies for the entire history.
+//! Git object conversion through jj's Store. Only external IDs are cached as aliases.
 use crate::{
     GitBridge,
     scratch::format_name,
-    sync::{FetchStats, GitSyncError, Uploader, other},
+    sync::{FetchStats, GitSyncError, other},
 };
+use garnet_store::git_projection::{ALIASES, Projector, render};
 use garnet_store::{
-    content_archive::TreeRecord,
-    gitfmt::{self, GitTreeEntry, Oid, StoredTree},
-    native::{Extension, NativeCommit},
-    odb::Kind,
+    gitfmt::{self, Oid},
+    native::NativeCommit,
 };
-use git2::{ObjectFormat, ObjectType, Oid as GitId, Repository};
-use jj_lib::object_id::ObjectId as _;
+use gix::{
+    ObjectId as GitId, Repository,
+    bstr::ByteSlice as _,
+    objs::{Kind as ObjectType, Write as _},
+};
+use jj_lib::{
+    backend::{self, CommitId, CopyId, TreeId, TreeValue},
+    merge::Merge,
+    object_id::ObjectId as _,
+    repo_path::{RepoPath, RepoPathComponentBuf},
+};
 use pollster::block_on;
 use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, GitSyncError>;
-const EMBED: &[u8] = b"garnet-native-v1";
-fn decode_hex(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() % 2 != 0 {
-        return None;
-    }
-    data.chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
+fn id32(id: &CommitId) -> Result<Oid> {
+    Ok(gitfmt::oid_from_slice(id.as_bytes())?)
 }
-/// With unstable-sha256, git2 0.21's Hash hashes the full backing array,
-/// including unused SHA-1 padding. Normalize before using OIDs as hash keys.
-pub(crate) fn key_oid(id: GitId) -> GitId {
-    GitId::from_bytes(id.as_bytes()).expect("libgit2 returned a valid object ID")
+fn ident(s: gix::actor::SignatureRef<'_>) -> Result<backend::Signature> {
+    let time = s.time()?;
+    Ok(backend::Signature {
+        name: s.name.to_str().map_err(other)?.into(),
+        email: s.email.to_str().map_err(other)?.into(),
+        timestamp: backend::Timestamp {
+            timestamp: backend::MillisSinceEpoch(
+                time.seconds
+                    .checked_mul(1000)
+                    .ok_or_else(|| other("timestamp out of range"))?,
+            ),
+            tz_offset: time.offset / 60,
+        },
+    })
 }
-fn gitlink(id: GitId) -> Oid {
-    let mut out = [0; 32];
-    out[..id.as_bytes().len()].copy_from_slice(id.as_bytes());
-    out
-}
-
 struct Import<'a> {
     bridge: &'a GitBridge,
-    repo: &'a Repository,
-    objects: git2::Odb<'a>,
-    uploader: Uploader,
-    contents: HashMap<GitId, (Oid, u64)>,
-    commits: HashMap<GitId, Oid>,
+    git: &'a Repository,
+    trees: HashMap<GitId, TreeId>,
     stats: FetchStats,
 }
 impl Import<'_> {
-    fn tree(&mut self, id: GitId, depth: usize, base: Option<(GitId, Oid)>) -> Result<Oid> {
-        if let Some((git, native)) = base
-            && git == id
+    fn tree(
+        &mut self,
+        id: GitId,
+        path: &RepoPath,
+        depth: usize,
+        base: Option<(GitId, TreeId)>,
+    ) -> Result<TreeId> {
+        if let Some((g, n)) = &base
+            && *g == id
         {
-            return Ok(native);
+            return Ok(n.clone());
         }
-        if let Some((id, _)) = self.contents.get(&id) {
-            return Ok(*id);
+        if let Some(n) = self.trees.get(&id) {
+            return Ok(n.clone());
         }
         if depth > 1024 {
             return Err(other("tree nesting too deep"));
         }
-        let tree = self.repo.find_tree(id)?;
-        let mut previous = HashMap::new();
-        if let Some((old_git, old_native)) = base {
-            let old_tree = self.repo.find_tree(old_git)?;
-            let stored = block_on(self.bridge.store.read_tree(&old_native))?
-                .ok_or_else(|| other("missing base tree"))?;
-            for ((entry, size), g) in stored.entries()?.into_iter().zip(old_tree.iter()) {
-                if entry.name == g.name_bytes() {
-                    previous.insert(entry.name, (g.id(), entry.oid, entry.mode, size));
-                }
-            }
-        }
-        let mut entries = Vec::with_capacity(tree.len());
-        for entry in tree.iter() {
-            let mode = match entry.filemode_raw() as u32 {
-                gitfmt::MODE_SUBMODULE if entry.id().as_bytes().len() == 20 => {
-                    gitfmt::MODE_SHA1_SUBMODULE
-                }
-                mode => mode,
-            };
-            let key = key_oid(entry.id());
-            let old = previous.get(entry.name_bytes()).copied();
-            let (oid, size) = if let Some((g, n, m, s)) = old
-                && g == key
-                && m == mode
+        let tree = self.git.find_tree(id)?;
+        let mut entries = Vec::new();
+        let mut canonical = Vec::new();
+        let previous = base
+            .map(|(g, n)| -> Result<_> {
+                Ok((
+                    self.git.find_tree(g)?,
+                    block_on(self.bridge.store.get_tree(path.to_owned(), &n)).map_err(other)?,
+                ))
+            })
+            .transpose()?;
+        for e in tree.iter() {
+            let e = e?;
+            let name = RepoPathComponentBuf::new(
+                std::str::from_utf8(e.filename().as_bytes()).map_err(other)?,
+            )
+            .map_err(other)?;
+            let child = path.join(&name);
+            let mode = u32::from(e.mode().value());
+            let oid = e.object_id();
+            gix::validate::path::component(e.filename(), None, Default::default())
+                .map_err(other)?;
+            let old = previous.as_ref().and_then(|(g, n)| {
+                Some((
+                    g.find_entry(name.as_internal_str())?,
+                    n.data().value(&name)?,
+                ))
+            });
+            let value = if let Some((ref prev, v)) = old
+                && prev.object_id() == oid
+                && u32::from(prev.mode().value()) == mode
             {
-                (n, s)
+                v.clone()
             } else {
                 match mode {
-                    gitfmt::MODE_TREE => (
-                        self.tree(
-                            key,
-                            depth + 1,
-                            old.filter(|v| v.2 == mode).map(|v| (v.0, v.1)),
-                        )?,
-                        None,
-                    ),
-                    gitfmt::MODE_SUBMODULE | gitfmt::MODE_SHA1_SUBMODULE => (gitlink(key), None),
-                    _ => {
-                        let (b, len) = match self.contents.get(&key) {
-                            Some(pair) => *pair,
-                            None => {
-                                let object = self.objects.read(key)?;
-                                let data = object.data();
-                                let len = data.len() as u64;
-                                let oid = gitfmt::hash_object("blob", data);
-                                self.uploader.add(Kind::Blob, oid, len, data.into())?;
-                                self.contents.insert(key, (oid, len));
-                                self.stats.blobs += 1;
-                                (oid, len)
+                    0o040000 => TreeValue::Tree(self.tree(
+                        oid,
+                        &child,
+                        depth + 1,
+                        old.and_then(|(g, v)| match v {
+                            TreeValue::Tree(t) => Some((g.object_id(), t.clone())),
+                            _ => None,
+                        }),
+                    )?),
+                    0o160000 => TreeValue::GitSubmodule(CommitId::from_bytes(oid.as_bytes())),
+                    0o100644 | 0o100755 | 0o120000 => {
+                        let blob = self.git.find_blob(oid)?;
+                        self.stats.blobs += 1;
+                        if mode == 0o120000 {
+                            let target = std::str::from_utf8(blob.data.as_slice())
+                                .map_err(|_| other("non-UTF-8 symlink target"))?;
+                            TreeValue::Symlink(
+                                block_on(self.bridge.store.write_symlink(&child, target))
+                                    .map_err(other)?,
+                            )
+                        } else {
+                            TreeValue::File {
+                                id: block_on(self.bridge.store.write_file(
+                                    &child,
+                                    &mut futures::io::Cursor::new(blob.data.as_slice()),
+                                ))
+                                .map_err(other)?,
+                                executable: mode == 0o100755,
+                                copy_id: CopyId::placeholder(),
                             }
-                        };
-                        (b, Some(len))
+                        }
                     }
+                    _ => return Err(other(format!("unrepresentable Git file mode {mode:o}"))),
                 }
             };
-            entries.push(garnet_store::content_archive::TreeEntry {
-                oid,
-                mode,
-                name: entry.name_bytes().into(),
-                size: (mode & 0o170000 == 0o100000).then_some(size).flatten(),
-            });
-        }
-        let record = TreeRecord::from_entries(entries);
-        let oid = record.id();
-        if !record.entries.is_empty() {
-            let bytes = record.encode_record()?;
-            self.uploader
-                .add(Kind::Tree, oid, bytes.len() as u64, bytes.to_vec())?;
-        }
-        self.contents.insert(id, (oid, 0));
-        self.stats.trees += 1;
-        Ok(oid)
-    }
-}
-/// Preserve the non-reference headers, including their byte spelling and
-/// ordering. Normal ident lines are derived from the typed native fields.
-fn plain_commit(data: &[u8], source: GitId, parents: Vec<Oid>, tree: Oid) -> Result<NativeCommit> {
-    let end = data
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .ok_or_else(|| other("missing Git header terminator"))?;
-    let mut lines = data[..end].split(|b| *b == b'\n').peekable();
-    if !lines.next().is_some_and(|l| l.starts_with(b"tree ")) {
-        return Err(other("missing Git tree"));
-    }
-    while lines.peek().is_some_and(|l| l.starts_with(b"parent ")) {
-        lines.next();
-    }
-    let mut headers = vec![];
-    let mut author = None;
-    let mut committer = None;
-    for line in lines {
-        if line.starts_with(b" ") {
-            let h: &mut Extension = headers
-                .last_mut()
-                .ok_or_else(|| other("invalid Git continuation"))?;
-            h.value.push(b'\n');
-            h.value.extend(line);
-            continue;
-        }
-        let pos = line
-            .iter()
-            .position(|b| *b == b' ')
-            .ok_or_else(|| other("invalid Git header"))?;
-        let (key, v) = (&line[..pos], &line[pos + 1..]);
-        match key {
-            b"author" if author.is_none() => author = Some(gitfmt::signature_from_git(v)),
-            b"committer" if committer.is_none() => committer = Some(gitfmt::signature_from_git(v)),
-            _ => {}
-        }
-        headers.push(Extension {
-            namespace: "git".into(),
-            key: key.into(),
-            value: v.into(),
-        });
-    }
-    let author = author.ok_or_else(|| other("missing Git author"))?;
-    let committer = committer.ok_or_else(|| other("missing Git committer"))?;
-    for (key, identity) in [
-        (b"author".as_slice(), &author),
-        (b"committer".as_slice(), &committer),
-    ] {
-        if let Some(h) = headers.iter_mut().find(|h| h.key == key)
-            && h.value == gitfmt::signature_to_git(identity)
-        {
-            h.namespace = "git-ident".into();
-            h.value.clear();
-        }
-    }
-    Ok(NativeCommit {
-        parents,
-        trees: vec![tree],
-        labels: vec![String::new()],
-        change_id: gitfmt::synthetic_change_id(source.as_bytes())
-            .as_bytes()
-            .try_into()
-            .unwrap(),
-        author: (&author).into(),
-        committer: (&committer).into(),
-        headers,
-        message: data[end + 2..].into(),
-        signature: None,
-    })
-}
-fn render(c: &NativeCommit, tree: GitId, parents: &[GitId]) -> Result<Vec<u8>> {
-    let mut out = vec![];
-    let mut line = |k: &[u8], v: &[u8]| {
-        out.extend(k);
-        out.push(b' ');
-        out.extend(v);
-        out.push(b'\n');
-    };
-    line(b"tree", tree.to_string().as_bytes());
-    for p in parents {
-        line(b"parent", p.to_string().as_bytes())
-    }
-    if !c.headers.is_empty()
-        && c.headers
-            .iter()
-            .all(|h| matches!(h.namespace.as_str(), "git" | "git-ident"))
-        && c.trees.len() == 1
-    {
-        let mut plain = out.clone();
-        for h in &c.headers {
-            plain.extend(&h.key);
-            plain.push(b' ');
-            match (h.namespace.as_str(), h.key.as_slice()) {
-                ("git-ident", b"author") => {
-                    plain.extend(gitfmt::signature_to_git(&c.author.to_jj()))
-                }
-                ("git-ident", b"committer") => {
-                    plain.extend(gitfmt::signature_to_git(&c.committer.to_jj()))
-                }
-                _ => plain.extend(&h.value),
+            let mut key = e.filename().as_bytes().to_vec();
+            if mode == 0o040000 {
+                key.push(b'/');
             }
-            plain.push(b'\n')
+            let mut bytes = format!("{mode:o} ").into_bytes();
+            bytes.extend(e.filename().as_bytes());
+            bytes.push(0);
+            bytes.extend(oid.as_bytes());
+            canonical.push((key, bytes));
+            entries.push((name, value));
         }
-        plain.push(b'\n');
-        plain.extend(&c.message);
-        let fmt = if tree.as_bytes().len() == 20 {
-            ObjectFormat::Sha1
-        } else {
-            ObjectFormat::Sha256
-        };
-        let git = GitId::hash_object_ext(ObjectType::Commit, &plain, fmt)?;
-        if plain_commit(&plain, git, c.parents.clone(), c.trees[0])
-            .is_ok_and(|decoded| decoded == *c)
-        {
-            return Ok(plain);
+        canonical.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let raw = canonical
+            .into_iter()
+            .flat_map(|(_, bytes)| bytes)
+            .collect::<Vec<_>>();
+        if gix::objs::compute_hash(self.git.object_hash(), ObjectType::Tree, &raw)? != id {
+            return Err(other(format!("tree {id} cannot be reproduced exactly")));
         }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if entries.windows(2).any(|e| e[0].0 == e[1].0) {
+            return Err(other("duplicate tree entry"));
+        }
+        let result = block_on(
+            self.bridge
+                .store
+                .write_tree(path, backend::Tree::from_sorted_entries(entries)),
+        )
+        .map_err(other)?
+        .id()
+        .clone();
+        self.trees.insert(id, result.clone());
+        self.stats.trees += 1;
+        Ok(result)
     }
-    let mut line = |k: &[u8], v: &[u8]| {
-        out.extend(k);
-        out.push(b' ');
-        out.extend(v);
-        out.push(b'\n');
-    };
-    line(b"author", &gitfmt::signature_to_git(&c.author.to_jj()));
-    line(
-        b"committer",
-        &gitfmt::signature_to_git(&c.committer.to_jj()),
-    );
-    line(
-        b"change-id",
-        jj_lib::backend::ChangeId::from_bytes(&c.change_id)
-            .reverse_hex()
-            .as_bytes(),
-    );
-    line(EMBED, gitfmt::hex(&c.encode()?).as_bytes());
-    out.push(b'\n');
-    out.extend(&c.message);
-    Ok(out)
+    fn commit(
+        &mut self,
+        id: GitId,
+        parents: Vec<CommitId>,
+        gp: &[GitId],
+        base: Option<(GitId, TreeId)>,
+    ) -> Result<Oid> {
+        let git = self.git.find_commit(id)?;
+        let tree = self.tree(git.tree_id()?.detach(), RepoPath::root(), 0, base)?;
+        let raw = &git.data;
+        let external_sig = git.signature()?.map(|(sig, data)| backend::SecureSig {
+            sig: sig.as_bytes().to_vec(),
+            data: data.to_bstring().to_vec(),
+        });
+        let unsigned = external_sig
+            .as_ref()
+            .map_or(raw.as_slice(), |s| s.data.as_slice());
+        let end = unsigned
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .ok_or_else(|| other("missing commit header terminator"))?;
+        let message = std::str::from_utf8(&unsigned[end + 2..])
+            .map_err(|_| other("non-UTF-8 commit message"))?;
+        let c = if let Some(hex) = unsigned[..end]
+            .split(|b| *b == b'\n')
+            .find_map(|l| l.strip_prefix(b"garnet-native-v1 "))
+        {
+            if hex.len() % 2 != 0 {
+                return Err(other("invalid embedded jj metadata"));
+            }
+            let bytes = hex
+                .chunks_exact(2)
+                .map(|p| {
+                    u8::from_str_radix(std::str::from_utf8(p).map_err(other)?, 16).map_err(other)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut c = NativeCommit::decode(&bytes)?.to_jj()?;
+            if let Some(external) = external_sig {
+                if c.secure_sig.is_some() {
+                    return Err(other("multiple commit signatures"));
+                }
+                c.secure_sig = Some(external);
+            }
+            if c.parents != parents {
+                return Err(other("embedded parents differ"));
+            }
+            if let Some(t) = c.root_tree.as_resolved() {
+                if t != &tree {
+                    return Err(other("embedded tree differs"));
+                }
+            } else {
+                if Projector::new(
+                    self.bridge.store.backend(),
+                    self.bridge.aliases.as_ref(),
+                    self.git.object_hash(),
+                    None,
+                )
+                .root_tree(&c)?
+                    != git.tree_id()?.detach()
+                {
+                    return Err(other("embedded conflict tree differs"));
+                }
+            }
+            c
+        } else {
+            let mut change_id = gitfmt::synthetic_change_id(id.as_bytes());
+            for line in unsigned[..end].split(|b| *b == b'\n') {
+                if let Some(value) = line.strip_prefix(b"change-id ") {
+                    change_id = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(backend::ChangeId::try_from_reverse_hex)
+                        .filter(|id| id.as_bytes().len() == self.bridge.store.change_id_length())
+                        .ok_or_else(|| other("invalid change-id"))?;
+                    continue;
+                }
+                let key = line.split(|b| *b == b' ').next().unwrap_or_default();
+                if !matches!(key, b"tree" | b"parent" | b"author" | b"committer") {
+                    return Err(other(format!(
+                        "Git header {:?} cannot be reproduced from the jj commit",
+                        String::from_utf8_lossy(key)
+                    )));
+                }
+            }
+            backend::Commit {
+                parents,
+                predecessors: vec![],
+                root_tree: Merge::resolved(tree),
+                conflict_labels: Merge::resolved(String::new()),
+                change_id,
+                author: ident(git.author()?)?,
+                committer: ident(git.committer()?)?,
+                description: message.into(),
+                secure_sig: external_sig,
+            }
+        };
+        if render(
+            &c,
+            git.tree_id()?.detach(),
+            gp,
+            self.git.object_hash(),
+            Some(id),
+        )?
+        .as_slice()
+            != raw.as_slice()
+        {
+            return Err(other(
+                "commit headers or identities cannot be represented exactly by jj",
+            ));
+        }
+        let written = block_on(self.bridge.store.write_commit(c, None)).map_err(other)?;
+        let mut stored = written.store_commit().as_ref().clone();
+        if let Some((data, sig)) =
+            block_on(self.bridge.aliases.git_signature(&id32(written.id())?))?
+        {
+            stored.secure_sig = Some(backend::SecureSig { data, sig });
+        }
+        if render(
+            &stored,
+            git.tree_id()?.detach(),
+            gp,
+            self.git.object_hash(),
+            Some(id),
+        )?
+        .as_slice()
+            != raw.as_slice()
+        {
+            return Err(other("stored jj commit differs from source"));
+        }
+        id32(written.id())
+    }
 }
 pub(crate) fn import(
     bridge: &GitBridge,
     repo: &Repository,
     tips: &[GitId],
 ) -> Result<(HashMap<GitId, Oid>, FetchStats)> {
-    let fmt = format_name(repo.object_format());
+    let fmt = format_name(repo.object_hash());
     let mut imp = Import {
         bridge,
-        repo,
-        objects: repo.odb()?,
-        uploader: Uploader::new(bridge.store.clone()),
-        contents: HashMap::new(),
-        commits: HashMap::new(),
+        git: repo,
+        trees: HashMap::new(),
         stats: FetchStats::default(),
     };
-    let mut boundary = HashMap::new();
-    let mut pending = Vec::new();
-    let publish = |imp: &mut Import, pending: &mut Vec<(GitId, Oid)>| -> Result<()> {
-        imp.uploader.flush()?;
-        for (git, native) in pending.drain(..) {
-            block_on(
-                bridge
-                    .aliases
-                    .register("git", fmt, &git.to_string(), &native),
-            )?;
-        }
-        Ok(())
-    };
+    let mut mapped = HashMap::new();
     let mut stack: Vec<_> = tips.iter().map(|id| (*id, false)).collect();
     while let Some((id, expanded)) = stack.pop() {
-        if imp.commits.contains_key(&id) {
+        if mapped.contains_key(&id) {
             continue;
         }
-        if !expanded {
-            if let Some(mapped) = block_on(bridge.aliases.resolve("git", fmt, &id.to_string()))? {
-                boundary.insert(id, mapped);
-                imp.commits.insert(id, mapped);
-                continue;
-            }
-        }
-        let commit = repo.find_commit(id)?;
-        let git_parents: Vec<_> = commit.parent_ids().map(key_oid).collect();
-        if !expanded {
-            stack.push((id, true));
-            stack.extend(
-                git_parents
-                    .iter()
-                    .filter(|p| !imp.commits.contains_key(p))
-                    .map(|p| (*p, false)),
-            );
-            continue;
-        }
-        let mut parents: Vec<_> = git_parents.iter().map(|p| imp.commits[p]).collect();
-        if parents.is_empty() {
-            parents.push([0; 32]);
-        }
-        let base = if let Some((g, n)) = git_parents.first().and_then(|p| boundary.get_key_value(p))
+        if !expanded
+            && let Some(n) = block_on(bridge.aliases.resolve(ALIASES, fmt, &id.to_string()))?
         {
-            let data = block_on(bridge.store.map_commit(n))?
-                .ok_or_else(|| other("missing aliased commit"))?;
-            let c = NativeCommit::decode(&data)?;
-            (c.trees.len() == 1)
-                .then(|| repo.find_commit(*g).map(|p| (p.tree_id(), c.trees[0])))
-                .transpose()?
-        } else {
-            None
-        };
-        let tree = imp.tree(key_oid(commit.tree_id()), 0, base)?;
-        let obj = imp.objects.read(id)?;
-        let mut c = plain_commit(obj.data(), id, parents.clone(), tree)?;
-        if let Some(bytes) = c
-            .headers
-            .iter()
-            .find(|h| h.key == EMBED)
-            .and_then(|h| decode_hex(&h.value))
-            && let Ok(native) = NativeCommit::decode(&bytes)
-        {
-            // Only recognize our extension when the whole Git projection agrees.
-            let jj = native.to_jj()?;
-            let expected_tree = if native.trees.len() == 1 {
-                native.trees[0]
-            } else {
-                imp.uploader.flush()?;
-                block_on(conflict_tree(&bridge.store, &jj.root_tree)).map_err(other)?
-            };
-            if native.parents == parents
-                && expected_tree == tree
-                && render(&native, commit.tree_id(), &git_parents)? == obj.data()
-            {
-                c = native;
-            }
-        }
-        drop(obj);
-        let data = c.encode()?;
-        let mapped = NativeCommit::id(&data);
-        imp.uploader
-            .add(Kind::Commit, mapped, data.len() as u64, data)?;
-        pending.push((id, mapped));
-        if pending.len() >= 1024 {
-            publish(&mut imp, &mut pending)?;
-        }
-        imp.commits.insert(id, mapped);
-        imp.stats.commits += 1;
-    }
-    publish(&mut imp, &mut pending)?;
-    Ok((imp.commits, imp.stats))
-}
-
-pub(crate) struct Export<'a> {
-    bridge: &'a GitBridge,
-    odb: git2::Odb<'a>,
-    fmt: ObjectFormat,
-    trees: HashMap<Oid, GitId>,
-    blobs: HashMap<Oid, GitId>,
-    commits: HashMap<Oid, GitId>,
-}
-impl<'a> Export<'a> {
-    pub fn new(bridge: &'a GitBridge, repo: &'a Repository) -> Result<Self> {
-        Ok(Self {
-            bridge,
-            odb: repo.odb()?,
-            fmt: repo.object_format(),
-            trees: HashMap::new(),
-            blobs: HashMap::new(),
-            commits: HashMap::new(),
-        })
-    }
-    fn tree(&mut self, id: Oid) -> Result<GitId> {
-        if let Some(g) = self.trees.get(&id) {
-            return Ok(*g);
-        }
-        let mut body = vec![];
-        let stored = block_on(self.bridge.store.read_tree(&id))?
-            .ok_or_else(|| other("missing Garnet tree"))?;
-        for (entry, _) in stored.entries()? {
-            let g = match entry.mode {
-                gitfmt::MODE_TREE => self.tree(entry.oid)?,
-                gitfmt::MODE_SUBMODULE | gitfmt::MODE_SHA1_SUBMODULE => {
-                    if (entry.mode == gitfmt::MODE_SHA1_SUBMODULE)
-                        != (self.fmt == ObjectFormat::Sha1)
-                    {
-                        return Err(other(
-                            "cannot translate an external submodule ID between Git object formats",
-                        ));
-                    }
-                    let len = if self.fmt == ObjectFormat::Sha1 {
-                        20
-                    } else {
-                        32
-                    };
-                    git2::Oid::from_bytes(&entry.oid[..len])?
-                }
-                _ => {
-                    if let Some(id) = self.blobs.get(&entry.oid) {
-                        *id
-                    } else {
-                        let bytes = block_on(self.bridge.store.read_kind(&entry.oid, Kind::Blob))?
-                            .ok_or_else(|| other("missing Garnet blob"))?;
-                        let g = self.odb.write(ObjectType::Blob, &bytes)?;
-                        self.blobs.insert(entry.oid, g);
-                        g
-                    }
-                }
-            };
-            let mode = if entry.mode == gitfmt::MODE_SHA1_SUBMODULE {
-                gitfmt::MODE_SUBMODULE
-            } else {
-                entry.mode
-            };
-            body.extend(format!("{mode:o} ").bytes());
-            body.extend(entry.name);
-            body.push(0);
-            body.extend(g.as_bytes());
-        }
-        let git = self.odb.write(ObjectType::Tree, &body)?;
-        self.trees.insert(id, git);
-        Ok(git)
-    }
-    pub fn commit(&mut self, id: Oid) -> Result<GitId> {
-        let fmt = format_name(self.fmt);
-        let mut stack = vec![(id, false)];
-        while let Some((n, expanded)) = stack.pop() {
-            if self.commits.contains_key(&n) {
-                continue;
-            }
-            if !expanded && let Some(key) = block_on(self.bridge.aliases.reverse("git", fmt, &n))? {
-                let g = GitId::from_str_ext(&key, self.fmt)?;
-                if self.odb.exists(g) {
-                    self.commits.insert(n, g);
+            match block_on(bridge.store.get_commit_async(&CommitId::from_bytes(&n))) {
+                Ok(_) => {
+                    mapped.insert(id, n);
                     continue;
                 }
+                Err(backend::BackendError::ObjectNotFound { .. }) => {}
+                Err(e) => return Err(other(e)),
             }
-            let data = block_on(self.bridge.store.map_commit(&n))?
-                .ok_or_else(|| other("missing Garnet commit"))?;
-            let c = NativeCommit::decode(&data)?;
-            if !expanded {
-                stack.push((n, true));
-                stack.extend(
-                    c.parents
-                        .iter()
-                        .filter(|p| **p != [0; 32])
-                        .map(|p| (*p, false)),
-                );
-                continue;
-            }
-            let root = if c.trees.len() == 1 {
-                c.trees[0]
-            } else {
-                block_on(conflict_tree(&self.bridge.store, &c.to_jj()?.root_tree)).map_err(other)?
-            };
-            let tree = self.tree(root)?;
-            let parents = c
-                .parents
-                .iter()
-                .filter(|p| **p != [0; 32])
-                .map(|p| self.commits[p])
-                .collect::<Vec<_>>();
-            let g = self
-                .odb
-                .write(ObjectType::Commit, &render(&c, tree, &parents)?)?;
-            block_on(
-                self.bridge
-                    .aliases
-                    .cache_reverse("git", fmt, &g.to_string(), &n),
-            )?;
-            self.commits.insert(n, g);
         }
-        Ok(self.commits[&id])
-    }
-}
-
-/// Writes the tree git should show for a conflicted commit: the first
-/// side's files plus `.jjconflict-*` subtrees that keep every term
-/// reachable.
-async fn conflict_tree(
-    store: &garnet_store::odb::Odb,
-    conflict: &jj_lib::merge::Merge<jj_lib::backend::TreeId>,
-) -> Result<Oid> {
-    let mut entries: Vec<(GitTreeEntry, Option<u64>)> = Vec::new();
-    let named = conflict
-        .removes()
-        .enumerate()
-        .map(|(i, id)| (format!(".jjconflict-base-{i}"), id))
-        .chain(
-            conflict
-                .adds()
-                .enumerate()
-                .map(|(i, id)| (format!(".jjconflict-side-{i}"), id)),
-        );
-    for (name, id) in named {
-        let entry = GitTreeEntry {
-            mode: gitfmt::MODE_TREE,
-            name: name.into_bytes(),
-            oid: gitfmt::oid_from_slice(id.as_bytes())?,
+        let c = repo.find_commit(id)?;
+        let gp: Vec<_> = c.parent_ids().map(|id| id.detach()).collect();
+        if !expanded {
+            stack.push((id, true));
+            stack.extend(gp.into_iter().map(|p| (p, false)));
+            continue;
+        }
+        let mut ps: Vec<_> = gp
+            .iter()
+            .map(|p| CommitId::from_bytes(&mapped[p]))
+            .collect();
+        let base = if let Some(g) = gp.first() {
+            let prev = block_on(bridge.store.get_commit_async(&ps[0])).map_err(other)?;
+            prev.tree_ids()
+                .as_resolved()
+                .cloned()
+                .map(|n| {
+                    repo.find_commit(*g)
+                        .and_then(|c| Ok((c.tree_id()?.detach(), n)))
+                })
+                .transpose()?
+        } else {
+            ps.push(bridge.store.root_commit_id().clone());
+            None
         };
-        entries.push((entry, None));
+        let n = imp
+            .commit(id, ps, &gp, base)
+            .map_err(|e| other(format!("Cannot import Git commit {id} losslessly: {e}")))?;
+        block_on(
+            bridge
+                .aliases
+                .cache_reverse(ALIASES, fmt, &id.to_string(), &n),
+        )?;
+        mapped.insert(id, n);
+        imp.stats.commits += 1;
     }
-    let readme = gitfmt::JJ_CONFLICT_README.as_bytes();
-    let readme_id = store.write_blob(readme).await?;
-    entries.push((
-        GitTreeEntry {
-            mode: gitfmt::MODE_FILE,
-            name: gitfmt::JJ_CONFLICT_README_FILE_NAME.into(),
-            oid: readme_id,
-        },
-        Some(readme.len() as u64),
-    ));
-    let first_id = conflict.first();
-    let first = store
-        .read_tree(&gitfmt::oid_from_slice(first_id.as_bytes())?)
-        .await?
-        .ok_or_else(|| other("missing conflict term"))?;
-    for (entry, size) in first.entries()? {
-        if !entry.name.starts_with(b".jjconflict")
-            && entry.name != gitfmt::JJ_CONFLICT_README_FILE_NAME.as_bytes()
-        {
-            entries.push((entry, size));
-        }
+    Ok((mapped, imp.stats))
+}
+pub(crate) struct GitTarget<'a>(pub &'a Repository);
+impl garnet_store::git_projection::Sink for GitTarget<'_> {
+    fn write(&self, kind: ObjectType, data: &[u8]) -> garnet_repo::Result<GitId> {
+        Ok(self.0.objects.write_buf(kind, data)?)
     }
-    store
-        .write_tree(&StoredTree::from_entries(entries))
-        .await
-        .map_err(Into::into)
+    fn contains(&self, id: GitId) -> bool {
+        self.0.has_object(id)
+    }
 }

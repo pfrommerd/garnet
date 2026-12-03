@@ -14,6 +14,36 @@ object-store implementation is in `garnet-store` and takes a configured
 provides jj with an optional checkout path but never uses paths to discover or
 open workspaces.
 
+Commands use the session's repository for workspace catalog operations.
+Only `gn workspace switch` needs mount controls; it cannot be used with `-S`.
+Trunk and
+named workspaces share jj stores but have independent operation heads. On a
+mount, object and operation I/O, catalog operations, commit aliases and index
+maintenance all use the session's socket. Graph queries run against private
+index snapshots supplied by the daemon. The CLI needs neither the backing
+store URL nor access to the daemon's state directory.
+
+Use `gn -S <URL>` (or `gn --store <URL>`) to operate directly on the trunk
+without a daemon. For example, `gn -S file:///path/to/store log` reads the
+trunk and `gn workspace create demo -S file:///path/to/store` forks it.
+There is no filesystem checkout to snapshot or update. On an empty trunk,
+`gn -S <URL> new 'root()'` creates its first working-copy commit (`@`).
+Use `-R <mount-path>` instead to target a mounted workspace.
+
+Git transport and scratch Git objects stay on the client. Import writes files,
+symlinks, trees and commits using jj's `Store`. A commit must serialize back
+to its original Git bytes before its mapping is published. For example, a
+non-UTF-8 message or an unsupported Git header is rejected with the source
+commit ID. A failed fetch does not advance bookmarks.
+
+Git signatures (`gpgsig` on SHA-1 commits and `gpgsig-sha256` on SHA-256
+commits) are preserved as opaque metadata, without verification. The native
+record stores the signature, projected references and a header-format tag,
+not another copy of the original commit. Export restores the Git signature
+only when reproducing the original Git object. The separate Garnet signature
+covers the unsigned native record, including its metadata. Only this native
+signature is exposed to jj for verification.
+
 ## Switching and workspace providers
 
 Run `gn mount <STORE_URL> <MOUNT_POINT>` in one terminal. The mount starts
@@ -21,7 +51,8 @@ empty, with only its control socket. In another terminal, from the mount:
 
 ```sh
 gn w ls
-gn w create live           # fork trunk and attach here
+gn w create live           # fork trunk; the mount stays empty
+gn w switch live           # attach here
 gn w fork another          # fork live without switching
 gn w switch ano            # unambiguous name or ID prefix
 gn w fork local/experiment # keep the new workspace head in the secondary provider
@@ -31,7 +62,7 @@ gn w switch live
 ```
 
 `switch` selects an existing workspace without replacing the mount. The optional
-`--store <URL>` selects a different repository. With `--revision`, the mounted
+`--target-store <URL>` selects a different repository for the mount. With `--revision`, the mounted
 files show that commit read-only; no shared working-copy commit moves. Without
 it the mount follows the target's recorded `@`. If a target has genuinely
 divergent operation heads, resolve them before switching.
@@ -62,6 +93,17 @@ gn mount s3://team/repo ./mnt --local s3://my-bucket/garnet-heads
 
 Mounts using the same primary URL and secondary URL see the same local workspaces.
 The secondary store keeps a separate namespace for each primary repository URL.
+
+## Ignored build files
+
+`garnet-fuse` reads `.gitignore` in the checkout, including rules in nested
+directories. For Cargo, add `/target/` to the root `.gitignore` before the
+first build. New build artifacts stay readable and writable in the mount,
+but are not snapshotted and disappear when it unmounts. Already tracked
+files stay tracked.
+
+To keep build artifacts between mounts, put Cargo's target directory on the
+host instead, for example `CARGO_TARGET_DIR="$HOME/.cache/gnx-target" cargo build`.
 
 ## Head notifications
 

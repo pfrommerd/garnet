@@ -14,12 +14,15 @@ pub mod workspaces;
 
 pub mod remote;
 pub mod repository;
+pub mod session;
 pub mod watch;
 pub mod workspace_archive;
 
 mod archive;
 pub mod content_archive;
 pub mod gitfmt;
+pub mod git_signing;
+pub mod git_projection;
 pub mod op_archive;
 
 pub use backend::S3Backend;

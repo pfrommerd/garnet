@@ -8,7 +8,7 @@ use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store;
 use jj_lib::workspace_store::{WorkspaceStore, WorkspaceStoreError};
 
-use crate::{RepositoryHandle, Result, WorkspaceHandle};
+use crate::{RepositoryHandle, Result, WorkspaceHeadsHandle};
 
 #[derive(Debug)]
 struct CheckoutPath(Option<(WorkspaceNameBuf, PathBuf)>);
@@ -65,7 +65,7 @@ pub struct LoaderStores {
 pub fn repo_loader(
     settings: &UserSettings,
     repository: RepositoryHandle,
-    workspace: WorkspaceHandle,
+    workspace: WorkspaceHeadsHandle,
     checkout: Option<(&WorkspaceName, &Path)>,
 ) -> Result<RepoLoader> {
     let stores = LoaderStores {
@@ -81,7 +81,7 @@ impl LoaderStores {
     pub fn loader(
         self,
         settings: &UserSettings,
-        workspace: WorkspaceHandle,
+        workspace: WorkspaceHeadsHandle,
         checkout: Option<(&WorkspaceName, &Path)>,
     ) -> Result<RepoLoader> {
         let store = Store::new(

@@ -13,6 +13,21 @@ use topcoat::router::{Body, Router, StatusCode, to_bytes};
 
 const HOST: &str = "127.0.0.1:12345";
 
+#[test]
+fn only_the_advertised_authority_is_accepted() {
+    let browser = super::LocalBrowser {
+        authority: "garnet.example:3000".into(),
+    };
+    assert!(browser.accepts_host("GARNET.example:3000"));
+    for host in ["garnet.example", "localhost:3000", "garnet.example:3000:80"] {
+        assert!(!browser.accepts_host(host));
+    }
+    let default_port = super::LocalBrowser {
+        authority: "[::1]".into(),
+    };
+    assert!(default_port.accepts_host("[::1]:80"));
+}
+
 async fn request(app: &Router, path: &str, status: StatusCode) -> String {
     let response = app
         .handle(
@@ -48,6 +63,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         ("README.md", &b"# Welcome\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("image.bin", &b"\0not text\n"[..]),
+        (".issues/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();
@@ -71,23 +87,151 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let op = tip.op_id().hex();
     let loader = workspace.repo_loader().clone();
     let app = super::router(
-        HOST.parse().unwrap(),
-        loader.clone(),
-        Some(WorkspaceName::DEFAULT.to_owned()),
-        "Example <repo>".to_owned(),
+        HOST.to_owned(),
+        super::Sources::Single(loader.clone(), [1; 16].into()),
     );
 
+    let trunk = super::router(
+        HOST.to_owned(),
+        super::Sources::Single(loader.clone(), garnet_repo::WorkspaceId::TRUNK),
+    );
+    let trunk_home = request(&trunk, "/", StatusCode::OK).await;
+    assert!(
+        trunk_home.contains("name=\"ref\" value=\"local:main\"")
+            && !trunk_home.contains("Working copy")
+    );
+    assert!(
+        request(&trunk, "/issues?new=1", StatusCode::OK)
+            .await
+            .contains("Create issue")
+    );
+    request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
+    let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
+    assert!(
+        editor.contains("Create issue")
+            && editor.contains("name=\"title\"")
+            && editor.contains(&id)
+    );
+    let open = request(&app, "/issues?q=status%3Aopen", StatusCode::OK).await;
+    assert!(open.contains("No matching issues."));
+    // Even with no open matches, tags on closed issues remain selectable.
+    assert!(open.contains("<option value=\"needs review\">needs review</option>"));
+    let tagged = request(
+        &app,
+        "/issues?q=status%3Aclosed&tag=needs+review",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(tagged.contains("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"));
+    let closed = request(&app, "/issues?state=closed&fragment=1", StatusCode::OK).await;
+    assert!(closed.contains("id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk") && !closed.contains("<header"));
+    let detail = request(
+        &app,
+        "/issues?id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(detail.contains("<strong>README.md</strong>") && detail.contains("Edit issue"));
+    assert!(detail.contains("Add a comment"));
+    assert!(detail.contains("committed by Author") && !detail.contains("(edited)"));
+    // A later manual Markdown edit is attributed to its actual committer, too.
+    let issue_id = "k".repeat(32);
+    let issue_path =
+        RepoPathBuf::from_internal_string(garnet_issues::path(&issue_id).unwrap()).unwrap();
+    let mut changed = MergedTreeBuilder::new(commit.tree());
+    let mut updated=&b"---\ntitle: 'Readme isn''t indexed'\nstatus: open\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
+    let blob = repo
+        .store()
+        .write_file(&issue_path, &mut updated)
+        .await
+        .unwrap();
+    changed.set_or_remove(
+        issue_path,
+        Some(TreeValue::File {
+            id: blob,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        }),
+    );
+    let mut sig = commit.committer().clone();
+    sig.name = "Reviewer".into();
+    sig.email = "reviewer@example.com".into();
+    let mut edit_tx = tip.start_transaction();
+    let edited = edit_tx
+        .repo_mut()
+        .new_commit(
+            vec![commit.id().clone()],
+            changed.write_tree().await.unwrap(),
+        )
+        .set_committer(sig)
+        .write()
+        .await
+        .unwrap();
+    let thread = request(
+        &app,
+        &format!("/issues?ref={}&id={issue_id}", edited.id().hex()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(thread.matches("(edited)").count(), 1);
+    assert!(thread.contains("committed by Author") && thread.contains("edited by Reviewer"));
+    let edit = request(
+        &app,
+        "/issues?id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk&edit=1",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(edit.contains("name=\"title\"") && !edit.contains("status: closed"));
+    let post = Request::builder()
+        .method("POST")
+        .uri("/issues")
+        .header("host", HOST)
+        .header("origin", "http://unrelated.example")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "workspace={}&id=&base={id}&markdown=draft",
+            "k".repeat(32)
+        )))
+        .unwrap();
+    assert_eq!(app.handle(post).await.status(), StatusCode::FORBIDDEN);
+    for (origin, expected) in [
+        (format!("http://{HOST}"), StatusCode::OK),
+        ("http://elsewhere.example".into(), StatusCode::FORBIDDEN),
+    ] {
+        let page = Request::builder()
+            .uri("/")
+            .header("host", HOST)
+            .header("origin", origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.handle(page).await.status(), expected);
+    }
     let home = request(&app, "/", StatusCode::OK).await;
     assert!(home.contains("<h1>Welcome</h1>"), "{home}");
     assert!(home.contains("&lt;script&gt;"), "{home}");
     assert!(
-        !home.contains("<script") && !home.contains("<img") && !home.contains("javascript:"),
+        !home.split_once("<main>").unwrap().1.contains("<script")
+            && home.contains("src=\"/navigation.js\"")
+            && !home.contains("<img")
+            && !home.contains("javascript:"),
         "{home}"
     );
-    assert!(
-        home.contains("Add first files") && home.contains("Working copy"),
-        "{home}"
-    );
+    assert!(home.contains("Add first files"), "{home}");
+    let header = home
+        .split_once("<header")
+        .unwrap()
+        .1
+        .split_once("</header>")
+        .unwrap()
+        .0;
+    let (before_tabs, rest) = header.split_once("<nav").unwrap();
+    let (tabs, after_tabs) = rest.split_once("</nav>").unwrap();
+    assert!(before_tabs.contains("workspace=test") && before_tabs.contains("local%3Amain"));
+    assert!(after_tabs.contains("name=\"ref\" value=\"@\""));
+    let main = request(&app, "/?ref=local%3Amain", StatusCode::OK).await;
+    assert!(main.contains("name=\"ref\" value=\"local:main\""));
+    assert!(after_tabs.contains("class=\"quick-search\""));
+    assert!(!tabs.contains("/search") && !tabs.contains("/commit/"));
     let dir_page = request(
         &app,
         &format!("/tree/{id}?op={op}&path=src"),

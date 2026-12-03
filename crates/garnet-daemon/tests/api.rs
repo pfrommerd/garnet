@@ -133,6 +133,191 @@ impl TestDaemon {
     }
 }
 
+#[test]
+fn direct_and_mounted_command_repositories_share_the_same_contract() {
+    use garnet_repo::session::{CommandRepository, Heads};
+    async fn exercise(repo: &dyn CommandRepository) {
+        let settings = settings();
+        repo.create_from_trunk("contract".into()).await.unwrap();
+        let id = repo
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.name == "contract")
+            .unwrap()
+            .id;
+        let trunk = repo.loader(&settings, Heads::Trunk).unwrap();
+        let workspace = repo.loader(&settings, Heads::Workspace(id)).unwrap();
+        assert_eq!(
+            trunk.op_heads_store().get_op_heads().await.unwrap(),
+            workspace.op_heads_store().get_op_heads().await.unwrap()
+        );
+        use garnet_repo::{WorkspaceId, WorkspaceInfo, file_edit::FileEdit};
+        use jj_lib::{object_id::ObjectId as _, op_store::RefTarget, ref_name::RefName};
+        let entries = repo.list().await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.id == WorkspaceId::TRUNK)
+                .count(),
+            1
+        );
+        assert!(entries.contains(&WorkspaceInfo::trunk()));
+        let fork_heads = workspace.op_heads_store().get_op_heads().await.unwrap();
+        let before = trunk.load_at_head(None).await.unwrap();
+        let base = before.store().root_commit().id().clone();
+        let mut tx = before.start_transaction();
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(base.clone()));
+        tx.commit("set up trunk main").await.unwrap();
+        let saved = repo
+            .edit_file(
+                WorkspaceId::TRUNK,
+                FileEdit {
+                    reference: String::new(),
+                    delete: false,
+                    path: "notes/test.md".into(),
+                    create: true,
+                    base: base.hex(),
+                    content: "trunk file".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(saved.checkout.is_none());
+        let after = trunk.load_at_head(None).await.unwrap();
+        let tip = WorkspaceId::TRUNK
+            .default_commit(after.view().store_view())
+            .unwrap();
+        assert_eq!(tip.hex(), saved.commit);
+        let file_commit = after.store().get_commit_async(tip).await.unwrap();
+        assert_eq!(file_commit.parent_ids(), &[base]);
+        assert!(
+            !file_commit
+                .tree()
+                .path_value(&RepoPath::from_internal_string(&saved.path).unwrap())
+                .await
+                .unwrap()
+                .is_absent()
+        );
+        assert_eq!(
+            workspace.op_heads_store().get_op_heads().await.unwrap(),
+            fork_heads
+        );
+        let path = RepoPath::from_internal_string("contract").unwrap();
+        let file = repo
+            .import_store(&settings)
+            .unwrap()
+            .write_file(&path, &mut futures::io::Cursor::new(b"shared bytes"))
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        workspace
+            .store()
+            .read_file(&path, &file)
+            .await
+            .unwrap()
+            .read_to_end(&mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"shared bytes");
+    }
+    let d = TestDaemon::start();
+    let session = garnet_api::client::workspace_loader_factory()
+        .create(&d.mount())
+        .unwrap();
+    exercise(session.repository().as_ref()).block_on();
+    let cache = tempfile::tempdir().unwrap();
+    let direct =
+        garnet_store::session::open("memory://direct-contract", cache.path(), &settings()).unwrap();
+    exercise(direct.as_ref()).block_on();
+}
+
+#[test]
+fn generated_file_is_scoped_and_searchable_through_the_mount() {
+    use futures::TryStreamExt as _;
+    use garnet_repo::{
+        file_edit::FileEdit,
+        search::{Event, FileQuery},
+        session::Heads,
+    };
+    use jj_lib::object_id::ObjectId as _;
+    let daemon = TestDaemon::start();
+    let session = garnet_api::client::workspace_loader_factory()
+        .create(&daemon.mount())
+        .unwrap();
+    let selected = session.selected().unwrap();
+    let repository = session.repository();
+    daemon.runtime.block_on(async {
+        let loader = repository
+            .loader(&settings(), Heads::Workspace(selected))
+            .unwrap();
+        let current = loader
+            .load_at_head(Some(WorkspaceName::DEFAULT))
+            .await
+            .unwrap();
+        let base = current
+            .view()
+            .get_wc_commit_id(WorkspaceName::DEFAULT)
+            .unwrap()
+            .hex();
+        let saved = repository
+            .edit_file(
+                selected,
+                FileEdit {
+                    reference: String::new(),
+                    delete: false,
+                    path: "notes/test.md".into(),
+                    create: true,
+                    base,
+                    content: "mounted needle".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let fork = repository.fork("offline".into(), selected).await.unwrap();
+        repository
+            .edit_file(
+                fork.id,
+                FileEdit {
+                    reference: String::new(),
+                    delete: false,
+                    path: saved.path.clone(),
+                    create: false,
+                    base: saved.checkout.clone().unwrap(),
+                    content: "offline needle".into(),
+                },
+            )
+            .await
+            .unwrap();
+        for (id, expected) in [(selected, "mounted needle"), (fork.id, "offline needle")] {
+            let scope = repository.workspace(Heads::Workspace(id)).await.unwrap();
+            let events = scope
+                .search_files(FileQuery {
+                    pattern: "needle".into(),
+                    subtree: Some("notes".into()),
+                    ..Default::default()
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let hits: Vec<_> = events
+                .iter()
+                .filter_map(|e| {
+                    if let Event::Hit(h) = e {
+                        Some(h.snippet.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(hits, [expected]);
+        }
+        assert_eq!(session.selected(), Some(selected));
+    });
+}
+
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         if let Some(daemon) = self.daemon.take() {
@@ -237,7 +422,7 @@ fn mounts_follow_shared_heads_without_running_a_command_on_the_follower() {
         .runtime
         .block_on(RunningDaemon::start_headless(
             DaemonConfig {
-                store_url: first.connect().info().store_url.clone(),
+                store_url: format!("file://{}", first.root.path().join("store").display()),
                 local_store_url: None,
                 workspace_id: Some("demo".to_owned()),
                 mount_point: mount.clone(),
@@ -307,7 +492,8 @@ fn switch_to_secondary(kernel: bool) {
     let ids = original
         .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
         .unwrap();
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains(&garnet_repo::WorkspaceInfo::trunk()));
     assert!(ids.iter().all(|entry| entry.reachable));
     assert!(ids.iter().any(|entry| entry.name == "demo"));
     assert!(ids.contains(&fork));
@@ -322,7 +508,7 @@ fn switch_to_secondary(kernel: bool) {
     let entries = now
         .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
         .unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert!(entries.iter().all(|entry| entry.reachable));
     assert_eq!(
         original

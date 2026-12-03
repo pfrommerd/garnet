@@ -1,0 +1,9 @@
+[package]
+name = "garnet-issues"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rand.workspace = true

@@ -40,6 +40,7 @@ use crate::wire::path_to_wire;
 /// Commit backend whose objects are read and written by a mount daemon.
 #[derive(Debug)]
 pub struct DaemonBackend {
+    importing: bool,
     conn: Arc<Connection>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
@@ -51,9 +52,16 @@ fn no_copy_tracking() -> BackendError {
 }
 
 impl DaemonBackend {
+    pub(super) fn for_import(conn: Arc<Connection>) -> Self {
+        Self {
+            importing: true,
+            ..Self::new(conn)
+        }
+    }
     pub fn new(conn: Arc<Connection>) -> Self {
         let info = conn.info();
         Self {
+            importing: false,
             root_commit_id: info.root_commit_id.commit(),
             root_change_id: info.root_change_id.change(),
             empty_tree_id: info.empty_tree_id.tree(),
@@ -192,8 +200,15 @@ impl Backend for DaemonBackend {
         contents: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
-        assert!(contents.secure_sig.is_none(), "commit.secure_sig was set");
         let commit = WireCommit::from(&contents);
+        if self.importing && sign_with.is_none() {
+            let (id, stored) = self
+                .conn
+                .call(move |c, ctx| async move { c.import_commit(ctx, commit).await })
+                .await?;
+            return Ok((id.commit(), stored.try_into()?));
+        }
+        assert!(contents.secure_sig.is_none(), "commit.secure_sig was set");
         // The signing key stays in this process: ask the daemon what to
         // sign, sign it here, and send the signature along with the commit.
         let signature = match sign_with {

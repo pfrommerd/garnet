@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jj_lib::op_store::OperationId;
 
-use crate::{Repository, Result, WorkspaceHandle, WorkspaceId, WorkspaceInfo};
+use crate::{Repository, Result, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo};
 
 #[derive(Debug, thiserror::Error)]
 #[error("Workspace '{0}' already exists")]
@@ -20,7 +20,7 @@ pub enum CreateMode {
 pub trait WorkspaceProvider: Send + Sync {
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>>;
     async fn workspace_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>>;
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle>;
+    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle>;
     async fn create_workspace(
         &self,
         name: &str,
@@ -77,7 +77,7 @@ impl<R: Repository + ?Sized> WorkspaceProvider for WorkspaceRouter<R> {
         self.repository.workspace_info(id).await
     }
 
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle> {
+    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle> {
         if self.secondary.workspace_info(*id).await?.is_some() {
             self.secondary.open_workspace(id).await
         } else {

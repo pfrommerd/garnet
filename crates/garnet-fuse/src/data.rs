@@ -5,10 +5,11 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use garnet_repo::{BlobId, RawBackend, RawBlob};
@@ -73,18 +74,65 @@ impl Blob {
 /// Where scratch files are created.
 pub(crate) struct Scratch {
     dir: PathBuf,
+    space: Mutex<Option<Arc<ScratchSpace>>>,
+}
+
+/// Named files can be closed between requests. Hold one lease for the whole
+/// directory so another mount can reclaim it after a crash, but not before.
+struct ScratchSpace {
+    dir: tempfile::TempDir,
+    _lease: File,
 }
 
 impl Scratch {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir: dir.join("dirty-files-v1"),
+            space: Mutex::new(None),
+        }
     }
 
-    /// An anonymous file: it is unlinked already, so a crashed daemon leaves
-    /// nothing behind.
-    fn file(&self) -> io::Result<File> {
+    fn space(&self) -> io::Result<Arc<ScratchSpace>> {
+        let mut slot = self.space.lock().unwrap();
+        if let Some(space) = slot.as_ref() {
+            return Ok(space.clone());
+        }
+        const PREFIX: &str = "gn-dirty-";
         std::fs::create_dir_all(&self.dir)?;
-        tempfile::tempfile_in(&self.dir)
+        // Serialize discovery and publication of a leased directory.
+        let parent = File::open(&self.dir)?;
+        parent.lock()?;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(PREFIX.as_bytes())
+                && entry.file_type()?.is_dir()
+            {
+                match File::open(entry.path()) {
+                    Ok(lease) if lease.try_lock().is_ok() => {
+                        if let Err(e) = std::fs::remove_dir_all(entry.path())
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            return Err(e);
+                        }
+                    }
+                    Ok(_) => (), // another live mount
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(PREFIX)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&self.dir)?;
+        let lease = File::open(dir.path())?;
+        lease.lock()?;
+        let space = Arc::new(ScratchSpace { dir, _lease: lease });
+        *slot = Some(space.clone());
+        Ok(space)
     }
 
     /// An empty file with no stored contents.
@@ -94,15 +142,17 @@ impl Scratch {
 
     /// A file that starts out with the contents of `base`.
     pub fn over(&self, base: Option<Arc<Blob>>) -> io::Result<Arc<DirtyFile>> {
-        let file = self.file()?;
+        let space = self.space()?;
+        let file = tempfile::NamedTempFile::new_in(space.dir.path())?;
         let size = base.as_ref().map_or(0, |blob| blob.size());
-        file.set_len(size)?;
+        file.as_file().set_len(size)?;
         Ok(Arc::new(DirtyFile {
             size: AtomicU64::new(size),
             pending: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             io: RwLock::new(Io {
-                file,
+                path: file.into_temp_path(),
+                _space: space,
                 present: vec![false; size.div_ceil(BLOCK) as usize],
                 base_len: size,
                 base,
@@ -123,7 +173,8 @@ pub(crate) struct DirtyFile {
 }
 
 struct Io {
-    file: File,
+    path: tempfile::TempPath,
+    _space: Arc<ScratchSpace>,
     base: Option<Arc<Blob>>,
     /// Bytes of the base that are still part of the file. Only shrinks.
     base_len: u64,
@@ -132,12 +183,15 @@ struct Io {
 }
 
 impl Io {
+    fn open_write(&self) -> io::Result<File> {
+        File::options().read(true).write(true).open(&self.path)
+    }
     fn is_local(&self, block: u64) -> bool {
         block * BLOCK >= self.base_len || self.present.get(block as usize).copied().unwrap_or(true)
     }
 
     /// Copies a block of the base into the local file.
-    async fn fetch(&mut self, block: u64) -> io::Result<()> {
+    async fn fetch(&mut self, file: &File, block: u64) -> io::Result<()> {
         if self.is_local(block) {
             return Ok(());
         }
@@ -146,7 +200,7 @@ impl Io {
         let mut bytes = Vec::with_capacity((end - start) as usize);
         let base = self.base.as_ref().expect("a base while base_len > 0");
         base.read(start..end, &mut bytes).await?;
-        self.file.write_all_at(&bytes, start)?;
+        file.write_all_at(&bytes, start)?;
         self.present[block as usize] = true;
         Ok(())
     }
@@ -163,18 +217,21 @@ impl DirtyFile {
         let end = offset.saturating_add(len as u64).min(size);
         let mut out = Vec::with_capacity(end.saturating_sub(offset) as usize);
         let mut at = offset;
+        let mut local = None;
         while at < end {
             let block = at / BLOCK;
             let stop = ((block + 1) * BLOCK).min(end);
             let filled = out.len();
             if io.is_local(block) {
+                let file = match &local {
+                    Some(file) => file,
+                    None => local.insert(File::open(&io.path)?),
+                };
                 out.resize(filled + (stop - at) as usize, 0);
                 let mut done = 0;
                 // A short read is a hole at the end of the sparse file.
                 while done < out.len() - filled {
-                    let n = io
-                        .file
-                        .read_at(&mut out[filled + done..], at + done as u64)?;
+                    let n = file.read_at(&mut out[filled + done..], at + done as u64)?;
                     if n == 0 {
                         break;
                     }
@@ -205,17 +262,18 @@ impl DirtyFile {
             .checked_add(data.len() as u64)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
         let mut io = self.io.write().await;
+        let file = io.open_write()?;
         let first = offset / BLOCK;
         let last = (end - 1) / BLOCK;
         // Only blocks the write covers in part need their old bytes.
         if offset % BLOCK != 0 || first == last && end % BLOCK != 0 {
-            io.fetch(first).await?;
+            io.fetch(&file, first).await?;
         }
         if last != first && end % BLOCK != 0 {
-            io.fetch(last).await?;
+            io.fetch(&file, last).await?;
         }
         self.writes.fetch_add(1, Ordering::AcqRel);
-        io.file.write_all_at(data, offset)?;
+        file.write_all_at(data, offset)?;
         for block in first..=last {
             if let Some(present) = io.present.get_mut(block as usize) {
                 *present = true;
@@ -229,9 +287,9 @@ impl DirtyFile {
 
     async fn truncate(&self, size: u64) -> io::Result<()> {
         let mut io = self.io.write().await;
+        io.open_write()?.set_len(size)?;
         self.writes.fetch_add(1, Ordering::AcqRel);
         io.base_len = io.base_len.min(size);
-        io.file.set_len(size)?;
         self.size.store(size, Ordering::Release);
         Ok(())
     }
@@ -240,15 +298,17 @@ impl DirtyFile {
     /// until the reader is dropped, so what it reads is one consistent state.
     pub async fn freeze(&self) -> io::Result<Frozen<'_>> {
         let mut io = self.io.write().await;
+        let file = io.open_write()?;
         for block in 0..io.base_len.div_ceil(BLOCK) {
-            io.fetch(block).await?;
+            io.fetch(&file, block).await?;
         }
         io.base_len = 0;
         io.base = None;
         Ok(Frozen {
             size: self.size(),
             writes: self.writes.load(Ordering::Acquire),
-            io: io.downgrade(),
+            _guard: io.downgrade(),
+            file,
             offset: 0,
         })
     }
@@ -282,7 +342,8 @@ impl Drop for Writer {
 
 /// A consistent view of a [`DirtyFile`], read from the start.
 pub(crate) struct Frozen<'a> {
-    io: RwLockReadGuard<'a, Io>,
+    _guard: RwLockReadGuard<'a, Io>,
+    file: File,
     /// The file's change count when it was frozen.
     pub writes: u64,
     size: u64,
@@ -300,7 +361,7 @@ impl futures::io::AsyncRead for Frozen<'_> {
             return Poll::Ready(Ok(0));
         }
         // The file is local and usually in the page cache.
-        let n = self.io.file.read_at(&mut buf[..left], self.offset)?;
+        let n = self.file.read_at(&mut buf[..left], self.offset)?;
         if n == 0 {
             // A hole at the end of the sparse file reads as zeros.
             buf[..left].fill(0);

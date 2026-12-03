@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use garnet_repo::{
-    CreateMode, Result, WorkspaceHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
+    CreateMode, Result, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
 };
 use jj_lib::op_store::OperationId;
 use sha2::{Digest as _, Sha256};
@@ -87,7 +87,7 @@ impl ObjectWorkspaceProvider {
         Self { io, catalog, feed }
     }
 
-    pub(crate) fn bind(&self, id: WorkspaceId, log: impl Into<String>) -> WorkspaceHandle {
+    pub(crate) fn bind(&self, id: WorkspaceId, log: impl Into<String>) -> WorkspaceHeadsHandle {
         Arc::new(HeadLog::new(
             id,
             GarnetOpHeadsStore::new(self.io.clone(), log),
@@ -118,7 +118,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
             .transpose()
     }
 
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle> {
+    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle> {
         self.workspace_info(*id)
             .await?
             .ok_or_else(|| format!("No workspace with ID {id}"))?;

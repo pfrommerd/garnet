@@ -1,7 +1,6 @@
 use std::io::Write as _;
-use std::sync::Arc;
 
-use garnet_api::client::Connection;
+use garnet_repo::WorkspaceInfo;
 
 use crate::cli_util::CommandHelper;
 use crate::command_error::{CommandError, user_error};
@@ -15,7 +14,7 @@ pub(crate) struct SwitchArgs {
     id: String,
     /// Open the workspace in this store instead of selecting by name
     #[arg(long, value_name = "URL")]
-    store: Option<String>,
+    target_store: Option<String>,
     /// Show this full commit ID as a detached, read-only checkout
     #[arg(long, value_name = "COMMIT_ID")]
     revision: Option<String>,
@@ -31,7 +30,7 @@ pub(crate) struct ForkArgs {
     from: Option<String>,
 }
 
-/// Create a shared workspace from trunk and switch this mount to it
+/// Create a shared workspace from trunk without switching to it
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct CreateArgs {
     name: String,
@@ -51,23 +50,14 @@ pub(crate) struct ListArgs {
     full: bool,
 }
 
-fn connection(command: &CommandHelper) -> Result<Arc<Connection>, CommandError> {
-    let root = command.workspace_loader()?.workspace_root();
-    Connection::connect(&garnet_api::socket_path(root)).map_err(user_error)
-}
-
 async fn resolve(
-    conn: &Connection,
     selector: &str,
-    store: Option<String>,
+    entries: impl Future<Output = garnet_repo::Result<Vec<WorkspaceInfo>>>,
 ) -> Result<garnet_repo::WorkspaceId, CommandError> {
     if let Ok(id) = selector.parse() {
         return Ok(id);
     }
-    let entries = conn
-        .call(move |rpc, ctx| async move { rpc.list_workspaces(ctx, store).await })
-        .await
-        .map_err(user_error)?;
+    let entries = entries.await.map_err(user_error)?;
     garnet_repo::match_workspace(&entries, selector)
         .map_err(user_error)?
         .ok_or_else(|| user_error(format!("No workspace matching '{selector}'")))
@@ -78,11 +68,8 @@ pub(crate) async fn list(
     command: &CommandHelper,
     args: &ListArgs,
 ) -> Result<(), CommandError> {
-    let conn = connection(command)?;
-    let entries = conn
-        .call(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
-        .await
-        .map_err(user_error)?;
+    let session = command.workspace_loader()?;
+    let entries = session.repository().list().await.map_err(user_error)?;
     let ids: Vec<_> = entries.iter().map(|e| e.id.to_string()).collect();
     let mut selectors: Vec<_> = entries
         .iter()
@@ -115,7 +102,7 @@ pub(crate) async fn list(
             .unwrap_or(1)
             .min(id.len());
         let end = if args.full { id.len() } else { unique.max(8) };
-        let current = Some(entry.id) == conn.info().workspace_id;
+        let current = Some(entry.id) == session.selected();
         write!(out, "{} ", if current { "@" } else { " " })?;
         {
             let mut formatted = out.labeled("change_id");
@@ -142,11 +129,13 @@ pub(crate) async fn create(
     args: &CreateArgs,
 ) -> Result<(), CommandError> {
     let name = args.name.clone();
-    connection(command)?
-        .call(move |rpc, ctx| async move { rpc.create_workspace(ctx, name).await })
+    command
+        .workspace_loader()?
+        .repository()
+        .create_from_trunk(name)
         .await
         .map_err(user_error)?;
-    writeln!(ui.status(), "Created and mounted workspace {}", args.name)?;
+    writeln!(ui.status(), "Created workspace {}", args.name)?;
     Ok(())
 }
 
@@ -155,15 +144,16 @@ pub(crate) async fn abandon(
     command: &CommandHelper,
     args: &AbandonArgs,
 ) -> Result<(), CommandError> {
-    let conn = connection(command)?;
+    let session = command.workspace_loader()?;
     let target = match &args.target {
-        Some(selector) => resolve(&conn, selector, None).await?,
-        None => conn
-            .info()
-            .workspace_id
+        Some(selector) => resolve(selector, session.repository().list()).await?,
+        None => session
+            .selected()
             .ok_or_else(|| user_error("No workspace selected; specify the workspace to abandon"))?,
     };
-    conn.call(move |rpc, ctx| async move { rpc.abandon_workspace(ctx, target).await })
+    session
+        .repository()
+        .abandon(target)
         .await
         .map_err(user_error)?;
     writeln!(ui.status(), "Abandoned workspace {target}")?;
@@ -176,13 +166,16 @@ pub(crate) async fn switch(
     args: &SwitchArgs,
 ) -> Result<(), CommandError> {
     let args = args.clone();
-    let conn = connection(command)?;
-    let id = resolve(&conn, &args.id, args.store.clone()).await?;
-    let selected = conn
-        .call(move |rpc, ctx| async move {
-            rpc.switch_workspace(ctx, id, args.store, args.revision)
-                .await
-        })
+    let session = command.workspace_loader()?;
+    let mount = session.mount_control().ok_or_else(|| {
+        user_error("workspace switch requires a mount")
+    })?;
+    let id = match &args.target_store {
+        Some(url) => resolve(&args.id, mount.list_in_store(url.clone())).await?,
+        None => resolve(&args.id, session.repository().list()).await?,
+    };
+    let selected = mount
+        .switch(id, args.target_store, args.revision)
         .await
         .map_err(user_error)?;
     if let Some(mut status) = ui.status_formatter() {
@@ -203,15 +196,16 @@ pub(crate) async fn fork(
     args: &ForkArgs,
 ) -> Result<(), CommandError> {
     let name = args.name.clone();
-    let conn = connection(command)?;
+    let session = command.workspace_loader()?;
     let from = match &args.from {
-        Some(selector) => resolve(&conn, selector, None).await?,
-        None => conn.info().workspace_id.ok_or_else(|| {
-            user_error("No workspace selected; switch to or create a workspace first")
-        })?,
+        Some(selector) => resolve(selector, session.repository().list()).await?,
+        None => session
+            .selected()
+            .ok_or_else(|| user_error("No workspace selected; specify the source with --from"))?,
     };
-    let fork = conn
-        .call(move |rpc, ctx| async move { rpc.fork_workspace(ctx, name, from).await })
+    let fork = session
+        .repository()
+        .fork(name, from)
         .await
         .map_err(user_error)?;
     writeln!(

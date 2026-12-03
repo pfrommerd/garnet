@@ -346,6 +346,55 @@ async fn an_unlinked_file_stays_readable_while_open() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ignored_build_outputs_do_not_pin_file_descriptors() {
+    // Lower the limit only in a child: other tests can run in parallel.
+    const CHILD: &str = "GARNET_TEST_LOW_NOFILE";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" --exact ignored_build_outputs_do_not_pin_file_descriptors"])
+            .arg(std::env::current_exe().unwrap()).env(CHILD,"1").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let f = fixture().await;
+    f.write(ROOT_INO, ".gitignore", b"/target/\n").await;
+    let target = f.fs.mkdir(ROOT_INO, "target").await.unwrap().ino;
+    for i in 0..256u32 {
+        let ino = f.write(target, &i.to_string(), &i.to_le_bytes()).await;
+        f.fs.forget(ino, 1);
+    }
+    let snapshot = f.fs.snapshot().await.unwrap();
+    assert!(f.stored(&snapshot, "target/0").await.is_none());
+    for i in 0..256u32 {
+        assert_eq!(
+            f.read(f.ino(target, &i.to_string()).await).await,
+            i.to_le_bytes()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_ignore_rules_can_reinclude_a_file() {
+    let f = fixture().await;
+    f.write(ROOT_INO, ".gitignore", b"*.tmp\n").await;
+    let sub = f.fs.mkdir(ROOT_INO, "sub").await.unwrap().ino;
+    f.write(sub, ".gitignore", b"!keep.tmp\n").await;
+    f.write(ROOT_INO, "keep.tmp", b"ignored at root").await;
+    f.write(sub, "keep.tmp", b"included").await;
+    let ignored = f.write(sub, "other.tmp", b"local").await;
+    let tree = f.fs.snapshot().await.unwrap();
+    assert_eq!(f.stored(&tree, "sub/keep.tmp").await.unwrap(), b"included");
+    assert!(f.stored(&tree, "keep.tmp").await.is_none());
+    assert!(f.stored(&tree, "sub/other.tmp").await.is_none());
+    assert_eq!(f.read(ignored).await, b"local");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ignored_paths_stay_out_of_the_snapshot() {
     let f = fixture().await;
     let fs = &f.fs;

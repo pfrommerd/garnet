@@ -8,6 +8,8 @@ mod backend;
 mod connection;
 mod op_heads;
 mod op_store;
+mod records;
+mod index;
 mod working_copy;
 mod workspace;
 

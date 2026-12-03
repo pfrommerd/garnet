@@ -1,25 +1,59 @@
 use std::io::Write as _;
-use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use garnet_store::repository::ObjectStoreRepository;
 use tokio::net::TcpListener;
-use url::Url;
 
-use crate::cleanup_guard::CleanupGuard;
 use crate::cli_util::CommandHelper;
 use crate::command_error::{CommandError, user_error};
 use crate::ui::Ui;
 
-/// Serve a read-only repository browser on loopback
+/// Browse and search repository history, and edit workspace issues
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct WebArgs {
-    /// Browse the trunk of this Garnet object store instead of the mounted workspace
-    #[arg(long, value_name = "URL", conflicts_with = "repository")]
-    store: Option<String>,
-    /// Loopback port (0 chooses an available port)
+    /// IP address to bind (0.0.0.0 for all IPv4 interfaces)
+    #[arg(long, default_value = "127.0.0.1")]
+    ip: IpAddr,
+    /// Hostname accepted in the browser URL (defaults to the bind IP, or loopback for wildcard binds)
+    #[arg(long, value_parser = browser_host)]
+    host: Option<String>,
+    /// TCP port (0 chooses an available port)
     #[arg(long, default_value_t = 0)]
     port: u16,
+}
+
+fn browser_host(value: &str) -> Result<String, String> {
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Ok(url_host(ip));
+    }
+    if let Some(ip) = value
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.parse::<Ipv6Addr>().ok())
+    {
+        return Ok(url_host(ip.into()));
+    }
+    let name = value.strip_suffix('.').unwrap_or(value);
+    if name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Ok(value.to_ascii_lowercase());
+    }
+    Err("expected a hostname or IP address without a scheme, port, or path".into())
+}
+
+fn url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(addr) => addr.to_string(),
+        IpAddr::V6(addr) => format!("[{addr}]"),
+    }
 }
 
 pub(crate) fn cmd_web(
@@ -30,62 +64,43 @@ pub(crate) fn cmd_web(
     if command.global_args().at_operation.is_some() {
         return Err(user_error("The web browser does not accept --at-operation"));
     }
-    let _cache;
-    let (loader, workspace, title) = if let Some(store) = &args.store {
-        let url = Url::parse(store).map_err(|_| user_error("Invalid Garnet store URL"))?;
-        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
-            return Err(user_error(
-                "Use environment credentials, not credentials in the store URL",
-            ));
-        }
-        let title = url
-            .path_segments()
-            .and_then(|segments| segments.filter(|s| !s.is_empty()).next_back())
-            .or_else(|| url.host_str())
-            .unwrap_or("Repository")
-            .to_owned();
-        // This is only a local cache and pointer to the trunk, not a new
-        // workspace. Do not call open_workspace(), which can write to the store.
-        let cache = tempfile::tempdir()?;
-        let repo_dir = cache.path().join("repo");
-        _cache = CleanupGuard::new(move || drop(cache));
-        let repository =
-            Arc::new(ObjectStoreRepository::from_url(store, &repo_dir).map_err(repo_error)?);
-        let trunk = repository.trunk();
-        let loader = garnet_repo::repo_loader(command.settings(), repository, trunk, None)
-            .map_err(repo_error)?;
-        (loader, None, title)
-    } else {
-        let workspace = command.load_workspace()?;
-        let title = workspace.workspace_root().file_name().map_or_else(
-            || "Repository".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        (
-            workspace.repo_loader().clone(),
-            Some(workspace.workspace_name().to_owned()),
-            title,
-        )
-    };
+    let session = command.workspace_loader()?;
+    let repository = session.repository();
+    let selected = session.selected();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
+        let listener = TcpListener::bind((args.ip, args.port))
             .await
             .map_err(user_error)?;
+        let host = args.host.clone().unwrap_or_else(|| {
+            url_host(match args.ip {
+                IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+                IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+                ip => ip,
+            })
+        });
+        let port = listener.local_addr()?.port();
+        let authority = if port == 80 {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
         {
             let mut out = ui.stdout();
-            writeln!(out, "http://{}/", listener.local_addr()?)?;
+            writeln!(out, "http://{authority}/")?;
             out.flush()?;
         }
-        garnet_web::serve(listener, loader, workspace, title)
-            .await
-            .map_err(user_error)
+        garnet_web::serve(
+            listener,
+            authority,
+            repository,
+            command.settings().clone(),
+            selected,
+        )
+        .await
+        .map_err(user_error)
     })
-}
-
-fn repo_error(err: garnet_repo::Error) -> CommandError {
-    user_error(garnet_api::wire::error_chain(err.as_ref()))
 }

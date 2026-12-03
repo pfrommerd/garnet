@@ -67,6 +67,10 @@ pub struct GlobalArgs {
     #[arg(long, short = 'R', global = true, value_hint = clap::ValueHint::DirPath)]
     pub repository: Option<String>,
 
+    /// Operate directly on a Garnet object store's trunk, without a mounted checkout
+    #[arg(long, short = 'S', global = true, value_name = "URL", conflicts_with = "repository")]
+    pub store: Option<String>,
+
     /// Don't snapshot the working copy, and don't update it
     ///
     /// By default, Garnet snapshots the working copy at the beginning of every

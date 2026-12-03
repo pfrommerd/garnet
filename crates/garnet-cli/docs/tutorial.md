@@ -29,11 +29,13 @@ on top of the imported `master` bookmark:
 ```shell
 $ cd "$HOME/Hello-World"
 $ gn w create tutorial
+$ gn w switch tutorial
 $ gn git fetch --remote https://github.com/octocat/Hello-World.git
 $ gn new master
 ```
 
-HTTPS requires a build with the `git-https` feature. With a local Git checkout,
+HTTPS fetch requires a build with the `git-https` feature and uses rustls.
+Network push requires Git on `PATH`. With a local Git checkout,
 use its path as the argument to `--remote` instead. Identifiers in the examples
 below will differ from those in your workspace.
 

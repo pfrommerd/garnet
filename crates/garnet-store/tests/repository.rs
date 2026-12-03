@@ -82,7 +82,10 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         objects.get(&key).await.unwrap().bytes().await.unwrap(),
         bytes
     );
-    assert_eq!(repo.list_workspaces().await.unwrap(), [info]);
+    assert_eq!(
+        repo.list_workspaces().await.unwrap(),
+        [garnet_repo::WorkspaceInfo::trunk(), info]
+    );
     assert!(objects.get(&"workspaces/demo/info".into()).await.is_err());
     repo.abandon_workspace(id).await.unwrap();
     assert!(objects.get(&old_index).await.is_err());
@@ -121,9 +124,19 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         .unwrap();
     assert_eq!(
         repo.list_workspaces().await.unwrap(),
-        [fork.clone(), live.clone()]
+        [
+            garnet_repo::WorkspaceInfo::trunk(),
+            fork.clone(),
+            live.clone()
+        ]
     );
-    assert!(repo.clone().open_workspace(&[0; 16].into()).await.is_err());
+    let trunk = garnet_repo::WorkspaceId::TRUNK;
+    assert_eq!(repo.open_workspace(&trunk).await.unwrap().id(), &trunk);
+    assert_eq!(
+        repo.workspace_info(trunk).await.unwrap(),
+        Some(garnet_repo::WorkspaceInfo::trunk())
+    );
+    assert!(repo.abandon_workspace(trunk).await.is_err());
     let live = repo.clone().open_workspace(&live.id).await.unwrap();
     let fork = repo.clone().open_workspace(&fork.id).await.unwrap();
     let mut watch_a = live.subscribe().await.unwrap().unwrap();
@@ -192,7 +205,10 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
         .await
         .unwrap();
     assert_ne!(local.id, shared.id);
-    assert_eq!(repo.list_workspaces().await.unwrap(), [shared.clone()]);
+    assert_eq!(
+        repo.list_workspaces().await.unwrap(),
+        [garnet_repo::WorkspaceInfo::trunk(), shared.clone()]
+    );
     drop(first);
     let reopened = router();
     assert_eq!(reopened.require_workspace(local.id).await.unwrap(), local);
@@ -212,5 +228,8 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
     dirs.sort();
     assert_eq!(dirs, ["workspaces"]);
     reopened.abandon_workspace(local.id).await.unwrap();
-    assert_eq!(reopened.list_workspaces().await.unwrap(), [shared]);
+    assert_eq!(
+        reopened.list_workspaces().await.unwrap(),
+        [shared, garnet_repo::WorkspaceInfo::trunk()]
+    );
 }

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use garnet_repo::{HeadSubscription, WatchableOpHeadsStore, Workspace, WorkspaceId};
+use garnet_repo::{HeadSubscription, WatchableOpHeadsStore, WorkspaceHeads, WorkspaceId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_heads_store::OpHeadsStoreError;
@@ -53,7 +53,7 @@ impl HeadLog {
     }
 }
 
-impl Workspace for HeadLog {
+impl WorkspaceHeads for HeadLog {
     fn id(&self) -> &WorkspaceId {
         &self.id
     }

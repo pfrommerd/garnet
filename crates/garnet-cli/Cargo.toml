@@ -23,7 +23,7 @@ path = "src/bin/garnet.rs"
 
 [features]
 default = ["git-ssh"]
-# Network transports for git remotes; they need OpenSSL at build time.
+# Gitoxide fetch transports; neither links OpenSSL into gn.
 git-https = ["garnet-git/https"]
 git-ssh = ["garnet-git/ssh"]
 # jj's own optional features, off by default.

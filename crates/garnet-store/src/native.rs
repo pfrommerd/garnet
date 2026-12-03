@@ -62,7 +62,7 @@ pub struct NativeCommit {
 impl NativeCommit {
     pub fn from_jj(c: &Commit) -> io::Result<Self> {
         let oid = |b: &[u8]| b.try_into().map_err(io::Error::other);
-        Ok(Self {
+        let mut record = Self {
             parents: c
                 .parents
                 .iter()
@@ -83,8 +83,31 @@ impl NativeCommit {
             committer: (&c.committer).into(),
             message: c.description.as_bytes().into(),
             headers: vec![],
-            signature: None,
-        })
+            signature: c.secure_sig.as_ref().map(|s| s.sig.clone()),
+        };
+        // jj has no extension slot. A bridge write carries Git data here only
+        // on input; backend reads and write results expose only native signatures.
+        if let Some(s) = &c.secure_sig
+            && s.data.starts_with(b"tree ")
+        {
+            let recipe = crate::git_signing::Projection::from_bytes(&s.data, &record)?;
+            record.headers.push(recipe.extension());
+            record.headers.push(Extension {
+                namespace: "git-signature".into(),
+                key: b"signature".to_vec(),
+                value: s.sig.clone(),
+            });
+            record.signature = None;
+        } else if let Some(s) = &c.secure_sig {
+            let signed = Self::decode(&s.data)?;
+            record.headers = signed.headers;
+            if record.signing_bytes()? != s.data {
+                return Err(io::Error::other(
+                    "native signature payload differs from commit",
+                ));
+            }
+        }
+        Ok(record)
     }
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut bytes = PREFIX.to_vec();
@@ -116,11 +139,11 @@ impl NativeCommit {
         Ok(c)
     }
     pub fn to_jj(&self) -> io::Result<Commit> {
-        let secure_sig = if let Some(sig) = &self.signature {
-            let mut unsigned = self.clone();
-            unsigned.signature = None;
+        let secure_sig = if let Some(sig) = &self.signature
+            && !self.has_legacy_git_signature()
+        {
             Some(SecureSig {
-                data: unsigned.encode()?,
+                data: self.signing_bytes()?,
                 sig: sig.clone(),
             })
         } else {

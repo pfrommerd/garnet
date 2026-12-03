@@ -64,10 +64,25 @@ impl Env {
     }
 
     fn start_daemon(&mut self, name: &str, workspace: &str, kernel_mount: bool) -> PathBuf {
+        self.start_daemon_with_store(
+            name,
+            workspace,
+            kernel_mount,
+            format!("file://{}", self.root.path().join("store").display()),
+        )
+    }
+
+    fn start_daemon_with_store(
+        &mut self,
+        name: &str,
+        workspace: &str,
+        kernel_mount: bool,
+        store_url: String,
+    ) -> PathBuf {
         let mount_point = self.root.path().join(name);
         std::fs::create_dir(&mount_point).unwrap();
         let config = DaemonConfig {
-            store_url: format!("file://{}", self.root.path().join("store").display()),
+            store_url,
             local_store_url: None,
             workspace_id: (!workspace.is_empty()).then(|| workspace.to_owned()),
             mount_point: mount_point.clone(),
@@ -160,10 +175,6 @@ fn start_web(env: &Env, cwd: &Path, args: &[&str]) -> (ChildProcess, String) {
         .strip_prefix("http://")
         .and_then(|url| url.strip_suffix('/'))
         .unwrap_or_else(|| panic!("bad startup URL: {url:?}"));
-    assert!(
-        addr.starts_with("127.0.0.1:"),
-        "unexpected listener: {addr}"
-    );
     (server, addr.to_owned())
 }
 
@@ -183,6 +194,25 @@ fn web_get(addr: &str, path: &str) -> String {
         "{path}: {response}"
     );
     response
+}
+
+fn post_issue(addr: &str, fields: &[(&str, &str)]) -> String {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields.iter().copied())
+        .finish();
+    let mut conn = TcpStream::connect(addr).unwrap();
+    write!(conn,"POST /issues HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    conn.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+    response
+        .lines()
+        .find_map(|line| {
+            line.split_once(": ")
+                .filter(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.to_owned())
+        })
+        .unwrap()
 }
 
 #[test]
@@ -238,7 +268,21 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
     });
 
     {
-        let (_server, addr) = start_web(&env, env.root.path(), &["web", "--store", &url]);
+        let (_server, bound) = start_web(
+            &env,
+            env.root.path(),
+            &[
+                "web",
+                "--store",
+                &url,
+                "--ip",
+                "0.0.0.0",
+                "--host",
+                "localhost",
+            ],
+        );
+        assert!(bound.starts_with("localhost:"));
+        let addr = bound;
         let home = web_get(&addr, "/");
         assert!(
             home.contains("Trunk content") && !home.contains("Working copy"),
@@ -246,6 +290,87 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
         );
         let text = web_get(&addr, &format!("/tree/{id}?path=docs%2Fexample.txt"));
         assert!(text.contains("Shared content"), "{text}");
+        // Filing against a historical commit creates a child, not a move of main.
+        let mut detail = post_issue(
+            &addr,
+            &[
+                ("workspace", "trunk"),
+                ("base", &id),
+                ("reference", &id),
+                ("id", ""),
+                ("action", "create"),
+                ("title", "Parser glitch"),
+                ("markdown", "Description"),
+                ("tags", "backend, triage"),
+            ],
+        );
+        let mut revision = String::new();
+        for action in ["comment", "edit-comment", "close", "delete"] {
+            let page = web_get(&addr, &detail);
+            let url = url::Url::parse(&format!("http://{addr}{detail}")).unwrap();
+            let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            let base = &params["ref"];
+            let issue = &params["id"];
+            assert_ne!(base, &id);
+            if action == "close" {
+                assert!(page.contains("Discussion needle") && page.contains("(edited)"));
+                assert!(!page.contains("edited by ") && !page.contains("committed by "));
+            }
+            if action == "delete" {
+                assert!(page.contains("Reopen issue"));
+                let search = format!(
+                    "/search?workspace=trunk&from={base}&q=type%3Aissue+status%3Aclosed+tag%3Abackend+needle"
+                );
+                let mut result = web_get(&addr, &search);
+                for _ in 0..50 {
+                    if !result.contains("Indexing this revision.") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    result = web_get(&addr, &search);
+                }
+                assert!(
+                    result.contains("Parser glitch")
+                        && result.contains("#comment-1")
+                        && result.contains("<mark>needle</mark>"),
+                    "{result}"
+                );
+                let files = web_get(
+                    &addr,
+                    &search.replace("type%3Aissue+status%3Aclosed+tag%3Abackend", "type%3Afile"),
+                );
+                assert!(files.contains("No matches."));
+                revision = base.to_string();
+            }
+            detail = post_issue(
+                &addr,
+                &[
+                    ("workspace", "trunk"),
+                    ("base", base),
+                    ("reference", base),
+                    ("id", issue),
+                    ("action", action),
+                    ("comment_index", "0"),
+                    (
+                        "markdown",
+                        if action == "edit-comment" {
+                            "Discussion needle"
+                        } else {
+                            "Initial comment"
+                        },
+                    ),
+                ],
+            );
+        }
+        assert!(web_get(&addr, &detail).contains("No matching issues."));
+        assert!(
+            web_get(&addr, &format!("/issues?workspace=trunk&ref={revision}"))
+                .contains("Parser glitch")
+        );
+        assert!(
+            web_get(&addr, "/issues?workspace=trunk&ref=local%3Amain")
+                .contains("No matching issues.")
+        );
         assert!(!env.root.path().join("store/workspaces").exists());
     }
 
@@ -254,7 +379,31 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
     let sub = mount.join("sub");
     std::fs::create_dir(&sub).unwrap();
     let (_server, addr) = start_web(&env, &sub, &["web"]);
+    assert!(addr.starts_with("127.0.0.1:"));
     let home = web_get(&addr, "/");
+    assert!(home.contains("<title>Garnet · Code</title>"));
+    let trunk = web_get(&addr, "/?workspace=trunk&ref=local%3Amain");
+    assert!(trunk.contains("Trunk content") && !trunk.contains("Local working copy"));
+    let historical = web_get(&addr, &format!("/?ref={id}"));
+    assert!(historical.contains("Trunk content") && !historical.contains("Local working copy"));
+    let other = env.mount("web-other", "other-workspace");
+    env.run(
+        &other,
+        &["new", "main", "-m", "Different workspace contents"],
+    );
+    let catalog = web_get(&addr, "/");
+    let option = catalog.split_once(">other-workspace</a>").unwrap().0;
+    let other_url = option
+        .rsplit_once("href=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(other_url.starts_with("/?workspace="));
+    assert!(web_get(&addr, &other_url).contains("Different workspace contents"));
+    let (_direct, direct_addr) = start_web(&env, env.root.path(), &["web", "--store", &url]);
+    assert!(web_get(&direct_addr, &other_url).contains("Different workspace contents"));
     assert!(
         home.contains("Local working copy") && home.contains("Working copy"),
         "{home}"
@@ -305,6 +454,40 @@ fn everyday_commands(kernel_mount: bool) {
     );
     assert!(op_log.contains("new empty commit"), "{op_log}");
     assert!(op_log.contains("create workspace demo"), "{op_log}");
+}
+
+#[test]
+fn global_store_operates_on_trunk_without_a_daemon() {
+    let env = Env::new();
+    let cwd = env.root.path();
+    let url = format!("file://{}", cwd.join("store").display());
+    env.run(cwd, &["-S", &url, "new", "root()", "-m", "direct change"]);
+    let log = env.run(
+        cwd,
+        &["log", "--store", &url, "-r", "@", "-T", "description"],
+    );
+    assert!(log.contains("direct change"), "{log}");
+    env.run(cwd, &["workspace", "create", "example", "-S", &url]);
+    for args in [
+        ["-S", &url, "workspace", "switch", "example"],
+        ["workspace", "switch", "example", "--store", &url],
+    ] {
+        let output = env.command(cwd, &args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--store"));
+    }
+    env.run(
+        cwd,
+        &["-S", &url, "workspace", "fork", "copy", "--from", "example"],
+    );
+    env.run(cwd, &["-S", &url, "workspace", "abandon", "example"]);
+    let workspaces = env.run(cwd, &["-S", &url, "workspace", "list"]);
+    assert!(workspaces.contains("copy") && !workspaces.contains("example"));
+    assert!(
+        !env.command(cwd, &["-R", ".", "log", "--store", &url])
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -477,7 +660,7 @@ fn workspace_commands_route_heads_by_name() {
         .collect();
     assert_eq!(
         entries.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-        ["first\treachable", "second\treachable"]
+        ["first\treachable", "second\treachable", "trunk\treachable"]
     );
     let colored = env.run(&a, &["--color", "always", "w", "ls"]);
     assert!(colored.contains("\x1b["));
@@ -521,13 +704,18 @@ fn workspace_commands_route_heads_by_name() {
 fn empty_mount_create_fork_and_abandon() {
     let mut env = Env::new();
     let mount = env.mount("m", "");
-    assert_eq!(env.run(&mount, &["w", "ls"]), "");
+    assert_eq!(
+        env.run(&mount, &["w", "ls"]).trim(),
+        "zzzzzzzz\ttrunk\treachable"
+    );
     assert!(
         !env.command(&mount, &["describe", "-m", "no workspace"])
             .status
             .success()
     );
     env.run(&mount, &["w", "create", "feature"]);
+    assert!(!env.run(&mount, &["w", "ls"]).contains('@'));
+    env.run(&mount, &["w", "switch", "feature"]);
     env.run(&mount, &["describe", "-m", "original"]);
     env.run(&mount, &["w", "fork", "feature-copy"]);
     assert!(
@@ -549,6 +737,8 @@ fn empty_mount_create_fork_and_abandon() {
     env.run(&mount, &["w", "switch", "feat"]);
     assert_eq!(env.run(&mount, DESCRIPTIONS), "original\n");
     env.run(&mount, &["w", "create", "from-trunk"]);
+    assert_eq!(env.run(&mount, DESCRIPTIONS), "original\n");
+    env.run(&mount, &["w", "switch", "from-trunk"]);
     assert_eq!(env.run(&mount, DESCRIPTIONS), "");
 }
 
@@ -618,9 +808,14 @@ fn mount_command_serves_until_interrupted() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(env.run(&mount, &["w", "ls"]), "");
+    assert_eq!(
+        env.run(&mount, &["w", "ls"]).trim(),
+        "zzzzzzzz\ttrunk\treachable"
+    );
     assert!(std::fs::write(mount.join("file"), "no workspace").is_err());
     env.run(&mount, &["w", "create", "test-mount"]);
+    assert!(std::fs::write(mount.join("file"), "still unattached").is_err());
+    env.run(&mount, &["w", "switch", "test-mount"]);
     std::fs::write(mount.join("file"), "attached").unwrap();
     env.run(&mount, &["w", "abandon"]);
     assert!(!mount.join("file").exists());
@@ -643,6 +838,338 @@ fn mount_command_serves_until_interrupted() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!socket.exists());
+}
+
+#[test]
+#[cfg(feature = "git-ssh")]
+fn ssh_fetch_and_leased_push_use_configured_transport() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut env = Env::new();
+    let mount = env.start_daemon_with_store("m", "demo", false, "memory://ssh-fetch".into());
+    let repo = env.root.path().join("source");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ssh = env.root.path().join("ssh-test");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\n[ \"$1\" = git@alias ] || exit 1\ncase \"$2\" in git-upload-pack*) exec git-upload-pack \"$SOURCE\";; git-receive-pack*) exec git-receive-pack \"$SOURCE\";; *) exit 1;; esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for message in ["first", "next"] {
+        std::fs::write(repo.join("contents"), message).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["add", "contents"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    message
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        if message == "next" {
+            // Exercise signature persistence across separate CLI processes
+            // and the daemon RPC. The final pushed ID includes this header.
+            let read = Command::new("git")
+                .current_dir(&repo)
+                .args(["cat-file", "commit", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(read.status.success());
+            let raw=String::from_utf8(read.stdout).unwrap().replacen("\n\n","\ngpgsig -----BEGIN SSH SIGNATURE-----\n fixture\n -----END SSH SIGNATURE-----\n\n",1);
+            let mut write = Command::new("git")
+                .current_dir(&repo)
+                .args(["hash-object", "-w", "-t", "commit", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            write
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(raw.as_bytes())
+                .unwrap();
+            let id = write.wait_with_output().unwrap();
+            assert!(id.status.success());
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args([
+                        "update-ref",
+                        "HEAD",
+                        std::str::from_utf8(&id.stdout).unwrap().trim()
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let output = env
+            .cli(
+                &mount,
+                &["git", "fetch", "--remote", "git@alias:source.git"],
+            )
+            .env("GIT_SSH_COMMAND", &ssh)
+            .env("GIT_SSH_VARIANT", "simple")
+            .env("SOURCE", &repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            env.run(
+                &mount,
+                &["log", "--no-graph", "-r", "main", "-T", "description"]
+            ),
+            format!("{message}\n")
+        );
+    }
+    env.run(&mount, &["bookmark", "create", "uploaded", "-r", "main"]);
+    let push = || {
+        env.cli(
+            &mount,
+            &[
+                "git",
+                "push",
+                "--bookmark",
+                "uploaded",
+                "--remote",
+                "git@alias:source.git",
+            ],
+        )
+        .env("GIT_SSH_COMMAND", &ssh)
+        .env("GIT_SSH_VARIANT", "simple")
+        .env("SOURCE", &repo)
+        .output()
+        .unwrap()
+    };
+    let created = push();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["branch", "-f", "uploaded", "main~1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.run(&mount, &["bookmark", "delete", "uploaded"]);
+    let rejected = push();
+    assert!(!rejected.status.success());
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/uploaded"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.run(
+        &mount,
+        &[
+            "git",
+            "fetch",
+            "--trunk",
+            "--remote",
+            repo.to_str().unwrap(),
+        ],
+    );
+    env.run(&mount, &["w", "create", "from-trunk"]);
+    env.run(&mount, &["w", "switch", "from-trunk"]);
+    let dest = env.root.path().join("export.git");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&dest)
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.run(
+        &mount,
+        &[
+            "git",
+            "push",
+            "--bookmark",
+            "main",
+            "--remote",
+            dest.to_str().unwrap(),
+        ],
+    );
+    let tip = |dir: &Path| {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["rev-parse", "--verify", "refs/heads/main"])
+            .output()
+            .unwrap()
+    };
+    let pushed = tip(&dest);
+    assert!(pushed.status.success());
+    assert_eq!(pushed.stdout, tip(&repo).stdout);
+    assert_eq!(
+        env.run(
+            &mount,
+            &["log", "--no-graph", "-r", "main", "-T", "description"]
+        ),
+        "next\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Landlock and util-linux setpriv with Landlock support"]
+fn client_needs_only_its_scratch_and_the_mount_socket() {
+    let mut env = Env::new();
+    let mount = env.mount("isolated", "");
+    let client = env.root.path().join("client");
+    std::fs::create_dir(&client).unwrap();
+    let src = client.join("source");
+    let dst = client.join("out.git");
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(&client)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q", "-b", "main", "source"]);
+    git(&[
+        "-C",
+        "source",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "imported",
+        "--allow-empty",
+    ]);
+    git(&["init", "--bare", "-q", "out.git"]);
+    let binary = Path::new(env!("CARGO_BIN_EXE_gn"));
+    let isolated = |program: &Path, args: &[&str]| {
+        let mut c = Command::new(std::env::var_os("SETPRIV").unwrap_or_else(|| "setpriv".into()));
+        let rights = "read-file,read-dir,write-file,make-reg,make-dir,remove-file,remove-dir,refer";
+        c.args([
+            "--no-new-privs",
+            "--landlock-access",
+            &format!("fs:{rights}"),
+        ]);
+        let mut rule = |access: &str, p: &Path| {
+            if p.exists() {
+                c.args([
+                    "--landlock-rule",
+                    &format!("path-beneath:{access}:{}", p.display()),
+                ]);
+            }
+        };
+        for path in [
+            "/nix/store",
+            "/bin",
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/dev",
+            "/proc",
+        ] {
+            rule("read-file,read-dir", Path::new(path));
+        }
+        rule("write-file", Path::new("/dev/null"));
+        rule("read-file,read-dir", binary.parent().unwrap());
+        rule("read-file,read-dir", &mount);
+        rule(rights, &client);
+        rule("read-file", &env.root.path().join("sign"));
+        rule("read-file", &env.root.path().join("config.toml"));
+        c.arg("--")
+            .arg(program)
+            .args(args)
+            .current_dir(&mount)
+            .env("HOME", &client)
+            .env("TMPDIR", &client)
+            .env("XDG_CACHE_HOME", client.join("cache"))
+            .env("XDG_CONFIG_HOME", client.join("config"))
+            .env("XDG_DATA_HOME", client.join("data"))
+            .env("XDG_STATE_HOME", client.join("state"))
+            .env("GN_CONFIG", env.root.path().join("config.toml"))
+            .output()
+            .unwrap()
+    };
+    // Canary files prove that the child cannot read either directory.
+    for dir in ["store", "isolated-state"] {
+        let canary = env.root.path().join(dir).join("canary");
+        std::fs::write(&canary, "private").unwrap();
+        let out = isolated(Path::new("cat"), &[canary.to_str().unwrap()]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
+            "{out:?}"
+        );
+    }
+    let run = |args: &[&str]| {
+        let out = isolated(binary, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["git", "fetch", "--trunk", "--remote", src.to_str().unwrap()]);
+    run(&["w", "create", "test"]);
+    assert!(!run(&["w", "ls"]).contains('@'));
+    run(&["w", "switch", "test"]);
+    run(&["git", "fetch", "--remote", src.to_str().unwrap()]);
+    run(&[
+        "git",
+        "push",
+        "--remote",
+        dst.to_str().unwrap(),
+        "--bookmark",
+        "main",
+    ]);
+    assert!(run(&["debug", "index"]).contains("Number of commits"));
+    run(&["debug", "reindex"]);
+    assert_eq!(
+        run(&["log", "-r", "main", "--no-graph", "-T", "description"]),
+        "imported\n"
+    );
 }
 
 #[test]

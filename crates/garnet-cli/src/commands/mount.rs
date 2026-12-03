@@ -69,9 +69,18 @@ pub(crate) fn cmd_mount(
             .await
             .map_err(user_error)?;
         let status = if daemon.info().workspace_id.is_some() {
-            writeln!(ui.status(), "Serving workspace {} at {}", daemon.info().workspace_name, mount_point.display())
+            writeln!(
+                ui.status(),
+                "Serving workspace {} at {}",
+                daemon.info().workspace_name,
+                mount_point.display()
+            )
         } else {
-            writeln!(ui.status(), "Mounted {} with no workspace selected. Use `gn workspace create` or `gn workspace switch`.", mount_point.display())
+            writeln!(
+                ui.status(),
+                "Mounted {} with no workspace selected. Use `gn workspace switch` to select one.",
+                mount_point.display()
+            )
         };
         if status.is_ok() {
             tokio::select! {

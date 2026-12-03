@@ -21,7 +21,7 @@ a git remote for archival and restoration.
 | Sharing between workspaces | Shared bookmarks in the store, exposed as a jj remote named `cloud`, with explicit fetch and push |
 | Same workspace on several clients | Each mount subscribes to changes in that workspace’s heads; no periodic head listings |
 | FUSE layer | jj-fuse callbacks adapted into a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
-| Git sync | `gn git fetch|push` using libgit2 with a native/Git translation layer |
+| Git sync | Gitoxide object access and fetch; system Git for remote push |
 | CLI | Our own binary: `jj-cli` 0.47.1 ported into `garnet-cli` (Apache-2.0), with the `gn` subcommands and store factories built in |
 | jj version | Upstream `jj-lib` 0.47.x from crates.io; `jj-cli` is forked at 0.47.1; no dependency on the jj-fuse fork |
 | Mount tests | Run inside the development sandbox, which now exposes `/dev/fuse` |
@@ -96,7 +96,8 @@ a git remote for archival and restoration.
 
 - Commit IDs hash the versioned native encoding, including ordered parents, tree
   merge terms and labels, change ID, identities, message bytes, ordered extension
-  headers and optional signature. A native signature covers the unsigned record.
+  headers and optional signature. Garnet signatures cover the unsigned native record;
+  imported Git signatures are separate, opaque metadata.
 - Tree IDs hash sorted entries including modes, native references and file sizes.
   Files and symlinks continue to use SHA-256 Git blob IDs.
 - Trees, manifests, pack indexes, operations, views and head records use
@@ -237,18 +238,18 @@ of standalone copies are not implemented.
 - The CLI owns fetch/push transactions, including bookmark updates and any commit
   rewrites. Mounted workspace transactions use the ordinary jj store interfaces;
   the daemon exposes no Git-sync or commit-rewrite RPC.
-- Fetch translates reachable branch history into native records. Local clones
+- Fetch writes reachable branch history through jj's `Store`. Local clones
   are read directly; network transports use a scratch repository of the
   advertised object format. Separate caches handle SHA-1 and SHA-256.
 - Pull in a local clone with `gn git fetch --remote /absolute/path/to/repo` from the mounted workspace (or `--trunk` for trunk).
-- Push projects native records back into Git. Imported commits preserve original
-  message bytes and header ordering/spelling. An export adds a Garnet header when
-  Git alone cannot represent native metadata. Commit aliases are published only
-  after their objects, and the reverse index is populated on export.
+- Push reads jj objects and projects them back into Git. Fetch rejects a commit
+  if its jj representation cannot reproduce the original Git bytes. An export
+  adds a Garnet header when Git alone cannot represent jj metadata. External
+  ID mappings are published only after their objects.
 - New writes use native records. For Git sync with an old Git-ID-based store,
   import its Git archive into a fresh store; there is no in-place migration.
-- Authentication goes through libgit2 callbacks (ssh-agent, credential
-  helpers); full SSH config is not honoured.
+- Gitoxide handles fetch over SSH and HTTP(S); HTTPS fetch uses rustls. Local
+  pushes use conditional ref updates; remote pushes use Git with explicit leases.
 - An archive holds all commits reachable from bookmarks with ids and change
   ids intact. Operation logs and workspace state exist only in the store.
 
@@ -308,13 +309,13 @@ of standalone copies are not implemented.
 
 ### Phase 2: Git bridge
 
-- [x] Build libgit2 with SHA-256 support (`git2` feature `unstable-sha256`); confirm fetch and push work against a SHA-256 remote
+- [x] Build Gitoxide with SHA-1 and SHA-256 support and verify lossless round trips.
 - [x] Translate object IDs at the Git boundary; support pluggable external commit aliases
 - [x] Pass the destination directly with `gn git fetch --remote <URL>` or `gn git push --remote <URL>`
 - [x] Fetch into a local scratch pack, then bulk import into the store
 - [x] Import maintains the trunk operation log and remote bookmarks (`gn git fetch --trunk --remote <URL>`)
 - [x] Push with the same safety checks as `jj git push` (expected remote positions)
-- [ ] Credential callbacks: ssh-agent and git credential helpers (written behind the `https`/`ssh` features; not yet compiled or run, because the sandbox has no OpenSSL)
+- [x] Support Git network authentication without linking OpenSSL into Garnet.
 - [x] Tests: round trip against a local bare SHA-256 repository; ids and change ids are identical after restore
 - [x] Tests: the pushed archive opens with stock git (`--object-format=sha256`)
 - [ ] Manual check: push a SHA-256 repository to GitHub
@@ -420,7 +421,7 @@ of standalone copies are not implemented.
 ## Open items
 
 None. Unverified assumptions are tracked as tasks: io_uring FUSE in the sandbox
-(Phase 0), libgit2 SHA-256 and the GitHub push (Phase 2).
+(Phase 0), Gitoxide SHA-256 and the GitHub push (Phase 2).
 
 ## Risks and costs
 
@@ -429,6 +430,6 @@ None. Unverified assumptions are tracked as tasks: io_uring FUSE in the sandbox
 - Merge churn: two clients may both merge the same heads; converges once writes pause.
 - First mount downloads the commit-graph index (estimated 100-150 MB per million commits).
 - Large binaries edited in place are read back in full to compute the SHA-256.
-- libgit2 SHA-256 support is experimental and may change.
+- Gitoxide does not yet implement native network push; network pushes require Git on PATH.
 - Files over a git host's size limit will be rejected on push; LFS is out of scope.
 - No immediate cross-client consistency; that would need a coordinating service in front of the store. The store layout would not change if one were added.

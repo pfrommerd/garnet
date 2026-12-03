@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock, Weak};
 use futures::StreamExt as _;
 use garnet_api::wire::{ApiError, ApiResult, DaemonInfo, Id};
 use garnet_repo::{
-    CreateMode, HeadSubscription, WorkspaceHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
-    WorkspaceRouter,
+    CreateMode, HeadSubscription, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo,
+    WorkspaceProvider, WorkspaceRouter,
 };
 use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::workspaces::SecondaryWorkspaceStores;
@@ -46,7 +46,7 @@ pub(crate) struct Prepared {
     pub workspaces: Arc<Workspaces>,
     pub info: DaemonInfo,
     pub loader: RepoLoader,
-    pub heads: WorkspaceHandle,
+    pub heads: WorkspaceHeadsHandle,
     pub tree: MergedTree,
     pub operation: OperationId,
     pub subscription: Option<HeadSubscription>,
@@ -57,9 +57,14 @@ pub(crate) async fn prepare(
     mount: &Path,
     workspaces: Arc<Workspaces>,
     info: Option<WorkspaceInfo>,
-    existing_only: bool,
+    require_single_head: bool,
     revision: Option<String>,
 ) -> garnet_repo::Result<Prepared> {
+    if info.as_ref().is_some_and(|i| i.id == WorkspaceId::TRUNK) && revision.is_none() {
+        return Err(
+            "trunk has no working copy; select an explicit revision for a detached mount".into(),
+        );
+    }
     let repository = &workspaces.repository;
     let state = repository.state_dir().canonicalize()?;
     let heads = match &info {
@@ -95,7 +100,7 @@ pub(crate) async fn prepare(
                     loader_for_task.op_store().root_operation_id().clone(),
                 ));
             }
-            let mut repo = if detached || existing_only {
+            let mut repo = if detached || require_single_head {
                 let ids = loader_for_task.op_heads_store().get_op_heads().await?;
                 let op_store = loader_for_task.op_store();
                 let id = select_head(op_store.as_ref(), &ids)
@@ -127,11 +132,8 @@ pub(crate) async fn prepare(
                     .get_wc_commit_id(WorkspaceName::DEFAULT)
                     .is_none()
                 {
-                    if existing_only {
-                        return Err(
-                            "The target workspace has no recorded working-copy commit".into()
-                        );
-                    }
+                    // A workspace created from trunk may not have a working-copy
+                    // commit until its first writable attachment.
                     let mut tx = repo.start_transaction();
                     tx.set_workspace_name(WorkspaceName::DEFAULT);
                     tx.repo_mut()
@@ -166,8 +168,7 @@ pub(crate) async fn prepare(
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         workspace_id: info.as_ref().map(|i| i.id),
         workspace_name: info.map(|i| i.name).unwrap_or_default(),
-        store_url: repository.live_url().to_owned(),
-        state_dir: state,
+        cache_key: sha2::Sha256::digest(state.as_os_str().as_encoded_bytes()).into(),
         detached,
         commit_id_length: backend.commit_id_length(),
         change_id_length: backend.change_id_length(),
@@ -373,22 +374,11 @@ impl MountState {
             .await
             .map_err(other)?
             .ok_or_else(|| ApiError::Other("Cannot create from divergent trunk heads".into()))?;
-        let info = old
-            .workspaces
+        old.workspaces
             .create_workspace(&name, std::slice::from_ref(base), CreateMode::New)
             .await
             .map_err(other)?;
-        let prepared = prepare(
-            &self.settings,
-            &self.mount,
-            old.workspaces.clone(),
-            Some(info),
-            false,
-            None,
-        )
-        .await
-        .map_err(other)?;
-        self.activate(old, prepared, None).await
+        Ok(())
     }
 
     pub async fn abandon(
@@ -429,10 +419,7 @@ impl MountState {
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
         }
-        let current = old.info.workspace_id.ok_or_else(|| {
-            ApiError::Other("No workspace selected; switch to or create a workspace first".into())
-        })?;
-        let base = if source == current {
+        let base = if Some(source) == old.info.workspace_id {
             self.record(false).await.map_err(other)?;
             let _lock = old.working_copy.guard(INTERNAL).await;
             old.working_copy.current().1
@@ -563,7 +550,9 @@ async fn refresh(mount: &MountState, attachment: &Arc<Shared>) -> garnet_repo::R
         let Some((id, tree)) = read_follow_target(attachment, &name, &current).await? else {
             return Ok(());
         };
-        let _lock = attachment.working_copy.guard(FOLLOW).await;
+        // A command publishes its op before checking out the new working
+        // copy. Following that notification in between races its checkout.
+        let _lock = attachment.working_copy.guard_when_idle(FOLLOW).await;
         if !mount.current(attachment) {
             return Ok(());
         }

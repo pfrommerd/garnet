@@ -8,13 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::io;
 
-#[async_trait]
-pub trait CommitAliases: Send + Sync {
-    async fn resolve(&self, namespace: &str, format: &str, key: &str) -> io::Result<Option<Oid>>;
-    async fn register(&self, namespace: &str, format: &str, key: &str, id: &Oid) -> io::Result<()>;
-    async fn cache_reverse(&self, ns: &str, fmt: &str, key: &str, id: &Oid) -> io::Result<()>;
-    async fn reverse(&self, namespace: &str, format: &str, id: &Oid) -> io::Result<Option<String>>;
-}
+pub use garnet_repo::records::CommitAliases;
 fn component(s: &str) -> io::Result<&str> {
     if s.is_empty()
         || !s
@@ -45,6 +39,18 @@ async fn immutable(remote: &Remote, path: &str, value: &[u8]) -> io::Result<()> 
 }
 #[async_trait]
 impl CommitAliases for S3Backend {
+    async fn git_signature(&self, id: &Oid) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        use crate::native::NativeCommit;
+        let Some(data) = self.odb().map_commit(id).await.map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        if !NativeCommit::is_native(&data) {
+            return Ok(None);
+        }
+        Ok(NativeCommit::decode(&data)?
+            .git_signature()?
+            .map(|s| (s.data, s.sig)))
+    }
     async fn resolve(&self, ns: &str, fmt: &str, key: &str) -> io::Result<Option<Oid>> {
         self.odb()
             .remote()

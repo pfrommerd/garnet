@@ -1,17 +1,18 @@
-//! A read-only jj repository browser. The caller configures jj's stores;
+//! A jj repository browser with workspace search and issue editing. The caller configures jj's stores;
 //! the browser is independent of how the repository is backed.
 
 mod components;
 mod pages;
 mod repository;
+mod search_input;
 #[cfg(test)]
 mod tests;
 
 use std::io;
-use std::net::SocketAddr;
 
-use jj_lib::ref_name::WorkspaceNameBuf;
-use jj_lib::repo::RepoLoader;
+use garnet_repo::{WorkspaceId, session::CommandRepository};
+use jj_lib::settings::UserSettings;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use topcoat::context::Cx;
 use topcoat::router::error::forbidden;
@@ -19,48 +20,58 @@ use topcoat::router::request::{headers, uri};
 use topcoat::router::response::Response;
 use topcoat::router::{Body, HeaderValue, Layer, LayerFuture, Next, Path, Router, route};
 
-use crate::repository::Repository;
+use crate::repository::Sources;
 
-/// Serve a configured jj repository on a loopback listener. If `workspace` is
-/// supplied, the default revision is that workspace's recorded `@`.
+/// Serve the repository catalog without changing the mounted workspace.
 pub async fn serve(
     listener: TcpListener,
-    loader: RepoLoader,
-    workspace: Option<WorkspaceNameBuf>,
-    title: String,
+    authority: String,
+    repository: Arc<dyn CommandRepository>,
+    settings: UserSettings,
+    selected: Option<WorkspaceId>,
 ) -> io::Result<()> {
-    let addr = listener.local_addr()?;
-    if !addr.ip().is_loopback() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The repository browser requires a loopback listener",
-        ));
-    }
-    topcoat::serve(listener, router(addr, loader, workspace, title)).await
+    topcoat::serve(
+        listener,
+        router(
+            authority,
+            Sources::Catalog {
+                repository,
+                settings,
+                selected,
+            },
+        ),
+    )
+    .await
 }
-
-fn router(
-    addr: SocketAddr,
-    loader: RepoLoader,
-    workspace: Option<WorkspaceNameBuf>,
-    title: String,
-) -> Router {
+fn router(authority: String, sources: Sources) -> Router {
     Router::builder()
-        .app_context(Repository { loader, workspace })
-        .app_context(pages::Title(title))
-        .layer(LocalBrowser {
-            authority: addr.to_string(),
-        })
+        .app_context(sources)
+        .layer(LocalBrowser { authority })
         .page(pages::home)
+        .page(pages::search)
+        .page(pages::issues)
+        .route(pages::save_issue)
         .page(pages::tree)
         .page(pages::history)
         .page(pages::commit_page)
         .route(stylesheet)
+        .route(navigation)
+        .route(theme)
         .build()
 }
 
 struct LocalBrowser {
     authority: String,
+}
+
+impl LocalBrowser {
+    fn accepts_host(&self, host: &str) -> bool {
+        host.eq_ignore_ascii_case(&self.authority)
+            || ((!self.authority.contains(':') || self.authority.ends_with(']'))
+                && host
+                    .strip_suffix(":80")
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&self.authority)))
+    }
 }
 
 impl Layer for LocalBrowser {
@@ -70,11 +81,19 @@ impl Layer for LocalBrowser {
 
     fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
-            // Binding to loopback alone doesn't protect against DNS rebinding.
             let headers = headers(cx);
-            let expected = self.authority.as_str();
-            if headers.get("host").and_then(|v| v.to_str().ok()) != Some(expected)
-                || uri(cx).authority().is_some_and(|v| v.as_str() != expected)
+            let host = headers.get("host").and_then(|v| v.to_str().ok());
+            if !host.is_some_and(|h| self.accepts_host(h))
+                || uri(cx)
+                    .authority()
+                    .is_some_and(|v| !self.accepts_host(v.as_str()))
+                || headers.get("origin").is_some_and(|value| {
+                    !value
+                        .to_str()
+                        .ok()
+                        .and_then(|v| v.strip_prefix("http://"))
+                        .is_some_and(|authority| self.accepts_host(authority))
+                })
                 || headers
                     .get("sec-fetch-site")
                     .is_some_and(|v| v == "cross-site" || v == "same-site")
@@ -86,10 +105,10 @@ impl Layer for LocalBrowser {
             for (name, value) in [
                 ("cache-control", "no-store"),
                 ("x-content-type-options", "nosniff"),
-                ("referrer-policy", "no-referrer"),
+                ("referrer-policy", "same-origin"),
                 (
                     "content-security-policy",
-                    "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
                 ),
             ] {
                 headers.insert(name, HeaderValue::from_static(value));
@@ -97,6 +116,20 @@ impl Layer for LocalBrowser {
             Ok(response)
         })
     }
+}
+
+#[route(GET "/theme.js")]
+async fn theme() -> topcoat::Result<Response> {
+    Ok(Response::builder()
+        .header("content-type", "text/javascript; charset=utf-8")
+        .body(Body::from(include_str!("../theme.js")))?)
+}
+
+#[route(GET "/navigation.js")]
+async fn navigation() -> topcoat::Result<Response> {
+    Ok(Response::builder()
+        .header("content-type", "text/javascript; charset=utf-8")
+        .body(Body::from(include_str!("../navigation.js")))?)
 }
 
 #[route(GET "/styles.css")]

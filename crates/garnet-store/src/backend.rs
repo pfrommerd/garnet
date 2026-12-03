@@ -281,7 +281,14 @@ impl Backend for S3Backend {
         mut contents: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
-        assert!(contents.secure_sig.is_none(), "commit.secure_sig was set");
+        if contents
+            .secure_sig
+            .as_ref()
+            .is_some_and(|s| !s.data.starts_with(b"tree "))
+            && sign_with.is_some()
+        {
+            return Err(BackendError::Other("Unexpected pre-signed commit".into()));
+        }
         if contents.parents.is_empty() {
             return Err(BackendError::Other(
                 "Cannot write a commit with no parents".into(),
@@ -290,10 +297,12 @@ impl Backend for S3Backend {
         let mut native =
             crate::native::NativeCommit::from_jj(&contents).map_err(|e| write_err("commit", e))?;
         if let Some(sign) = sign_with {
-            let data = native.encode().map_err(|e| write_err("commit", e))?;
+            let data = native.signing_bytes().map_err(|e| write_err("commit", e))?;
             let sig = sign(&data).map_err(|e| write_err("commit", e))?;
             native.signature = Some(sig.clone());
             contents.secure_sig = Some(SecureSig { data, sig });
+        } else if native.signature.is_none() {
+            contents.secure_sig = None;
         }
         let oid = self
             .odb

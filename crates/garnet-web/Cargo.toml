@@ -6,10 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
+garnet-issues = { path = "../garnet-issues" }
 futures.workspace = true
+garnet-repo.workspace = true
 jj-lib.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 similar = "2.7"
+regex = "1"
 tokio = { workspace = true, features = ["net"] }
 # Topcoat 0.7+ requires a newer compiler than Garnet's workspace MSRV.
 topcoat = { version = "=0.6.2", default-features = false, features = ["serve", "ui"] }

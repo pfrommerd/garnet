@@ -18,6 +18,7 @@ garnet-fuse = { path = "crates/garnet-fuse" }
 garnet-api = { path = "crates/garnet-api" }
 garnet-daemon = { path = "crates/garnet-daemon" }
 garnet-web = { path = "crates/garnet-web" }
+garnet-issues = { path = "crates/garnet-issues" }
 
 jj-lib = { version = "0.47.1", default-features = false }
 object_store = { version = "0.14", default-features = false, features = ["fs", "aws"] }

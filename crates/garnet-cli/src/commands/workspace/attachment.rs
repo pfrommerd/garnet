@@ -30,7 +30,7 @@ pub(crate) struct ForkArgs {
     from: Option<String>,
 }
 
-/// Create a shared workspace from trunk without switching to it
+/// Create a workspace at the root without switching to it
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct CreateArgs {
     name: String,
@@ -132,7 +132,7 @@ pub(crate) async fn create(
     command
         .workspace_loader()?
         .repository()
-        .create_from_trunk(name)
+        .create_workspace(name)
         .await
         .map_err(user_error)?;
     writeln!(ui.status(), "Created workspace {}", args.name)?;

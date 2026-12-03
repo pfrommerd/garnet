@@ -20,12 +20,7 @@ pub(crate) fn name_key(name: &str) -> String {
 }
 
 pub(crate) fn new_id() -> WorkspaceId {
-    loop {
-        let id = rand::random::<[u8; 16]>().into();
-        if id != WorkspaceId::TRUNK {
-            return id;
-        }
-    }
+    rand::random::<[u8; 16]>().into()
 }
 
 #[derive(Debug)]

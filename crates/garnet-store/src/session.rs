@@ -23,6 +23,14 @@ struct Direct {
     settings: UserSettings,
 }
 impl Direct {
+    fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
+        garnet_repo::repo_loader(
+            settings,
+            self.repo.clone(),
+            Arc::new(crate::op_heads::RootHeads),
+            None,
+        )
+    }
     fn open(url: &str, state: &Path, settings: &UserSettings) -> Result<Self> {
         Ok(Self {
             repo: Arc::new(ObjectStoreRepository::from_url(url, state)?),
@@ -59,7 +67,7 @@ impl CommandRepository for Direct {
         garnet_repo::repo_loader(settings, self.repo.clone(), handle, None)
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
-        Ok(self.loader(settings, Heads::Trunk)?.store().clone())
+        Ok(self.root_loader(settings)?.store().clone())
     }
     fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
         self.repo.commit_aliases()
@@ -84,13 +92,10 @@ impl CommandRepository for Direct {
     async fn abandon(&self, id: WorkspaceId) -> Result<()> {
         self.repo.abandon_workspace(id).await
     }
-    async fn create_from_trunk(&self, name: String) -> Result<()> {
-        let heads = self.repo.trunk().get_op_heads().await?;
-        if heads.len() != 1 {
-            return Err("Cannot create from divergent trunk heads".into());
-        }
+    async fn create_workspace(&self, name: String) -> Result<()> {
+        let base = initial_operation(&self.root_loader(&self.settings)?, &name).await?;
         self.repo
-            .create_workspace(&name, &heads, CreateMode::New)
+            .create_workspace(&name, &[base], CreateMode::New)
             .await?;
         Ok(())
     }
@@ -99,8 +104,34 @@ impl CommandRepository for Direct {
         id: jj_lib::op_store::OperationId,
         action: garnet_repo::index::IndexAction,
     ) -> Result<garnet_repo::index::IndexStats> {
-        let loader = self.loader(&self.settings, Heads::Trunk)?;
+        let loader = self.root_loader(&self.settings)?;
         let op = loader.load_operation(&id).await?;
         self.repo.index_admin(&op, loader.store(), action).await
     }
+}
+
+/// Build a complete initial view before the workspace ID becomes visible.
+pub async fn initial_operation(
+    loader: &RepoLoader,
+    name: &str,
+) -> Result<jj_lib::op_store::OperationId> {
+    use jj_lib::{ref_name::WorkspaceName, repo::Repo as _};
+    let root = loader
+        .load_operation(loader.op_store().root_operation_id())
+        .await?;
+    let repo = loader.load_at(&root).await?;
+    let mut tx = repo.start_transaction();
+    tx.set_workspace_name(WorkspaceName::DEFAULT);
+    tx.repo_mut()
+        .check_out(
+            WorkspaceName::DEFAULT.to_owned(),
+            &repo.store().root_commit(),
+        )
+        .await?;
+    Ok(tx
+        .write(format!("create workspace {name}"))
+        .await?
+        .leave_unpublished()
+        .op_id()
+        .clone())
 }

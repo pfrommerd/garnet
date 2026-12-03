@@ -150,22 +150,31 @@ if (issueFilter) {
             }
         }, wait);
     }
-    const tagPicker = issueFilter.elements.tag;
-    tagPicker.removeAttribute('name'); // The enhanced form carries tags in q.
-    tagPicker.addEventListener('change', () => {
-        if (!tagPicker.value) return;
-        editors.get(issueFilter).set('tag', tagPicker.value);
-        tagPicker.value = '';
-        issueFilter.elements.q.focus();
-        update(0);
+    document.addEventListener('keydown', e => {
+        const menu = e.target.closest('.issue-filter-menus details[open]');
+        if (menu && e.key === 'Escape') {
+            menu.open = false;
+            menu.querySelector('summary').focus();
+        }
     });
     issueFilter.elements.q.addEventListener('input', () => update(180));
     issueFilter.addEventListener('submit', e => { e.preventDefault(); update(0); });
+    document.addEventListener('submit', e => {
+        if (!e.target.matches('.issue-states form[data-status]')) return;
+        e.preventDefault();
+        editors.get(issueFilter).set('status', e.target.dataset.status);
+        issueFilter.elements.q.focus();
+        update(0);
+    });
     document.addEventListener('click', e => {
+        const open = results.querySelector('.issue-filter-menus details[open]');
+        if (open && !open.contains(e.target)) open.open = false;
         const tab = e.target.closest('.issue-states a');
         if (!tab || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
-        editors.get(issueFilter).set('status',tab.dataset.status);
+        editors.get(issueFilter).set(tab.dataset.filter, tab.dataset.value);
+        if (open) open.open = false;
+        issueFilter.elements.q.focus();
         update(0);
     });
 }

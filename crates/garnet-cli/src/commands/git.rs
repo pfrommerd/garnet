@@ -26,10 +26,6 @@ pub struct FetchArgs {
     /// Git repository URL or local path
     #[arg(long, value_name = "URL")]
     remote: String,
-    /// Update the trunk log, which new workspaces start from, instead of
-    /// this workspace
-    #[arg(long)]
-    trunk: bool,
 }
 
 /// Push bookmarks to a git remote
@@ -93,24 +89,6 @@ pub async fn cmd_git(
         repository.aliases(),
     )?;
     match args {
-        GitCommand::Fetch(args) if args.trunk => {
-            let repo = repository
-                .loader(command.settings(), garnet_repo::session::Heads::Trunk)
-                .map_err(user_error)?
-                .load_at_head(None)
-                .await
-                .map_err(user_error)?;
-            let mut tx = repo.start_transaction();
-            let stats = sync::fetch(&bridge, tx.repo_mut(), &args.remote)
-                .await
-                .map_err(user_error)?;
-            if tx.repo().has_changes() {
-                tx.commit("fetch Git branches into trunk")
-                    .await
-                    .map_err(user_error)?;
-            }
-            describe_fetch(ui, &stats)
-        }
         GitCommand::Fetch(args) => {
             let mut workspace = command.workspace_helper(ui).await?;
             let mut tx = workspace.start_transaction();

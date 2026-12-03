@@ -27,6 +27,6 @@ pub mod op_archive;
 
 pub use backend::S3Backend;
 pub use mmap_store::MappableObjectStore;
-pub use op_heads::GarnetOpHeadsStore;
+pub use op_heads::S3OpHeadsStore;
 pub use op_store::S3OpStore;
 pub use remote::Remote;

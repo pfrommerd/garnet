@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use crate::Remote;
 use crate::catalog::{Catalog, info_key, name_key, new_id};
 use crate::mmap_store::MmapStore;
-use crate::op_heads::{GarnetOpHeadsStore, HeadLog, workspace_log};
+use crate::op_heads::{S3OpHeadsStore, HeadLog, workspace_log};
 use crate::watch::HeadFeed;
 use crate::workspace_archive::StoredWorkspaceInfo;
 
@@ -90,7 +90,7 @@ impl ObjectWorkspaceProvider {
     pub(crate) fn bind(&self, id: WorkspaceId, log: impl Into<String>) -> WorkspaceHeadsHandle {
         Arc::new(HeadLog::new(
             id,
-            GarnetOpHeadsStore::new(self.io.clone(), log),
+            S3OpHeadsStore::new(self.io.clone(), log),
             self.feed.clone(),
         ))
     }
@@ -156,7 +156,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
             std::str::from_utf8(&bytes)?.parse()?
         } else {
             let heads =
-                GarnetOpHeadsStore::new(self.io.clone(), workspace_log(&candidate.to_string()));
+                S3OpHeadsStore::new(self.io.clone(), workspace_log(&candidate.to_string()));
             for base in bases {
                 heads.add_head(base).await?;
             }

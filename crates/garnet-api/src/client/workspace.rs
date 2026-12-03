@@ -217,7 +217,7 @@ impl CommandRepository for Loader {
             .call(move |c, x| async move { c.abandon_workspace(x, id).await })
             .await?)
     }
-    async fn create_from_trunk(&self, name: String) -> Result<()> {
+    async fn create_workspace(&self, name: String) -> Result<()> {
         Ok(self
             .conn
             .call(move |c, x| async move { c.create_workspace(x, name).await })

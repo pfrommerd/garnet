@@ -1,8 +1,7 @@
 //! Operation heads for one operation log.
 //!
-//! Every workspace has its own log (`workspaces/<id>`), and imports maintain
-//! a trunk log (`trunk`) that new workspaces fork from. A log's heads
-//! are one small object per head under `<log>/op_heads/`.
+//! Each workspace stores one object per head under `workspaces/<id>/op_heads/`.
+//! All workspace heads refer to the same operation graph.
 //!
 //! Updates add the new head before removing the old ones, so a reader never
 //! sees an empty set. Concurrent writers can leave several heads behind; jj
@@ -22,8 +21,45 @@ use crate::op_archive::{OPERATION_ID_LENGTH, StoredOpHead};
 use crate::op_store::S3OpStore;
 use crate::remote::Remote;
 
-/// The log that imports write to and new workspaces fork from.
-pub const TRUNK_LOG: &str = "trunk";
+/// A loader for an unattached session needs an OpHeadsStore, but must not
+/// publish operations. No catalog entry or head objects exist for this handle.
+#[derive(Debug)]
+pub struct RootHeads;
+
+impl WorkspaceHeads for RootHeads {
+    fn id(&self) -> &WorkspaceId {
+        static ID: std::sync::LazyLock<WorkspaceId> = std::sync::LazyLock::new(|| [0; 16].into());
+        &ID
+    }
+}
+#[async_trait]
+impl WatchableOpHeadsStore for RootHeads {
+    async fn subscribe(&self) -> garnet_repo::Result<Option<HeadSubscription>> {
+        Ok(None)
+    }
+}
+#[async_trait]
+impl OpHeadsStore for RootHeads {
+    fn name(&self) -> &str {
+        "root"
+    }
+    async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        Ok(vec![S3OpStore::root_operation_id_value()])
+    }
+    async fn update_op_heads(
+        &self,
+        _: &[OperationId],
+        id: &OperationId,
+    ) -> Result<(), OpHeadsStoreError> {
+        Err(OpHeadsStoreError::Write {
+            new_op_id: id.clone(),
+            source: "Select a workspace before publishing an operation".into(),
+        })
+    }
+    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
+        Ok(Box::new(NoLock))
+    }
+}
 
 /// Returns the log name for a workspace id.
 pub fn workspace_log(workspace_id: &str) -> String {
@@ -31,7 +67,7 @@ pub fn workspace_log(workspace_id: &str) -> String {
 }
 
 #[derive(Debug)]
-pub struct GarnetOpHeadsStore {
+pub struct S3OpHeadsStore {
     remote: Arc<Remote>,
     log: String,
 }
@@ -39,14 +75,14 @@ pub struct GarnetOpHeadsStore {
 #[derive(Debug)]
 pub struct HeadLog {
     id: WorkspaceId,
-    heads: GarnetOpHeadsStore,
+    heads: S3OpHeadsStore,
     feed: Option<Arc<dyn crate::watch::HeadFeed>>,
 }
 
 impl HeadLog {
     pub fn new(
         id: WorkspaceId,
-        heads: GarnetOpHeadsStore,
+        heads: S3OpHeadsStore,
         feed: Option<Arc<dyn crate::watch::HeadFeed>>,
     ) -> Self {
         Self { id, heads, feed }
@@ -99,7 +135,7 @@ struct LocalLock {
 }
 impl OpHeadsStoreLock for LocalLock {}
 
-impl GarnetOpHeadsStore {
+impl S3OpHeadsStore {
     pub const NAME: &str = "garnet_op_heads";
 
     pub fn new(remote: Arc<Remote>, log: impl Into<String>) -> Self {
@@ -188,7 +224,7 @@ impl GarnetOpHeadsStore {
 }
 
 #[async_trait]
-impl OpHeadsStore for GarnetOpHeadsStore {
+impl OpHeadsStore for S3OpHeadsStore {
     fn name(&self) -> &str {
         Self::NAME
     }

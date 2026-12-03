@@ -11,6 +11,36 @@ pass a bookmark's name to commands that want a revision as argument. For example
 move, or delete bookmarks. There is currently no concept of an
 active/current/checked-out bookmark.
 
+## Workspace remotes
+
+`gn fetch` and `gn push` exchange bookmark positions between workspaces in the
+same Garnet store. Configure mappings in your Garnet TOML configuration. Use
+`gn w ls --full` to find the full workspace IDs. For example, replace both ID
+placeholders below; `master` is an alias of your choosing:
+
+```toml
+[workspace-remotes."CONSUMER_ID".master]
+workspace-id = "SOURCE_ID"
+bookmarks = { main = "@", foo = "release" }
+```
+
+`main@master` records the source workspace's last **recorded working-copy
+commit**. `foo@master` records its local `release` bookmark. Neither lookup
+uses the workspace's display name.
+
+```sh
+gn fetch                         # all configured workspace remotes
+gn fetch --remote master         # only master
+gn fetch --remote master -b foo  # only foo@master
+gn push --remote master -b foo   # local foo -> release in the source workspace
+```
+
+Fetch does not move local bookmarks or rebase commits. Push checks the
+destination against its last fetched position, then records the successful
+push locally. Without `-b`, push selects tracked bookmarks with writable
+mappings. A working-copy mapping (`@`) is fetch-only. Use `gn git fetch` and
+`gn git push` for external Git endpoints.
+
 ## Mapping to Git branches
 
 Garnet maps bookmarks to Git branches. For example:

@@ -1,4 +1,3 @@
-mod issue_history;
 mod issue_ui;
 
 use jj_lib::commit::Commit;
@@ -197,64 +196,47 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
     }
     let sources = app_context::<Sources>(cx);
     let scope = sources.select(Some(form.workspace.clone())).await?;
-    let create = form.action == "create";
-    let delete = form.action == "delete";
-    let id = if create {
-        garnet_issues::new_id()
-    } else {
-        form.id
-    };
-    let path = garnet_issues::path(&id).ok_or_else(|| bad_request("Invalid issue ID"))?;
-    let mut doc = if create {
-        garnet_issues::IssueDocument::default()
-    } else {
-        issue_ui::document(&scope.source.commit(&form.base).await?, &id).await?
-    };
-    let settings = scope.source.loader.settings();
-    let author =
-        format!("{} <{}>", settings.user_name(), settings.user_email()).replace(['\r', '\n'], " ");
-    let now = date(jj_lib::backend::Timestamp::now(), "%Y-%m-%d %H:%M %:z");
-    match form.action.as_str() {
-        "create" | "edit" => {
-            doc.edit(&form.title, &form.markdown, &form.tags)
-                .map_err(bad_request)?;
-            if create {
-                doc.author = author;
-                doc.created = now;
-            }
-        }
-        "edit-comment" => doc
-            .edit_comment(
-                form.comment_index
-                    .ok_or_else(|| bad_request("Missing comment"))?,
-                form.markdown,
-            )
-            .map_err(bad_request)?,
-        "close" => doc.closed = true,
-        "reopen" => doc.closed = false,
-        "delete" => {}
-        "comment" => doc
-            .comment(author, now, form.markdown)
-            .map_err(bad_request)?,
+    use garnet_issues::Action;
+    let action = match form.action.as_str() {
+        "create" => Action::Create {
+            title: form.title,
+            body: form.markdown,
+            tags: form.tags,
+        },
+        "edit" => Action::Edit {
+            title: form.title,
+            body: form.markdown,
+            tags: form.tags,
+        },
+        "edit-comment" => Action::EditComment(
+            form.comment_index
+                .ok_or_else(|| bad_request("Missing comment"))?,
+            form.markdown,
+        ),
+        "comment" => Action::Comment(form.markdown),
+        "close" => Action::SetClosed(true),
+        "reopen" => Action::SetClosed(false),
+        "delete" => Action::Delete,
         _ => return Err(bad_request("Unknown issue action").into()),
-    }
+    };
     let reference = if form.reference.is_empty() {
         scope.source.default_ref()
     } else {
         &form.reference
     };
+    let prepared = garnet_issues::prepare(
+        &scope.source.commit(&form.base).await?,
+        reference,
+        &form.id,
+        scope.source.loader.settings(),
+        action,
+    )
+    .await
+    .map_err(|e| bad_request(e.to_string()))?;
+    let delete = prepared.edit.delete;
+    let id = prepared.id;
     let saved = sources
-        .edit_file(
-            repository::workspace_id(&form.workspace)?,
-            garnet_repo::file_edit::FileEdit {
-                path,
-                create,
-                base: form.base,
-                reference: reference.into(),
-                delete,
-                content: doc.serialize(),
-            },
-        )
+        .edit_file(repository::workspace_id(&form.workspace)?, prepared.edit)
         .await?;
     let target = if reference == "@" || reference.starts_with("local:") {
         reference
@@ -832,6 +814,18 @@ pub(crate) async fn commit_page(cx: &Cx) -> Result {
     shell(cx, &scope, &[], "Commit", Some(&links), None, body).await
 }
 
+// GET forms keep navigation buttons usable without JavaScript. Browsers rebuild
+// the query string on submit, so carry the destination parameters as inputs.
+async fn nav_button(cx: &Cx, destination: &str, label: &str, current: bool) -> Result {
+    let (path, query) = destination.split_once('?').unwrap_or((destination, ""));
+    view! {cx => <form method="get" action=(path)>
+        for (name,value) in form_urlencoded::parse(query.as_bytes()) {
+            <input type="hidden" name=(name.as_ref()) value=(value.as_ref())>
+        }
+        button(attrs: attributes! { class="flat-tab" aria-current=(if current {"page"} else {"false"}) }, (label))
+    </form>}
+}
+
 async fn shell(
     cx: &Cx,
     scope: &Selection,
@@ -932,10 +926,10 @@ async fn shell_layout(
                             </div>
                         </details>
                         <div class="header-content"><nav aria-label="Repository">
-                            <a href=(link("/issues", &[("workspace",&scope.key),("ref",reference)])) aria-current=(if page == "Issues" { "page" } else { "false" })>"Issues"</a>
-                            <a href=(&code_url) aria-current=(if page == "Code" { "page" } else { "false" })>"Code"</a>
+                            (nav_button(cx, &link("/issues", &[("workspace",&scope.key),("ref",reference)]), "Issues", page == "Issues").await?)
+                            (nav_button(cx, &code_url, "Code", page == "Code").await?)
                             if let Some(history_id) = history_id {
-                                <a href=(link(&format!("/history/{history_id}"), &[("workspace", &scope.key), ("ref", reference), ("op", links.map_or("", |l| l.op.as_str()))])) aria-current=(if matches!(page, "History" | "Commit") { "page" } else { "false" })>"History"</a>
+                                (nav_button(cx, &link(&format!("/history/{history_id}"), &[("workspace", &scope.key), ("ref", reference), ("op", links.map_or("", |l| l.op.as_str()))]), "History", matches!(page,"History"|"Commit")).await?)
                             }
                         </nav>
                         <form action="/search" role="search" class="quick-search">

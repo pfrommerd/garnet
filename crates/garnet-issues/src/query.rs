@@ -1,7 +1,7 @@
 //! One URL query for both search fields and every filter shortcut.
 use garnet_repo::search::{CommitQuery, FileQuery};
 #[derive(Default, Clone, Debug)]
-pub(crate) struct Query {
+pub struct Query {
     pub filters: Vec<(String, String)>,
     pub text: String,
 }

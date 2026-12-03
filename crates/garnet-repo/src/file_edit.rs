@@ -32,7 +32,6 @@ pub async fn save(
     workspace: crate::WorkspaceId,
     edit: FileEdit,
 ) -> Result<Saved> {
-    let trunk = workspace == crate::WorkspaceId::TRUNK;
     if edit.content.len() > 256 * 1024 || (edit.delete && edit.create) {
         return Err("invalid file edit".into());
     }
@@ -49,11 +48,8 @@ pub async fn save(
     let base_id = CommitId::try_from_hex(&edit.base)
         .filter(|i| i.as_bytes().len() == store.commit_id_length())
         .ok_or("invalid base commit")?;
-    let working = !trunk && matches!(edit.reference.as_str(), "" | "@");
-    let bookmark = edit
-        .reference
-        .strip_prefix("local:")
-        .or_else(|| (trunk && edit.reference.is_empty()).then_some("main"));
+    let working = matches!(edit.reference.as_str(), "" | "@");
+    let bookmark = edit.reference.strip_prefix("local:");
     let current_id = if working {
         workspace.default_commit(repo.view().store_view())?
     } else if let Some(name) = bookmark {

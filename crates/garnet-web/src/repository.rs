@@ -17,19 +17,11 @@ use jj_lib::op_store::{OpStoreError, OperationId, RefTarget};
 use jj_lib::operation::Operation;
 
 pub(crate) fn workspace_id(key: &str) -> Result<WorkspaceId> {
-    if key == "trunk" {
-        Ok(WorkspaceId::TRUNK)
-    } else {
-        key.parse()
-            .map_err(|_| bad_request("invalid workspace").into())
-    }
+    key.parse()
+        .map_err(|_| bad_request("invalid workspace").into())
 }
 fn workspace_key(id: WorkspaceId) -> String {
-    if id == WorkspaceId::TRUNK {
-        "trunk".into()
-    } else {
-        id.to_string()
-    }
+    id.to_string()
 }
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
@@ -128,7 +120,8 @@ impl Sources {
                         .map(workspace_id)
                         .transpose()?
                         .or(selected)
-                        .unwrap_or(WorkspaceId::TRUNK);
+                        .or_else(|| entries.iter().find(|e| e.reachable).map(|e| e.id))
+                        .ok_or_else(not_found)?;
                     if !entries.iter().any(|e| e.reachable && e.id == workspace) {
                         return Err(not_found().into());
                     }
@@ -193,11 +186,7 @@ impl Repository {
     }
 
     pub fn default_ref(&self) -> &'static str {
-        if self.workspace == WorkspaceId::TRUNK {
-            "local:main"
-        } else {
-            "@"
-        }
+        "@"
     }
 
     pub fn revisions(&self, repo: &ReadonlyRepo) -> Vec<Revision> {

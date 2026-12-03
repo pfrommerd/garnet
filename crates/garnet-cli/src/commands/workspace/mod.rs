@@ -26,7 +26,7 @@ use crate::ui::Ui;
 
 /// Commands for the current workspace
 ///
-/// A mount can show one workspace at a time. Create a workspace from trunk,
+/// A mount can show one workspace at a time. Create a workspace at the root,
 /// fork an existing workspace, or switch to one already in the store.
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum WorkspaceCommand {

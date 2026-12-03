@@ -26,7 +26,6 @@ use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::submodule_store::SubmoduleStore;
 
 use crate::mmap_store::MappableObjectStore;
-use crate::op_heads::TRUNK_LOG;
 use crate::remote::open_object_store;
 use crate::watch::HeadFeed;
 use crate::workspaces::ObjectWorkspaceProvider;
@@ -183,27 +182,16 @@ impl ObjectStoreRepository {
             }
         }
     }
-    pub fn trunk(&self) -> WorkspaceHeadsHandle {
-        self.workspaces.bind(WorkspaceId::TRUNK, TRUNK_LOG)
-    }
 }
 #[async_trait]
 impl WorkspaceProvider for ObjectStoreRepository {
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        let mut entries = self.workspaces.list_workspaces().await?;
-        entries.insert(0, WorkspaceInfo::trunk());
-        Ok(entries)
+        self.workspaces.list_workspaces().await
     }
     async fn workspace_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
-        if id == WorkspaceId::TRUNK {
-            return Ok(Some(WorkspaceInfo::trunk()));
-        }
         self.workspaces.workspace_info(id).await
     }
     async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle> {
-        if *id == WorkspaceId::TRUNK {
-            return Ok(self.trunk());
-        }
         self.workspaces.open_workspace(id).await
     }
     async fn create_workspace(
@@ -212,15 +200,9 @@ impl WorkspaceProvider for ObjectStoreRepository {
         bases: &[OperationId],
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
-        if name == "trunk" {
-            return Err("trunk is the permanent repository workspace".into());
-        }
         self.workspaces.create_workspace(name, bases, mode).await
     }
     async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
-        if id == WorkspaceId::TRUNK {
-            return Err("trunk cannot be abandoned".into());
-        }
         self.workspaces.abandon_workspace(id).await
     }
 }

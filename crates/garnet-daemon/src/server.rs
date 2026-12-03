@@ -86,7 +86,7 @@ impl Session {
         Ok(guard)
     }
 
-    /// Immutable repository objects and trunk are independent of the checkout.
+    /// Immutable repository objects are independent of the checkout.
     /// Still reject requests on a connection whose attachment has changed.
     async fn repository_guard(&self) -> ApiResult<tokio::sync::RwLockReadGuard<'_, ()>> {
         let guard = self.shared.access.read().await;
@@ -169,8 +169,7 @@ impl Daemon for Session {
     ) -> ApiResult<garnet_repo::file_edit::Saved> {
         // Finish the commit and mount update even if the HTTP client goes away.
         tokio::spawn(async move {
-            let active = workspace != garnet_repo::WorkspaceId::TRUNK
-                && Some(workspace) == self.shared.info.workspace_id;
+            let active = Some(workspace) == self.shared.info.workspace_id;
             let _wc = if active {
                 Some(self.shared.working_copy.guard_when_idle(u64::MAX - 4).await)
             } else {
@@ -533,11 +532,7 @@ impl Daemon for Session {
         old_ids: Vec<Id>,
         new_id: Id,
     ) -> ApiResult<()> {
-        let _gate = if heads.id() == garnet_repo::WorkspaceId::TRUNK {
-            self.repository_guard().await?
-        } else {
-            self.write_guard().await?
-        };
+        let _gate = self.write_guard().await?;
         let old_ids: Vec<_> = old_ids.iter().map(Id::operation).collect();
         self.heads(heads)
             .await?

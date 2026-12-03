@@ -138,7 +138,7 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
     use garnet_repo::session::{CommandRepository, Heads};
     async fn exercise(repo: &dyn CommandRepository) {
         let settings = settings();
-        repo.create_from_trunk("contract".into()).await.unwrap();
+        repo.create_workspace("contract".into()).await.unwrap();
         let id = repo
             .list()
             .await
@@ -147,23 +147,17 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .find(|w| w.name == "contract")
             .unwrap()
             .id;
-        let trunk = repo.loader(&settings, Heads::Trunk).unwrap();
+        let other = repo.fork("trunk".into(), id).await.unwrap();
+        let trunk = repo.loader(&settings, other.id.into()).unwrap();
         let workspace = repo.loader(&settings, Heads::Workspace(id)).unwrap();
         assert_eq!(
             trunk.op_heads_store().get_op_heads().await.unwrap(),
             workspace.op_heads_store().get_op_heads().await.unwrap()
         );
-        use garnet_repo::{WorkspaceId, WorkspaceInfo, file_edit::FileEdit};
+        use garnet_repo::file_edit::FileEdit;
         use jj_lib::{object_id::ObjectId as _, op_store::RefTarget, ref_name::RefName};
         let entries = repo.list().await.unwrap();
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|e| e.id == WorkspaceId::TRUNK)
-                .count(),
-            1
-        );
-        assert!(entries.contains(&WorkspaceInfo::trunk()));
+        assert!(entries.contains(&other));
         let fork_heads = workspace.op_heads_store().get_op_heads().await.unwrap();
         let before = trunk.load_at_head(None).await.unwrap();
         let base = before.store().root_commit().id().clone();
@@ -173,9 +167,9 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         tx.commit("set up trunk main").await.unwrap();
         let saved = repo
             .edit_file(
-                WorkspaceId::TRUNK,
+                other.id,
                 FileEdit {
-                    reference: String::new(),
+                    reference: "local:main".into(),
                     delete: false,
                     path: "notes/test.md".into(),
                     create: true,
@@ -187,8 +181,10 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .unwrap();
         assert!(saved.checkout.is_none());
         let after = trunk.load_at_head(None).await.unwrap();
-        let tip = WorkspaceId::TRUNK
-            .default_commit(after.view().store_view())
+        let tip = after
+            .view()
+            .get_local_bookmark(RefName::new("main"))
+            .as_normal()
             .unwrap();
         assert_eq!(tip.hex(), saved.commit);
         let file_commit = after.store().get_commit_async(tip).await.unwrap();
@@ -492,8 +488,7 @@ fn switch_to_secondary(kernel: bool) {
     let ids = original
         .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
         .unwrap();
-    assert_eq!(ids.len(), 3);
-    assert!(ids.contains(&garnet_repo::WorkspaceInfo::trunk()));
+    assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|entry| entry.reachable));
     assert!(ids.iter().any(|entry| entry.name == "demo"));
     assert!(ids.contains(&fork));
@@ -508,7 +503,7 @@ fn switch_to_secondary(kernel: bool) {
     let entries = now
         .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
         .unwrap();
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry.reachable));
     assert_eq!(
         original

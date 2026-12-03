@@ -1816,6 +1816,7 @@ dependencies = [
  "garnet-api",
  "garnet-daemon",
  "garnet-git",
+ "garnet-issues",
  "garnet-repo",
  "garnet-store",
  "garnet-web",
@@ -1920,6 +1921,9 @@ dependencies = [
 name = "garnet-issues"
 version = "0.1.0"
 dependencies = [
+ "futures",
+ "garnet-repo",
+ "jj-lib",
  "rand 0.9.5",
 ]
 

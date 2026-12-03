@@ -1,5 +1,24 @@
 //! An issue is a Markdown description followed by chronological comment blocks.
 //! Each comment begins with fenced metadata; ordinary Markdown rules (`---`) are text.
+pub mod history;
+pub mod query;
+mod service;
+pub use service::*;
+
+/// Text accepted by the tag field in an issue edit.
+pub fn format_tags(tags: &[String]) -> String {
+    tags.iter()
+        .map(|tag| {
+            if tag.contains(char::is_whitespace) {
+                format!("\"{tag}\"")
+            } else {
+                tag.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn new_id() -> String {
     rand::random::<[u8; 16]>()
         .into_iter()

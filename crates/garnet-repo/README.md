@@ -16,19 +16,24 @@ open workspaces.
 
 Commands use the session's repository for workspace catalog operations.
 Only `gn workspace switch` needs mount controls; it cannot be used with `-S`.
-Trunk and
-named workspaces share jj stores but have independent operation heads. On a
+Workspaces share jj stores but have independent operation heads. On a
 mount, object and operation I/O, catalog operations, commit aliases and index
 maintenance all use the session's socket. Graph queries run against private
 index snapshots supplied by the daemon. The CLI needs neither the backing
 store URL nor access to the daemon's state directory.
 
-Use `gn -S <URL>` (or `gn --store <URL>`) to operate directly on the trunk
-without a daemon. For example, `gn -S file:///path/to/store log` reads the
-trunk and `gn workspace create demo -S file:///path/to/store` forks it.
-There is no filesystem checkout to snapshot or update. On an empty trunk,
-`gn -S <URL> new 'root()'` creates its first working-copy commit (`@`).
+Use `gn -S <URL>` (or `gn --store <URL>`) for direct store access without a
+daemon. `gn workspace create demo -S file:///path/to/store` creates a workspace
+with an empty working-copy commit above the root. A store with exactly one
+reachable entry can be opened directly at that workspace. There is no
+filesystem checkout to snapshot or update.
 Use `-R <mount-path>` instead to target a mounted workspace.
+
+Workspace remotes map local aliases to full workspace IDs. See
+[workspace bookmarks](../garnet-cli/docs/bookmarks.md#workspace-remotes).
+There is no repository-wide trunk head. Before upgrading an old store, use
+the old client to create a named workspace from any trunk head you want to
+keep accessible. Existing named workspace heads keep their IDs and storage paths.
 
 Git transport and scratch Git objects stay on the client. Import writes files,
 symlinks, trees and commits using jj's `Store`. A commit must serialize back
@@ -51,7 +56,7 @@ empty, with only its control socket. In another terminal, from the mount:
 
 ```sh
 gn w ls
-gn w create live           # fork trunk; the mount stays empty
+gn w create live           # start at the root; the mount stays empty
 gn w switch live           # attach here
 gn w fork another          # fork live without switching
 gn w switch ano            # unambiguous name or ID prefix

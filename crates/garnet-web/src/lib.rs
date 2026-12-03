@@ -4,7 +4,7 @@
 mod components;
 mod pages;
 mod repository;
-mod search_input;
+use garnet_issues::query as search_input;
 #[cfg(test)]
 mod tests;
 

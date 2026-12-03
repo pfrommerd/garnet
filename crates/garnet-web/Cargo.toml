@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
-garnet-issues = { path = "../garnet-issues" }
+garnet-issues.workspace = true
 futures.workspace = true
 garnet-repo.workspace = true
 jj-lib.workspace = true

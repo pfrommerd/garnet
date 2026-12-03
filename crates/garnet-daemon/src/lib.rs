@@ -195,9 +195,15 @@ impl RunningDaemon {
                 if let Some(id) = garnet_repo::match_workspace(&entries, selector)? {
                     return workspaces.require_workspace(id).await;
                 }
-                let bases = workspaces.repository.trunk().get_op_heads().await?;
+                let loader = garnet_repo::repo_loader(
+                    settings,
+                    workspaces.repository.clone(),
+                    Arc::new(garnet_store::op_heads::RootHeads),
+                    None,
+                )?;
+                let base = garnet_store::session::initial_operation(&loader, selector).await?;
                 workspaces
-                    .create_workspace(selector, &bases, CreateMode::OpenOrCreate)
+                    .create_workspace(selector, &[base], CreateMode::OpenOrCreate)
                     .await
             }
             .await

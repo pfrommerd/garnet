@@ -11,23 +11,17 @@ use std::{path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum Heads {
-    Trunk,
     Workspace(WorkspaceId),
 }
 
 impl From<WorkspaceId> for Heads {
     fn from(id: WorkspaceId) -> Self {
-        if id == WorkspaceId::TRUNK {
-            Self::Trunk
-        } else {
-            Self::Workspace(id)
-        }
+        Self::Workspace(id)
     }
 }
 impl Heads {
     pub fn id(self) -> WorkspaceId {
         match self {
-            Self::Trunk => WorkspaceId::TRUNK,
             Self::Workspace(id) => id,
         }
     }
@@ -50,7 +44,7 @@ pub trait CommandRepository: Send + Sync {
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>>;
     fn aliases(&self) -> Arc<dyn CommitAliases>;
     async fn list(&self) -> Result<Vec<WorkspaceInfo>>;
-    async fn create_from_trunk(&self, name: String) -> Result<()>;
+    async fn create_workspace(&self, name: String) -> Result<()>;
     async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo>;
     async fn abandon(&self, id: WorkspaceId) -> Result<()>;
 }

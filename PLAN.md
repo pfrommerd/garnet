@@ -18,7 +18,7 @@ a git remote for archival and restoration.
 | Storage abstraction | `object_store` crate (`Arc<dyn ObjectStore>`); S3 in production, tempdir or in-memory in tests |
 | Object ids | Native SHA-256 commit and tree IDs; external commit IDs are aliases |
 | Operation log | Shared immutable operation graph with one head set per Garnet workspace ID |
-| Sharing between workspaces | Shared bookmarks in the store, exposed as a jj remote named `cloud`, with explicit fetch and push |
+| Sharing between workspaces | Workspace-ID mappings exposed as jj remote bookmarks, with explicit fetch and push |
 | Same workspace on several clients | Each mount subscribes to changes in that workspace’s heads; no periodic head listings |
 | FUSE layer | jj-fuse callbacks adapted into a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
 | Git sync | Gitoxide object access and fetch; system Git for remote push |
@@ -28,7 +28,6 @@ a git remote for archival and restoration.
 | Working copy | Always a mount. There is no on-disk working copy and no command that creates one |
 | CLI command set | jj's commands minus anything that needs files on local disk or jj's own git backend: no `run`, `file edit`, `sparse`, `git`, `gerrit`, external diff editors, directory-mode diff tools, or multi-workspace management |
 | State directory | `.gn` at the workspace root, not `.jj`; it holds the daemon socket, and `garnet-api` has the workspace loader that connects to it, on stock `jj-lib` |
-| Trunk log | `trunk/op_heads` at the top level of the store; there are no other shared logs |
 | Daemon socket | `<mount>/.gn/daemon.sock`, inside the mounted filesystem itself |
 | Daemon protocol | tarpc with length-delimited bincode frames over the Unix socket. The RPC clients implement jj’s store interfaces. |
 | Permissions | `.owner` files per directory, KDL, listing SSH signing keys with `read`, `write`, `create` and `own`. Each file grants or restricts relative to its parent. Checking is the job of store implementations that wrap the low-level stores; the object-store-backed stores do not check |
@@ -86,10 +85,8 @@ a git remote for archival and restoration.
   workspaces/<ws-id>/op_heads/<op-id> operation heads for one workspace
   workspaces/<ws-id>/info             rkyv display name and creation time (IDs use jj reverse hex)
   workspaces/by-name/<name>             name-to-ID lookup for live workspaces
-  trunk/op_heads/<op-id>              trunk log maintained by imports; workspaces fork from it
   refs/<provider>/<format>/<key>      immutable forward alias → native commit ID
   refs/<provider>/of/<id>/<format>    lazy reverse alias → provider key
-  refs/bookmarks/<name>/<seq>         shared bookmarks (versioned, create-only writes)
 ```
 
 ### Objects and ids
@@ -125,8 +122,8 @@ of standalone copies are not implemented.
   add-new-then-delete-old scheme. No conditional writes are required.
 - A workspace is fully described by the store URL and its id; `@` comes from
   the workspace's head operation. No working-copy state lives on the client.
-- New workspaces fork an existing operation (by default the trunk head), so
-  the commit-graph index is extended incrementally, never rebuilt.
+- A new workspace has an empty working-copy commit above the root. A fork
+  starts from the source workspace's operation, reusing its commit index.
 
 ### Shared workspace semantics
 
@@ -166,15 +163,12 @@ of standalone copies are not implemented.
   cleanly; overlapping edits become jj conflicts shown as markers; no
   cross-client POSIX locks.
 
-### Trunk and workspace logs
+### Workspace bookmarks
 
-- A workspace log records everything done in that workspace and nothing else.
-- The trunk log has no working copy and belongs to no one. A new workspace's
-  log starts at the trunk's current operation, so it begins with the trunk's
-  bookmarks and history and can reuse its commit index.
-- `gn git fetch` updates the current workspace; `gn git fetch --trunk --remote <URL>`
-  updates the trunk. Existing workspaces do not pick up trunk changes; that is
-  what shared bookmarks (Phase 4) are for.
+- `gn fetch` records selected bookmarks or the working copy of another workspace
+  in the current workspace's view. `gn push` updates mapped named bookmarks.
+- The source workspace is identified by full ID; its remote alias and bookmark
+  names need not match the source workspace's display name or local bookmarks.
 
 ### Local state directory
 
@@ -241,7 +235,7 @@ of standalone copies are not implemented.
 - Fetch writes reachable branch history through jj's `Store`. Local clones
   are read directly; network transports use a scratch repository of the
   advertised object format. Separate caches handle SHA-1 and SHA-256.
-- Pull in a local clone with `gn git fetch --remote /absolute/path/to/repo` from the mounted workspace (or `--trunk` for trunk).
+- Import a local clone with `gn git fetch --remote /absolute/path/to/repo` from the mounted workspace.
 - Push reads jj objects and projects them back into Git. Fetch rejects a commit
   if its jj representation cannot reproduce the original Git bytes. An export
   adds a Garnet header when Git alone cannot represent jj metadata. External
@@ -313,7 +307,7 @@ of standalone copies are not implemented.
 - [x] Translate object IDs at the Git boundary; support pluggable external commit aliases
 - [x] Pass the destination directly with `gn git fetch --remote <URL>` or `gn git push --remote <URL>`
 - [x] Fetch into a local scratch pack, then bulk import into the store
-- [x] Import maintains the trunk operation log and remote bookmarks (`gn git fetch --trunk --remote <URL>`)
+- [x] Import maintains the selected workspace's remote bookmarks.
 - [x] Push with the same safety checks as `jj git push` (expected remote positions)
 - [x] Support Git network authentication without linking OpenSSL into Garnet.
 - [x] Tests: round trip against a local bare SHA-256 repository; ids and change ids are identical after restore
@@ -338,11 +332,9 @@ of standalone copies are not implemented.
 
 ### Phase 4: Shared bookmarks
 
-- [ ] Versioned ref entries under `refs/bookmarks/` with create-only writes
-- [ ] Confirm create-only puts behave atomically on S3, tempdir and in-memory stores
-- [ ] `cloud` remote in the view; tracking behaviour for local bookmarks
-- [ ] `gn fetch` and `gn push` with stale-position rejection
-- [ ] Tests: two workspaces on one store exchange work; a racing push is rejected
+- [x] Workspace-ID source mappings for named bookmarks and working-copy commits
+- [x] `gn fetch` and `gn push` with stale-position rejection
+- [x] Tests: two workspaces exchange bookmark targets; a stale push is rejected
 
 ### Phase 5: Read-only mount
 
@@ -402,7 +394,7 @@ of standalone copies are not implemented.
 - [x] Fork a secondary workspace back into the primary provider without copying repository objects
 - [x] Tests: `new`, `describe`, `squash`, `undo`, `op log` through the `gn` binary against a daemon
 - [x] Tests: the same inside a kernel mount (`cargo test -p garnet-cli --test cli -- --ignored`)
-- [ ] Tests: `gn git fetch`, `fetch --trunk` and `push` through the binary inside a mount (the library round trips are already tested)
+- [ ] Tests: `gn git fetch` and `gn git push` through the binary inside a kernel mount
 
 ### Phase 9: Housekeeping
 

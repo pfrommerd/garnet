@@ -24,8 +24,7 @@ use rand::Rng as _;
 use thiserror::Error;
 
 use crate::backend::S3Backend;
-use crate::op_heads::GarnetOpHeadsStore;
-use crate::op_heads::TRUNK_LOG;
+use crate::op_heads::S3OpHeadsStore;
 use crate::op_heads::workspace_log;
 use crate::op_store::S3OpStore;
 use crate::remote::Remote;
@@ -90,13 +89,10 @@ pub fn store_factories() -> StoreFactories {
         }),
     );
     factories.add_op_heads_store(
-        GarnetOpHeadsStore::NAME,
+        S3OpHeadsStore::NAME,
         Box::new(|_settings, store_path| {
             let log = read_config(store_path, LOG_FILE)?;
-            Ok(Box::new(GarnetOpHeadsStore::new(
-                open_remote(store_path)?,
-                log,
-            )))
+            Ok(Box::new(S3OpHeadsStore::new(open_remote(store_path)?, log)))
         }),
     );
     factories
@@ -136,7 +132,7 @@ pub fn write_repo_dir(repo_dir: &Path, url: &str, log: &str) -> Result<(), Local
     let stores = [
         ("store", S3Backend::NAME),
         ("op_store", S3OpStore::NAME),
-        ("op_heads", GarnetOpHeadsStore::NAME),
+        ("op_heads", S3OpHeadsStore::NAME),
         ("index", DefaultIndexStore::NAME),
         ("submodule_store", DefaultSubmoduleStore::NAME),
         ("workspace_store", SimpleWorkspaceStore::NAME),
@@ -176,7 +172,7 @@ pub enum WorkspaceChoice {
 }
 
 /// Makes sure the workspace's operation log exists and returns the workspace
-/// id and whether it was created. A new workspace forks the trunk log.
+/// id and whether it was created. A new workspace starts at the root.
 pub async fn ensure_workspace_log(
     remote: &Arc<Remote>,
     choice: &WorkspaceChoice,
@@ -186,21 +182,17 @@ pub async fn ensure_workspace_log(
         WorkspaceChoice::Named(id) | WorkspaceChoice::Existing(id) => id.clone(),
     };
     validate_workspace_id(&id)?;
-    let heads = GarnetOpHeadsStore::new(remote.clone(), workspace_log(&id));
+    let heads = S3OpHeadsStore::new(remote.clone(), workspace_log(&id));
     if !heads.stored_heads().await.map_err(other)?.is_empty() {
         return Ok((id, false));
     }
     if matches!(choice, WorkspaceChoice::Existing(_)) {
         return Err(LocalError::NoSuchWorkspace(id));
     }
-    let trunk = GarnetOpHeadsStore::new(remote.clone(), TRUNK_LOG);
-    let mut fork_points = trunk.stored_heads().await.map_err(other)?;
-    if fork_points.is_empty() {
-        fork_points.push(S3OpStore::root_operation_id_value());
-    }
-    for op_id in &fork_points {
-        heads.add_head(op_id).await.map_err(other)?;
-    }
+    heads
+        .add_head(&S3OpStore::root_operation_id_value())
+        .await
+        .map_err(other)?;
     Ok((id, true))
 }
 

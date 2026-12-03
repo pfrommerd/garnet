@@ -216,9 +216,8 @@ fn post_issue(addr: &str, fields: &[(&str, &str)]) -> String {
 }
 
 #[test]
-fn web_browses_the_trunk_and_a_mounted_workspace() {
+fn web_browses_a_store_and_a_mounted_workspace() {
     use garnet_store::local;
-    use garnet_store::op_heads::TRUNK_LOG;
     use jj_lib::backend::{CopyId, TreeValue};
     use jj_lib::merged_tree_builder::MergedTreeBuilder;
     use jj_lib::object_id::ObjectId as _;
@@ -231,7 +230,14 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
     let url = format!("file://{}", env.root.path().join("store").display());
     let state = env.root.path().join("trunk-state");
     let settings = env.settings();
-    local::write_repo_dir(&state, &url, TRUNK_LOG).unwrap();
+    env.run(env.root.path(), &["-S", &url, "w", "create", "trunk"]);
+    let entries = env.run(env.root.path(), &["-S", &url, "w", "ls", "--full"]);
+    let ws = entries
+        .split('\t')
+        .next()
+        .unwrap()
+        .trim_start_matches(['@', ' ']);
+    local::write_repo_dir(&state, &url, &garnet_store::op_heads::workspace_log(ws)).unwrap();
     let id = env.runtime.block_on(async {
         let loader = local::load_repo_loader(&settings, &state).unwrap();
         let repo = loader.load_at_head(None).await.unwrap();
@@ -263,7 +269,13 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
             RefName::new("main"),
             RefTarget::normal(commit.id().clone()),
         );
-        tx.commit("seed trunk").await.unwrap();
+        tx.repo_mut()
+            .set_wc_commit(
+                jj_lib::ref_name::WorkspaceName::DEFAULT.to_owned(),
+                commit.id().clone(),
+            )
+            .unwrap();
+        tx.commit("seed workspace").await.unwrap();
         commit.id().hex()
     });
 
@@ -285,25 +297,32 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
         let addr = bound;
         let home = web_get(&addr, "/");
         assert!(
-            home.contains("Trunk content") && !home.contains("Working copy"),
+            home.contains("Trunk content") && home.contains("Working copy"),
             "{home}"
         );
         let text = web_get(&addr, &format!("/tree/{id}?path=docs%2Fexample.txt"));
         assert!(text.contains("Shared content"), "{text}");
         // Filing against a historical commit creates a child, not a move of main.
-        let mut detail = post_issue(
-            &addr,
-            &[
-                ("workspace", "trunk"),
-                ("base", &id),
-                ("reference", &id),
-                ("id", ""),
-                ("action", "create"),
-                ("title", "Parser glitch"),
-                ("markdown", "Description"),
-                ("tags", "backend, triage"),
-            ],
-        );
+        let issue_cmd = |args: &[&str]| {
+            let mut argv = vec!["--store", url.as_str(), "i"];
+            argv.extend_from_slice(args);
+            env.run(env.root.path(), &argv)
+        };
+        let created = issue_cmd(&[
+            "n",
+            "-r",
+            &id,
+            "--title",
+            "Parser glitch",
+            "--tag",
+            "backend",
+        ]);
+        let mut fields = created.split_whitespace();
+        let issue = fields.next().unwrap();
+        let first = fields.next().unwrap();
+        let edited = issue_cmd(&["e", "-r", first, &issue[..8], "--body", "Description"]);
+        let base = edited.split_whitespace().nth(1).unwrap();
+        let mut detail = format!("/issues?workspace={ws}&ref={base}&id={issue}");
         let mut revision = String::new();
         for action in ["comment", "edit-comment", "close", "delete"] {
             let page = web_get(&addr, &detail);
@@ -318,8 +337,14 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
             }
             if action == "delete" {
                 assert!(page.contains("Reopen issue"));
+                let shown = issue_cmd(&["s", "-r", base, &issue[..8]]);
+                assert!(shown.contains("Discussion needle") && shown.contains("(edited)"));
+                assert!(
+                    issue_cmd(&["ls", "-r", base, "status:closed", "tag:backend", "needle"])
+                        .contains("Parser glitch")
+                );
                 let search = format!(
-                    "/search?workspace=trunk&from={base}&q=type%3Aissue+status%3Aclosed+tag%3Abackend+needle"
+                    "/search?workspace={ws}&from={base}&q=type%3Aissue+status%3Aclosed+tag%3Abackend+needle"
                 );
                 let mut result = web_get(&addr, &search);
                 for _ in 0..50 {
@@ -345,7 +370,7 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
             detail = post_issue(
                 &addr,
                 &[
-                    ("workspace", "trunk"),
+                    ("workspace", ws),
                     ("base", base),
                     ("reference", base),
                     ("id", issue),
@@ -364,16 +389,20 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
         }
         assert!(web_get(&addr, &detail).contains("No matching issues."));
         assert!(
-            web_get(&addr, &format!("/issues?workspace=trunk&ref={revision}"))
+            web_get(&addr, &format!("/issues?workspace={ws}&ref={revision}"))
                 .contains("Parser glitch")
         );
         assert!(
-            web_get(&addr, "/issues?workspace=trunk&ref=local%3Amain")
+            web_get(&addr, &format!("/issues?workspace={ws}&ref=local%3Amain"))
                 .contains("No matching issues.")
         );
-        assert!(!env.root.path().join("store/workspaces").exists());
+        assert!(!env.root.path().join("store/trunk").exists());
     }
 
+    env.run(
+        env.root.path(),
+        &["-S", &url, "w", "fork", "web-test", "--from", ws],
+    );
     let mount = env.mount("web-mount", "web-test");
     env.run(&mount, &["new", "main", "-m", "Local working copy"]);
     let sub = mount.join("sub");
@@ -382,10 +411,11 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
     assert!(addr.starts_with("127.0.0.1:"));
     let home = web_get(&addr, "/");
     assert!(home.contains("<title>Garnet · Code</title>"));
-    let trunk = web_get(&addr, "/?workspace=trunk&ref=local%3Amain");
+    let trunk = web_get(&addr, &format!("/?workspace={ws}&ref=local%3Amain"));
     assert!(trunk.contains("Trunk content") && !trunk.contains("Local working copy"));
     let historical = web_get(&addr, &format!("/?ref={id}"));
     assert!(historical.contains("Trunk content") && !historical.contains("Local working copy"));
+    env.run(&mount, &["w", "fork", "other-workspace", "--from", ws]);
     let other = env.mount("web-other", "other-workspace");
     env.run(
         &other,
@@ -414,6 +444,19 @@ fn web_browses_the_trunk_and_a_mounted_workspace() {
     env.run(&mount, &["describe", "-m", "New recorded snapshot"]);
     let refreshed = web_get(&addr, "/");
     assert!(refreshed.contains("New recorded snapshot"), "{refreshed}");
+    let created = env.run(
+        &mount,
+        &["issue", "new", "--title", "Mounted issue", "--tag", "mount"],
+    );
+    let issue = created.split_whitespace().next().unwrap();
+    env.run(&mount, &["i", "close", issue]);
+    assert!(
+        env.run(&mount, &["issue", "list", "status:closed", "tag:mount"])
+            .contains("Mounted issue")
+    );
+    env.run(&mount, &["i", "reopen", issue]);
+    env.run(&mount, &["i", "delete", "--yes", issue]);
+    assert!(!env.run(&mount, &["i", "ls"]).contains(issue));
 }
 
 #[test]
@@ -457,17 +500,17 @@ fn everyday_commands(kernel_mount: bool) {
 }
 
 #[test]
-fn global_store_operates_on_trunk_without_a_daemon() {
+fn global_store_operates_on_one_workspace_without_a_daemon() {
     let env = Env::new();
     let cwd = env.root.path();
     let url = format!("file://{}", cwd.join("store").display());
+    env.run(cwd, &["workspace", "create", "example", "-S", &url]);
     env.run(cwd, &["-S", &url, "new", "root()", "-m", "direct change"]);
     let log = env.run(
         cwd,
         &["log", "--store", &url, "-r", "@", "-T", "description"],
     );
     assert!(log.contains("direct change"), "{log}");
-    env.run(cwd, &["workspace", "create", "example", "-S", &url]);
     for args in [
         ["-S", &url, "workspace", "switch", "example"],
         ["workspace", "switch", "example", "--store", &url],
@@ -646,6 +689,59 @@ fn two_mounts_of_one_workspace_share_history() {
 }
 
 #[test]
+fn workspace_remote_fetch_and_push() {
+    let mut env = Env::new();
+    let dest = env.mount("a", "trunk");
+    let local = env.mount("b", "consumer");
+    let workspace_id = |mount: &Path| {
+        env.run(mount, &["w", "ls", "--full"])
+            .lines()
+            .find_map(|line| line.strip_prefix("@ "))
+            .unwrap()
+            .split('\t')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let source = workspace_id(&dest);
+    let consumer = workspace_id(&local);
+    writeln!(std::fs::OpenOptions::new().append(true).open(env.root.path().join("config.toml")).unwrap(), "[workspace-remotes.{consumer}.master]\nworkspace-id = '{source}'\nbookmarks = {{ tip = '@', foo = 'release' }}").unwrap();
+    let rev =
+        |mount: &Path, r: &str| env.run(mount, &["log", "--no-graph", "-r", r, "-T", "commit_id"]);
+    env.run(&dest, &["bookmark", "create", "release"]);
+    env.run(&dest, &["new", "-m", "source working copy"]);
+    let local_wc = rev(&local, "@");
+    env.run(&local, &["fetch", "--remote", "master", "-b", "tip"]);
+    assert_eq!(rev(&local, "tip@master"), rev(&dest, "@"));
+    assert!(
+        !env.command(&local, &["log", "-r", "foo@master"])
+            .status
+            .success()
+    );
+    env.run(&local, &["fetch"]);
+    assert_eq!(rev(&local, "foo@master"), rev(&dest, "release"));
+    assert_eq!(rev(&local, "@"), local_wc);
+    env.run(&local, &["bookmark", "create", "foo"]);
+    assert!(
+        !env.command(&local, &["push", "--remote", "master", "-b", "tip"])
+            .status
+            .success()
+    );
+    env.run(&dest, &["bookmark", "set", "release", "-r", "@"]);
+    assert!(
+        !env.command(&local, &["push", "--remote", "master", "-b", "foo"])
+            .status
+            .success()
+    );
+    env.run(&local, &["fetch", "--remote", "master"]);
+    assert_eq!(rev(&local, "foo"), local_wc);
+    env.run(&local, &["push", "--remote", "master", "-b", "foo"]);
+    assert_eq!(rev(&local, "foo@master"), local_wc);
+    assert_eq!(rev(&dest, "release"), local_wc);
+    assert_eq!(rev(&dest, "@"), rev(&local, "tip@master"));
+}
+
+#[test]
 fn workspace_commands_route_heads_by_name() {
     let mut env = Env::new();
     let a = env.mount("a", "first");
@@ -660,7 +756,7 @@ fn workspace_commands_route_heads_by_name() {
         .collect();
     assert_eq!(
         entries.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-        ["first\treachable", "second\treachable", "trunk\treachable"]
+        ["first\treachable", "second\treachable"]
     );
     let colored = env.run(&a, &["--color", "always", "w", "ls"]);
     assert!(colored.contains("\x1b["));
@@ -704,10 +800,7 @@ fn workspace_commands_route_heads_by_name() {
 fn empty_mount_create_fork_and_abandon() {
     let mut env = Env::new();
     let mount = env.mount("m", "");
-    assert_eq!(
-        env.run(&mount, &["w", "ls"]).trim(),
-        "zzzzzzzz\ttrunk\treachable"
-    );
+    assert_eq!(env.run(&mount, &["w", "ls"]).trim(), "");
     assert!(
         !env.command(&mount, &["describe", "-m", "no workspace"])
             .status
@@ -808,10 +901,7 @@ fn mount_command_serves_until_interrupted() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        env.run(&mount, &["w", "ls"]).trim(),
-        "zzzzzzzz\ttrunk\treachable"
-    );
+    assert_eq!(env.run(&mount, &["w", "ls"]).trim(), "");
     assert!(std::fs::write(mount.join("file"), "no workspace").is_err());
     env.run(&mount, &["w", "create", "test-mount"]);
     assert!(std::fs::write(mount.join("file"), "still unattached").is_err());
@@ -998,16 +1088,14 @@ fn ssh_fetch_and_leased_push_use_configured_transport() {
     );
     env.run(
         &mount,
-        &[
-            "git",
-            "fetch",
-            "--trunk",
-            "--remote",
-            repo.to_str().unwrap(),
-        ],
+        &["git", "fetch", "--remote", repo.to_str().unwrap()],
     );
     env.run(&mount, &["w", "create", "from-trunk"]);
     env.run(&mount, &["w", "switch", "from-trunk"]);
+    env.run(
+        &mount,
+        &["git", "fetch", "--remote", repo.to_str().unwrap()],
+    );
     let dest = env.root.path().join("export.git");
     assert!(
         Command::new("git")
@@ -1151,7 +1239,6 @@ fn client_needs_only_its_scratch_and_the_mount_socket() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    run(&["git", "fetch", "--trunk", "--remote", src.to_str().unwrap()]);
     run(&["w", "create", "test"]);
     assert!(!run(&["w", "ls"]).contains('@'));
     run(&["w", "switch", "test"]);

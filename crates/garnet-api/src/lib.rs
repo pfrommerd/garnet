@@ -29,7 +29,7 @@ pub use wire::ApiError;
 pub use wire::ApiResult;
 
 /// Version of the protocol. A daemon refuses clients that speak another one.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Name of the directory at a workspace root that holds the daemon socket
 /// and per-workspace configuration.

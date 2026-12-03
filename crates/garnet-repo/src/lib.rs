@@ -1,7 +1,7 @@
 //! Repository objects and independently advancing workspace head logs.
 
-pub mod index;
 pub mod file_edit;
+pub mod index;
 mod jj;
 mod raw;
 pub mod records;
@@ -53,34 +53,20 @@ pub type HeadSubscription = BoxStream<'static, HeadEvent>;
 pub struct WorkspaceId([u8; 16]);
 
 impl WorkspaceId {
-    /// The permanent repository workspace; its head log predates the catalog.
-    pub const TRUNK: Self = Self([0; 16]);
-
     pub fn working_copy_commit(
         self,
         view: &jj_lib::op_store::View,
     ) -> Option<&jj_lib::backend::CommitId> {
-        if self == Self::TRUNK {
-            None
-        } else {
-            view.wc_commit_ids
-                .get(jj_lib::ref_name::WorkspaceName::DEFAULT)
-        }
+        view.wc_commit_ids
+            .get(jj_lib::ref_name::WorkspaceName::DEFAULT)
     }
 
     pub fn default_commit(
         self,
         view: &jj_lib::op_store::View,
     ) -> Result<&jj_lib::backend::CommitId> {
-        if self == Self::TRUNK {
-            view.local_bookmarks
-                .get(jj_lib::ref_name::RefName::new("main"))
-                .and_then(|target| target.as_normal())
-                .ok_or_else(|| "Trunk has no resolved local main bookmark".into())
-        } else {
-            self.working_copy_commit(view)
-                .ok_or_else(|| "Workspace has no working-copy commit (@)".into())
-        }
+        self.working_copy_commit(view)
+            .ok_or_else(|| "Workspace has no working-copy commit (@)".into())
     }
 }
 
@@ -144,16 +130,6 @@ pub struct WorkspaceInfo {
     pub id: WorkspaceId,
     pub name: String,
     pub reachable: bool,
-}
-
-impl WorkspaceInfo {
-    pub fn trunk() -> Self {
-        Self {
-            id: WorkspaceId::TRUNK,
-            name: "trunk".into(),
-            reachable: true,
-        }
-    }
 }
 
 /// Resolve a name or abbreviated ID against a catalog snapshot. Exact names

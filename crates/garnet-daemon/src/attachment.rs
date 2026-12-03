@@ -60,16 +60,11 @@ pub(crate) async fn prepare(
     require_single_head: bool,
     revision: Option<String>,
 ) -> garnet_repo::Result<Prepared> {
-    if info.as_ref().is_some_and(|i| i.id == WorkspaceId::TRUNK) && revision.is_none() {
-        return Err(
-            "trunk has no working copy; select an explicit revision for a detached mount".into(),
-        );
-    }
     let repository = &workspaces.repository;
     let state = repository.state_dir().canonicalize()?;
     let heads = match &info {
         Some(info) => workspaces.open_workspace(&info.id).await?,
-        None => repository.trunk(),
+        None => Arc::new(garnet_store::op_heads::RootHeads),
     };
     let subscription = if info.is_some() && revision.is_none() {
         heads.subscribe().await?
@@ -132,8 +127,7 @@ pub(crate) async fn prepare(
                     .get_wc_commit_id(WorkspaceName::DEFAULT)
                     .is_none()
                 {
-                    // A workspace created from trunk may not have a working-copy
-                    // commit until its first writable attachment.
+                    // Older workspaces can lack a working-copy commit.
                     let mut tx = repo.start_transaction();
                     tx.set_workspace_name(WorkspaceName::DEFAULT);
                     tx.repo_mut()
@@ -363,19 +357,19 @@ impl MountState {
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
         }
-        let trunk = old
-            .workspaces
-            .repository
-            .trunk()
-            .get_op_heads()
-            .await
-            .map_err(ApiError::other)?;
-        let base = select_head(old.workspaces.repository.as_ref(), &trunk)
-            .await
-            .map_err(other)?
-            .ok_or_else(|| ApiError::Other("Cannot create from divergent trunk heads".into()))?;
+        let loader = old.loader.clone();
+        let initial_name = name.clone();
+        let base = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(garnet_store::session::initial_operation(
+                &loader,
+                &initial_name,
+            ))
+        })
+        .await
+        .map_err(ApiError::other)?
+        .map_err(other)?;
         old.workspaces
-            .create_workspace(&name, std::slice::from_ref(base), CreateMode::New)
+            .create_workspace(&name, &[base], CreateMode::New)
             .await
             .map_err(other)?;
         Ok(())

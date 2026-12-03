@@ -35,6 +35,7 @@ mod fix;
 mod git;
 mod help;
 mod interdiff;
+mod issue;
 mod log;
 mod metaedit;
 mod mount;
@@ -62,6 +63,7 @@ mod util;
 mod version;
 mod web;
 mod workspace;
+mod workspace_remote;
 
 use std::fmt::Debug;
 
@@ -123,12 +125,16 @@ enum Command {
     Evolog(evolog::EvologArgs),
     #[command(subcommand)]
     File(file::FileCommand),
+    Fetch(workspace_remote::FetchArgs),
+    Push(workspace_remote::PushArgs),
     Fix(fix::FixArgs),
     /// Sync with a SHA-1 or SHA-256 Git repository
     #[command(subcommand)]
     Git(git::GitCommand),
     Help(help::HelpArgs),
     Interdiff(interdiff::InterdiffArgs),
+    #[command(visible_alias = "i")]
+    Issue(issue::IssueArgs),
     Log(log::LogArgs),
     Metaedit(metaedit::MetaeditArgs),
     Mount(mount::MountArgs),
@@ -189,10 +195,13 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Edit(args) => edit::cmd_edit(ui, command_helper, args).await,
         Command::Evolog(args) => evolog::cmd_evolog(ui, command_helper, args).await,
         Command::File(args) => file::cmd_file(ui, command_helper, args).await,
+        Command::Fetch(args) => workspace_remote::fetch(ui, command_helper, args).await,
+        Command::Push(args) => workspace_remote::push(ui, command_helper, args).await,
         Command::Fix(args) => fix::cmd_fix(ui, command_helper, args).await,
         Command::Git(args) => git::cmd_git(ui, command_helper, args).await,
         Command::Help(args) => help::cmd_help(ui, command_helper, args).await,
         Command::Arrange(args) => arrange::cmd_arrange(ui, command_helper, args).await,
+        Command::Issue(args) => issue::run(ui, command_helper, args).await,
         Command::Interdiff(args) => interdiff::cmd_interdiff(ui, command_helper, args).await,
         Command::Log(args) => log::cmd_log(ui, command_helper, args).await,
         Command::Metaedit(args) => metaedit::cmd_metaedit(ui, command_helper, args).await,

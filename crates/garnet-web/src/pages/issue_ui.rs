@@ -3,12 +3,10 @@ use crate::search_input::Query;
 use garnet_issues::IssueDocument;
 
 pub(super) async fn document(commit: &Commit, id: &str) -> Result<IssueDocument> {
-    let name = garnet_issues::path(id).ok_or_else(|| bad_request("Invalid issue ID"))?;
-    let path = parse_path(name)?;
-    match repository::content(commit, &path).await? {
-        Content::Text(text) => Ok(IssueDocument::parse(&text)),
-        _ => Err(not_found().into()),
-    }
+    garnet_issues::find_document(commit, id)
+        .await
+        .map_err(|e| bad_request(e.to_string()))?
+        .ok_or_else(|| not_found().into())
 }
 fn tag_url(workspace: &str, reference: &str, q: &Query, tag: &str) -> String {
     link(
@@ -29,27 +27,12 @@ async fn issue_ids(
     links: &Links,
     query: &Query,
 ) -> Result<std::collections::BTreeSet<String>> {
-    use futures::StreamExt as _;
-    use garnet_repo::search::*;
     let engine = app_context::<Sources>(cx)
         .workspace(&links.workspace)
         .await?;
-    let mut stream = engine.search_files(query.files(
-        FileQuery {
-            scope: Scope::Commit(links.id.clone()),
-            ..Default::default()
-        },
-        true,
-    ));
-    let mut ids = std::collections::BTreeSet::new();
-    while let Some(event) = stream.next().await {
-        if let Event::Hit(hit) = event.map_err(|e| bad_request(e.to_string()))?
-            && let Some(id) = garnet_issues::id_from_path(&hit.path)
-        {
-            ids.insert(id.to_owned());
-        }
-    }
-    Ok(ids)
+    garnet_issues::matching_ids(engine.as_ref(), &links.id, query)
+        .await
+        .map_err(|e| bad_request(e.to_string()).into())
 }
 
 pub(super) async fn page(cx: &Cx, commit: &Commit, links: &Links) -> Result {
@@ -79,20 +62,26 @@ pub(super) async fn page(cx: &Cx, commit: &Commit, links: &Links) -> Result {
             <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)
             <input class="issue-title" name="title" aria-label="Issue title" placeholder="Issue title" maxlength="240" required="required" value=(&doc.title)>
             <textarea name="markdown" aria-label="Description" placeholder="Add a description…" rows="12">(&doc.description)</textarea>
-            <div><label for="issue-tags">"Tags"</label><input id="issue-tags" name="tags" placeholder="Space-separated tags" value=(doc.tags.iter().map(|tag| if tag.contains(char::is_whitespace) { format!("\"{tag}\"") } else { tag.clone() }).collect::<Vec<_>>().join(" "))></div>
+            <div><label for="issue-tags">"Tags"</label><input id="issue-tags" name="tags" placeholder="Space-separated tags" value=(garnet_issues::format_tags(&doc.tags))></div>
             <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class="primary" name="action" value=(if new{"create"}else{"edit"}) }, (if new{"Create issue"}else{"Save changes"}))</div></form>};
         }
         let doc = std::sync::Arc::new(doc);
-        let attribution = issue_history::attribution(commit, &id, doc.clone()).await?;
-        return view! {cx => <a href=(url("",""))>"Issues"</a><div class="issue-heading"><h1>(&doc.title)</h1><div class="issue-actions"><a class="button" href=(url(&id,"edit"))>"Edit issue"</a></div></div>
+        let attribution = garnet_issues::history::attribution(commit, &id, doc.clone())
+            .await
+            .map_err(|e| bad_request(e.to_string()))?;
+        let (state_action, state_label) = if doc.closed { ("reopen", "Reopen issue") } else { ("close", "Close issue") };
+        return view! {cx => <a href=(url("",""))>"Issues"</a><div class="issue-heading"><h1>(&doc.title)</h1><div class="issue-actions"><a class="button" href=(url(&id,"edit"))>"Edit issue"</a>
+            <form id="issue-state-form" method="post" action="/issues">(hidden(cx,links,&id).await?)button(attrs: attributes! { name="action" value=(state_action) }, (state_label))</form>
+        </div></div>
         <article class="panel"><div class="panel-heading"><span class=(if doc.closed{"issue-state closed"}else{"issue-state"})>(if doc.closed{"Closed"}else{"Open"})</span> " " (&doc.author) " " (&doc.created) <small class="muted">(attribution[0].label())</small>
         for tag in &doc.tags {" " <a class="badge" href=(tag_url(workspace,reference,&Query::default(),tag))>(tag)</a>}</div><div class="prose">(markdown(&doc.description))</div></article>
-        for (i,(author,date,body)) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))><div class="panel-heading">(author) " · " (date) <small class="muted">(attribution[i+1].label())</small></div><div class="prose">(markdown(body))</div>
-            <details class="comment-edit"><summary>"Edit comment"</summary><form method="post" action="/issues" class="issue-editor">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)><label>"Comment"<textarea name="markdown" rows="4" required="required">(body)</textarea></label><div class="issue-actions">button(attrs: attributes! { name="action" value="edit-comment" }, "Save comment")</div></form></details></article>}
-        <form id="issue-state-form" method="post" action="/issues">(hidden(cx,links,&id).await?)</form>
-        <form class="panel issue-editor" method="post" action="/issues">(hidden(cx,links,&id).await?)<label>"Add a comment"<textarea name="markdown" rows="3" required="required"></textarea></label>
+        for (i,(author,date,body)) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
+            <details class="comment-edit"><summary class="panel-heading"><span>(author) " · " (date) <small class="muted">(attribution[i+1].label())</small></span><span class="button flat-tab">"Edit comment"</span></summary>
+                <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)><textarea name="markdown" aria-label="Edit comment" rows="4" required="required">(body)</textarea><div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" }, "Save comment")</div></form>
+            </details><div class="prose">(markdown(body))</div></article>}
+        <form class="issue-editor issue-compose" method="post" action="/issues">(hidden(cx,links,&id).await?)<textarea name="markdown" aria-label="Add a comment" placeholder="Add a comment…" rows="4" required="required"></textarea>
             <div class="issue-actions">
-                button(attrs: attributes! { form="issue-state-form" name="action" value=(if doc.closed{"reopen"}else{"close"}) }, (if doc.closed{"Reopen issue"}else{"Close issue"}))
+                button(attrs: attributes! { form="issue-state-form" name="action" value=(state_action) }, (state_label))
                 button(attrs: attributes! { class="primary" name="action" value="comment" }, "Comment")
             </div>
         </form>
@@ -115,51 +104,29 @@ pub(super) async fn page(cx: &Cx, commit: &Commit, links: &Links) -> Result {
     } else {
         None
     };
-    // Build the picker from the whole revision once. Live results only need matching IDs.
-    let all_ids;
-    let ids = match &matching {
-        Some(ids) if fragment => ids,
-        _ => {
-            all_ids = match issue_ids(cx, links, &Query::default()).await {
-                Ok(ids) => ids,
-                // A plain jj repository may have no workspace search service.
-                Err(_) => {
-                    let path = parse_path(".issues".into())?;
-                    let mut ids = std::collections::BTreeSet::new();
-                    if !commit
-                        .tree()
-                        .path_value(&path)
-                        .await
-                        .map_err(|e| bad_request(e.to_string()))?
-                        .is_absent()
-                        && let Content::Directory(entries) =
-                            repository::content(commit, &path).await?
-                    {
-                        ids.extend(entries.iter().filter_map(|e| {
-                            garnet_issues::id_from_path(e.path.as_internal_file_string())
-                                .map(str::to_owned)
-                        }));
-                    }
-                    ids
-                }
-            };
-            &all_ids
-        }
+    let ids = match issue_ids(cx, links, &Query::default()).await {
+        Ok(ids) => ids,
+        // A plain jj repository may have no workspace search service.
+        Err(_) => garnet_issues::ids(commit)
+            .await
+            .map_err(|e| bad_request(e.to_string()))?,
     };
+    let mut authors = std::collections::BTreeSet::new();
     let mut available_tags = std::collections::BTreeMap::new();
     let mut rows = vec![];
     let mut counts = [0; 2];
-    for id in ids {
+    for id in &ids {
         let doc = document(commit, id).await?;
-        if !fragment {
-            for tag in &doc.tags {
-                available_tags
-                    .entry(tag.to_ascii_lowercase())
-                    .or_insert_with(|| tag.clone());
-            }
-            if matching.as_ref().is_some_and(|ids| !ids.contains(id)) {
-                continue;
-            }
+        if !doc.author.is_empty() {
+            authors.insert(doc.author.clone());
+        }
+        for tag in &doc.tags {
+            available_tags
+                .entry(tag.to_ascii_lowercase())
+                .or_insert_with(|| tag.clone());
+        }
+        if matching.as_ref().is_some_and(|ids| !ids.contains(id)) {
+            continue;
         }
         if doc.matches(q.get("author"), "", &q.tags()) {
             counts[usize::from(doc.closed)] += 1;
@@ -169,13 +136,25 @@ pub(super) async fn page(cx: &Cx, commit: &Commit, links: &Links) -> Result {
         }
     }
     rows.sort_by(|a, b| a.1.title.cmp(&b.1.title));
-    let results = view! {cx => <section class="panel" id="issue-results"><div class="panel-heading issue-states">for (key,label,n) in [("","All",counts[0]+counts[1]),("open","Open",counts[0]),("closed","Closed",counts[1])]{<a aria-current=(if q.get("status")==key{"page"}else{"false"}) data-status=(key) href=(link("/issues",&[("workspace",workspace),("ref",reference),("q",&q.with("status",key))]))>(label) " " (n)</a>}</div>
+    let menus = [
+        (
+            "tag",
+            "Tags",
+            available_tags.into_values().collect::<Vec<_>>(),
+        ),
+        ("author", "Author", authors.into_iter().collect()),
+    ];
+    let results = view! {cx => <section class="panel" id="issue-results"><div class="panel-heading issue-states">for (key,label,n) in [("","All",counts[0]+counts[1]),("open","Open",counts[0]),("closed","Closed",counts[1])]{<form action="/issues" data-status=(key)><input type="hidden" name="workspace" value=(workspace)><input type="hidden" name="ref" value=(reference)><input type="hidden" name="q" value=(q.with("status",key))>button(attrs: attributes! { class="flat-tab" aria-current=(if q.get("status")==key{"page"}else{"false"}) }, (label) " " (n))</form>}
+        <div class="issue-filter-menus">for (key,label,values) in menus {
+            <details name="issue-filters"><summary>(label)</summary><div class="switch-options">
+                if values.is_empty() { <small>"None available"</small> }
+                for value in values { <a data-filter=(key) data-value=(&value) href=(link("/issues",&[("workspace",workspace),("ref",reference),("q",&q.with(key,&value))]))>(&value)</a> }
+            </div></details>
+        }</div></div>
     if rows.is_empty(){<p class="message muted">"No matching issues."</p>}<ul class="issue-list">for (id,doc) in rows{<li><span class=(if doc.closed{"issue-state closed"}else{"issue-state"})>(if doc.closed{"Closed"}else{"Open"})</span><div><a href=(url(&id,""))>(doc.title)</a><small class="muted">(doc.author)</small></div>for tag in doc.tags{<a class="badge" href=(tag_url(workspace,reference,&q,&tag))>(tag)</a>}</li>}</ul></section>}?;
     if fragment {
         return Ok(results);
     }
     view! {cx => <div class="issue-heading"><h1>"Issues"</h1><a class="button primary" href=(url("","new"))>"New issue"</a></div><form action="/issues" class="issue-filter"><input type="hidden" name="workspace" value=(workspace)><input type="hidden" name="ref" value=(reference)><input type="search" name="q" value=(&text) placeholder="Filter issues by text, author, tag, or status" aria-label="Search issues">
-    <select name="tag" aria-label="Add a tag filter" disabled=(available_tags.is_empty())><option value="">(if available_tags.is_empty(){"No tags"}else{"Tags"})</option>
-        for tag in available_tags.values() { <option value=(tag)>(tag)</option> }
-    </select>button("Filter")</form><small id="issue-search-status" role="status"></small>(results)}
+    </form><small id="issue-search-status" role="status"></small>(results)}
 }

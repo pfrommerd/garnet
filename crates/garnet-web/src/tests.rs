@@ -63,7 +63,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         ("README.md", &b"# Welcome\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("image.bin", &b"\0not text\n"[..]),
-        (".issues/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        (".issues/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();
@@ -91,20 +91,6 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         super::Sources::Single(loader.clone(), [1; 16].into()),
     );
 
-    let trunk = super::router(
-        HOST.to_owned(),
-        super::Sources::Single(loader.clone(), garnet_repo::WorkspaceId::TRUNK),
-    );
-    let trunk_home = request(&trunk, "/", StatusCode::OK).await;
-    assert!(
-        trunk_home.contains("name=\"ref\" value=\"local:main\"")
-            && !trunk_home.contains("Working copy")
-    );
-    assert!(
-        request(&trunk, "/issues?new=1", StatusCode::OK)
-            .await
-            .contains("Create issue")
-    );
     request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
     let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
     assert!(
@@ -115,7 +101,8 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let open = request(&app, "/issues?q=status%3Aopen", StatusCode::OK).await;
     assert!(open.contains("No matching issues."));
     // Even with no open matches, tags on closed issues remain selectable.
-    assert!(open.contains("<option value=\"needs review\">needs review</option>"));
+    assert!(open.contains("data-filter=\"tag\" data-value=\"needs review\""));
+    assert!(open.contains("data-filter=\"author\" data-value=\"Ada Lovelace\""));
     let tagged = request(
         &app,
         "/issues?q=status%3Aclosed&tag=needs+review",
@@ -139,7 +126,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let issue_path =
         RepoPathBuf::from_internal_string(garnet_issues::path(&issue_id).unwrap()).unwrap();
     let mut changed = MergedTreeBuilder::new(commit.tree());
-    let mut updated=&b"---\ntitle: 'Readme isn''t indexed'\nstatus: open\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
+    let mut updated=&b"---\ntitle: 'Readme isn''t indexed'\nstatus: open\nauthor: Ada Lovelace\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
     let blob = repo
         .store()
         .write_file(&issue_path, &mut updated)

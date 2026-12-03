@@ -1,4 +1,4 @@
-//! Adapt trunk to jj's workspace-oriented commands without a filesystem checkout.
+//! Adapt direct store access to commands without a filesystem checkout.
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -8,7 +8,7 @@ use super::Direct;
 use async_trait::async_trait;
 use garnet_repo::{
     Result, WorkspaceId,
-    session::{CommandRepository, Heads, SessionLoader},
+    session::{CommandRepository, SessionLoader},
 };
 use jj_lib::{
     backend::BackendLoadError,
@@ -44,21 +44,29 @@ pub fn session_loader(
     cwd: &Path,
     settings: &UserSettings,
 ) -> Result<Box<dyn SessionLoader>> {
+    let repository = Arc::new(Direct::open(store, state, settings)?);
+    let entries = pollster::block_on(repository.list())?;
+    let selected = match entries.as_slice() {
+        [entry] if entry.reachable => Some(entry.id),
+        _ => None,
+    };
     Ok(Box::new(Loader {
         root: cwd.into(),
-        repository: Arc::new(Direct::open(store, state, settings)?),
+        repository,
+        selected,
     }))
 }
 struct Loader {
     root: PathBuf,
     repository: Arc<Direct>,
+    selected: Option<WorkspaceId>,
 }
 impl SessionLoader for Loader {
     fn repository(&self) -> Arc<dyn CommandRepository> {
         self.repository.clone()
     }
     fn selected(&self) -> Option<WorkspaceId> {
-        None
+        self.selected
     }
     fn detached(&self) -> bool {
         true
@@ -82,17 +90,18 @@ impl WorkspaceLoader for Loader {
         _: &WorkingCopyFactories,
     ) -> std::result::Result<Workspace, WorkspaceLoadError> {
         let err = |e: garnet_repo::Error| StoreLoadError::Backend(BackendLoadError::new(e));
-        let loader = self
-            .repository
-            .loader(settings, Heads::Trunk)
-            .map_err(err)?;
+        let loader = match self.selected {
+            Some(id) => self.repository.loader(settings, id.into()),
+            None => self.repository.root_loader(settings),
+        }
+        .map_err(err)?;
         let wc = pollster::block_on(async {
             let heads = loader.op_heads_store().get_op_heads().await?;
-            let op = heads.first().ok_or("No trunk operation head")?;
+            let op = heads.first().ok_or("No operation head")?;
             let view = loader.load_operation(op).await?.view().await?;
-            let tree = match WorkspaceId::TRUNK.default_commit(view.store_view()) {
-                Ok(id) => loader.store().get_commit(id)?.tree(),
-                Err(_) => loader.store().empty_merged_tree(),
+            let tree = match view.get_wc_commit_id(WorkspaceName::DEFAULT) {
+                Some(id) => loader.store().get_commit(id)?.tree(),
+                None => loader.store().empty_merged_tree(),
             };
             Ok(StoreWorkingCopy {
                 op: op.clone(),

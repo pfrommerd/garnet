@@ -45,7 +45,7 @@ pub struct OperationShowArgs {
     ///
     /// All 0-argument methods of the [`Operation` type][Operation] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// If not specified, this defaults to the `templates.op_show` setting.
     ///

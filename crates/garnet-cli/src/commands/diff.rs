@@ -44,7 +44,7 @@ use crate::ui::Ui;
 ///
 /// With the `--from` and/or `--to` options, shows the difference from/to the
 /// given revisions. If either is left out, it defaults to the working-copy
-/// commit. For example, `garnet diff --from main` shows the changes from "main"
+/// commit. For example, `gn diff --from main` shows the changes from "main"
 /// (perhaps a bookmark name) to the working-copy commit.
 ///
 /// If no option is specified, it defaults to `-r @`.
@@ -56,9 +56,9 @@ pub(crate) struct DiffArgs {
     ///
     /// If there are multiple revisions, then the total diff for all of them
     /// will be shown. For example, if you have a linear chain of revisions
-    /// A..D, then `garnet diff -r B::D` equals `garnet diff --from A --to D`. Multiple
+    /// A..D, then `gn diff -r B::D` equals `gn diff --from A --to D`. Multiple
     /// heads and/or roots are supported, but gaps in the revset are not
-    /// supported (e.g. `garnet diff -r 'A|C'` in a linear chain A..C).
+    /// supported (e.g. `gn diff -r 'A|C'` in a linear chain A..C).
     ///
     /// If a revision is a merge commit, this shows changes *from* the
     /// automatic merge of the contents of all of its parents *to* the contents
@@ -92,7 +92,7 @@ pub(crate) struct DiffArgs {
     ///
     /// All 0-argument methods of the [`TreeDiffEntry` type][TreeDiffEntry] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// [TreeDiffEntry]:
     ///     https://docs.jj-vcs.dev/latest/templates/#treediffentry-type

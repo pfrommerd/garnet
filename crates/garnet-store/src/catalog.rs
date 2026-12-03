@@ -16,53 +16,39 @@ pub(crate) fn info_key(id: WorkspaceId) -> String {
 }
 
 pub(crate) fn name_key(name: &str) -> String {
-    format!("workspace_names/{name}")
+    format!("workspaces/by-name/{name}")
 }
 
 pub(crate) fn new_id() -> WorkspaceId {
     rand::random::<[u8; 16]>().into()
 }
 
-#[derive(Debug, Clone)]
-pub enum WorkspaceLocation {
-    Live(WorkspaceInfo),
-    Local {
-        info: WorkspaceInfo,
-        objects: PathBuf,
-    },
-}
-
-impl WorkspaceLocation {
-    pub fn info(&self) -> &WorkspaceInfo {
-        match self {
-            Self::Live(info) | Self::Local { info, .. } => info,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Catalog {
-    cache: PathBuf,
-    pub forks: PathBuf,
+    cache: Option<PathBuf>,
     /// Serialize updates to the on-disk catalog within this repository.
     update: tokio::sync::Mutex<()>,
 }
 
 impl Catalog {
-    pub fn new(state: &Path, location: &str) -> Self {
+    pub fn new(state: Option<&Path>, location: &str) -> Self {
         let scope = sha2::Sha256::digest(location.as_bytes());
         Self {
-            cache: state.join(format!(
-                "live-workspaces-{}.json",
-                crate::gitfmt::hex(&scope)
-            )),
-            forks: state.join("offline"),
+            cache: state.map(|s| {
+                s.join(format!(
+                    "live-workspaces-{}.json",
+                    crate::gitfmt::hex(&scope)
+                ))
+            }),
             update: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn cached(&self) -> Result<Vec<WorkspaceInfo>> {
-        match std::fs::read(&self.cache) {
+        let Some(cache) = &self.cache else {
+            return Ok(Vec::new());
+        };
+        match std::fs::read(cache) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(err) => Err(err.into()),
@@ -70,12 +56,21 @@ impl Catalog {
     }
 
     fn save(&self, entries: &[WorkspaceInfo]) -> Result<()> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.cache.parent().expect("cache has parent"))?;
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let mut file = tempfile::NamedTempFile::new_in(cache.parent().expect("cache has parent"))?;
         serde_json::to_writer(&mut file, entries)?;
         file.flush()?;
-        file.persist(&self.cache)?;
+        file.persist(cache)?;
         Ok(())
+    }
+
+    pub async fn forget(&self, id: WorkspaceId) -> Result<()> {
+        let _update = self.update.lock().await;
+        let mut entries = self.cached()?;
+        entries.retain(|entry| entry.id != id);
+        self.save(&entries)
     }
 
     pub async fn remember(&self, entry: WorkspaceInfo) -> Result<()> {
@@ -86,7 +81,7 @@ impl Catalog {
         self.save(&entries)
     }
 
-    pub async fn list<S: ObjectStore + 'static>(
+    pub async fn list<S: ObjectStore + ?Sized + 'static>(
         &self,
         objects: Arc<S>,
         file_root: Option<PathBuf>,
@@ -118,7 +113,6 @@ impl Catalog {
             }
             Err(_) => self.unreachable()?,
         };
-        entries.extend(self.local()?.into_iter().map(|entry| entry.info().clone()));
         entries.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
         Ok(entries)
     }
@@ -133,57 +127,11 @@ impl Catalog {
             })
             .collect())
     }
-
-    pub fn local(&self) -> Result<Vec<WorkspaceLocation>> {
-        let entries = match std::fs::read_dir(&self.forks) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(err) => return Err(err.into()),
-        };
-        let mut workspaces = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<WorkspaceId>().ok())
-            else {
-                continue;
-            };
-            let path = entry.path();
-            if !entry.file_type()?.is_dir() || !path.join("origin").is_file() {
-                continue;
-            }
-            let objects = path.join("objects");
-            let record = std::fs::read(objects.join(info_key(id)))
-                .and_then(|data| StoredWorkspaceInfo::decode_record(data.into()));
-            let reachable = record.is_ok()
-                && std::fs::read_dir(objects.join(format!("workspaces/{id}/op_heads")))
-                    .ok()
-                    .is_some_and(|mut entries| {
-                        entries.any(|entry| {
-                            entry.is_ok_and(|entry| {
-                                entry.file_name().to_str().is_some_and(|name| {
-                                    name.len() == crate::op_archive::OPERATION_ID_LENGTH * 2
-                                        && name.bytes().all(|digit| digit.is_ascii_hexdigit())
-                                })
-                            })
-                        })
-                    });
-            workspaces.push(WorkspaceLocation::Local {
-                info: WorkspaceInfo {
-                    id,
-                    name: record.map_or_else(|_| id.to_string(), |info| info.name),
-                    reachable,
-                },
-                objects,
-            });
-        }
-        Ok(workspaces)
-    }
 }
 
-async fn read_live<S: ObjectStore + 'static>(objects: Arc<S>) -> Result<Vec<WorkspaceInfo>> {
+async fn read_live<S: ObjectStore + ?Sized + 'static>(
+    objects: Arc<S>,
+) -> Result<Vec<WorkspaceInfo>> {
     let prefix = Key::from("workspaces");
     let keys = objects.list(Some(&prefix)).try_collect::<Vec<_>>().await?;
     futures::stream::iter(

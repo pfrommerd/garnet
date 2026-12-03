@@ -30,17 +30,17 @@ use crate::ui::Ui;
 
 /// Abandon operation history
 ///
-/// To discard old operation history, use `garnet op abandon ..<operation ID>`. It
+/// To discard old operation history, use `gn op abandon ..<operation ID>`. It
 /// will abandon the specified operation and all its ancestors. The descendants
 /// will be reparented onto the root operation.
 ///
-/// To discard recent operations, use `garnet op restore <operation ID>` followed
-/// by `garnet op abandon <operation ID>..@-`.
+/// To discard recent operations, use `gn op restore <operation ID>` followed
+/// by `gn op abandon <operation ID>..@-`.
 ///
 /// Previous versions of a change (or predecessors) are also discarded if they
 /// become unreachable from the operation history. The abandoned operations,
 /// commits, and other unreachable objects can later be garbage collected by
-/// using `garnet util gc` command.
+/// using `gn util gc` command.
 #[derive(clap::Args, Clone, Debug)]
 pub struct OperationAbandonArgs {
     /// The operation or operation range to abandon
@@ -100,7 +100,7 @@ pub async fn cmd_op_abandon(
         ));
         if current_head_ops.len() == 1 {
             err.add_hint(
-                "Run `garnet undo` to revert the current operation, then use `garnet op abandon`",
+                "Run `gn undo` to revert the current operation, then use `gn op abandon`",
             );
         }
         return Err(err);

@@ -121,7 +121,7 @@ pub async fn cmd_bookmark_rename(
             )?;
             writeln!(
                 ui.hint_default(),
-                "To track the existing remote bookmark, run `garnet bookmark track \
+                "To track the existing remote bookmark, run `gn bookmark track \
                  {new_remote_bookmark}`.",
             )?;
             continue;
@@ -153,7 +153,7 @@ pub async fn cmd_bookmark_rename(
             )?;
             writeln!(
                 ui.hint_default(),
-                "Use `garnet bookmark track` to re-track if needed.",
+                "Use `gn bookmark track` to re-track if needed.",
             )?;
         }
     }
@@ -176,9 +176,9 @@ pub async fn cmd_bookmark_rename(
         )?;
         writeln!(
             ui.hint_default(),
-            "To rename the bookmark on the remote, you can `garnet git push --bookmark \
-             {old_bookmark}` first (to delete it on the remote), and then `garnet git push --bookmark \
-             {new_bookmark}`. `garnet git push --all --deleted` would also be sufficient.",
+            "To rename the bookmark on the remote, you can `gn git push --remote <URL> --bookmark \
+             {old_bookmark}` first (to delete it on the remote), and then `gn git push --remote <URL> --bookmark \
+             {new_bookmark}`. `gn git push --remote <URL> --all` would also be sufficient.",
             old_bookmark = old_bookmark.as_symbol(),
             new_bookmark = new_bookmark.as_symbol()
         )?;
@@ -199,7 +199,7 @@ pub async fn cmd_bookmark_rename(
             )?;
             writeln!(
                 ui.hint_default(),
-                "Run `garnet bookmark untrack {new_bookmark}` to disassociate them.",
+                "Run `gn bookmark untrack {new_bookmark}` to disassociate them.",
                 new_bookmark = new_bookmark.as_symbol()
             )?;
         }

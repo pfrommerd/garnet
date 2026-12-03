@@ -44,7 +44,7 @@ pub(crate) struct FileTrackArgs {
 
     /// Track paths even if they're ignored or too large
     ///
-    /// By default, `garnet file track` will not track files that are ignored by
+    /// By default, `gn file track` will not track files that are ignored by
     /// .gitignore or exceed the maximum file size. This flag overrides those
     /// restrictions, explicitly tracking the specified paths.
     #[arg(long)]

@@ -28,10 +28,10 @@ use crate::ui::Ui;
 /// A config file at that path may or may not exist.
 ///
 /// If `--repo` or `--workspace` is specified and the config file does not
-/// exist, garnet will generate a new config directory for this repo/workspace and
+/// exist, gn will generate a new config directory for this repo/workspace and
 /// print the path to the config file in that directory.
 ///
-/// See `garnet config edit` if you'd like to immediately edit a file.
+/// See `gn config edit` if you'd like to immediately edit a file.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ConfigPathArgs {
     #[command(flatten)]

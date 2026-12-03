@@ -29,33 +29,33 @@ use crate::ui::Ui;
 
 /// Show differences between the diffs of two revisions
 ///
-/// This is like running `garnet diff -r` on each change, then comparing those
+/// This is like running `gn diff -r` on each change, then comparing those
 /// results. It answers: "How do the modifications introduced by revision A
 /// differ from the modifications introduced by revision B?"
 ///
 /// For example, if two changes both add a feature but implement it
-/// differently, `garnet interdiff --from @- --to other` shows what one
+/// differently, `gn interdiff --from @- --to other` shows what one
 /// implementation adds or removes that the other doesn't.
 ///
 /// A common use of this command is to compare how a change has changed
 /// since the last push to a remote:
 ///
 /// ```sh
-/// $ garnet interdiff --from push-xyz@origin --to push-xyz
+/// $ gn interdiff --from push-xyz@origin --to push-xyz
 /// ```
 ///
-/// This command is different from `garnet diff --from A --to B`, which compares
+/// This command is different from `gn diff --from A --to B`, which compares
 /// file contents directly. `interdiff` compares what the changes do in terms of
 /// their patches, rather than their file contents. This makes a difference when
-/// the two revisions have different parents: `garnet diff --from A --to B` will
-/// include the changes between their parents while `garnet interdiff --from A --to
+/// the two revisions have different parents: `gn diff --from A --to B` will
+/// include the changes between their parents while `gn interdiff --from A --to
 /// B` will not.
 ///
 /// Technically, this works by rebasing `--from` onto `--to`'s parents and
 /// comparing the result to `--to`.
 ///
 /// To see the changes throughout the whole evolution of a change instead of
-/// between just two revisions, use `garnet evolog -p` instead.
+/// between just two revisions, use `gn evolog -p` instead.
 #[derive(clap::Args, Clone, Debug)]
 #[command(group(ArgGroup::new("to_diff").args(&["from", "to"]).multiple(true).required(true)))]
 #[command(mut_arg("ignore_all_space", |a| a.short('w')))]

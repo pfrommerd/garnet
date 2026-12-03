@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Template environment for `garnet op log`.
+//! Template environment for `gn op log`.
 
 use std::any::Any;
 use std::cmp::Ordering;
@@ -68,7 +68,7 @@ pub trait OperationTemplateEnvironment {
     fn current_op_id(&self) -> Option<&OperationId>;
 }
 
-/// Template environment for `garnet op log`.
+/// Template environment for `gn op log`.
 pub struct OperationTemplateLanguage {
     repo_loader: RepoLoader,
     current_op_id: Option<OperationId>,

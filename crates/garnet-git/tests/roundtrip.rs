@@ -1,5 +1,4 @@
-//! Round trips between a store and a real SHA-256 git repository created
-//! with the `git` binary.
+//! Native store round trips with real SHA-1 and SHA-256 Git repositories.
 
 #[path = "../../garnet-store/tests/common/mod.rs"]
 mod common;
@@ -22,7 +21,6 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::RefName;
-use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use pollster::block_on;
@@ -118,7 +116,7 @@ async fn fetch(
     url: &str,
 ) -> Result<(Arc<ReadonlyRepo>, sync::FetchStats), GitSyncError> {
     let mut tx = repo.start_transaction();
-    let stats = sync::fetch(bridge, tx.repo_mut(), origin(), url).await?;
+    let stats = sync::fetch(bridge, tx.repo_mut(), url).await?;
     if !tx.repo().has_changes() {
         return Ok((repo.clone(), stats));
     }
@@ -133,15 +131,11 @@ async fn push(
     selection: &PushSelection,
 ) -> Result<(Arc<ReadonlyRepo>, sync::PushStats), GitSyncError> {
     let mut tx = repo.start_transaction();
-    let stats = sync::push(bridge, tx.repo_mut(), origin(), url, selection)?;
+    let stats = sync::push(bridge, tx.repo_mut(), url, selection)?;
     if !tx.repo().has_changes() {
         return Ok((repo.clone(), stats));
     }
     Ok((tx.commit("push").await.unwrap(), stats))
-}
-
-fn origin() -> &'static RemoteName {
-    RemoteName::new("origin")
 }
 
 fn bookmark(repo: &ReadonlyRepo, name: &str) -> Option<CommitId> {
@@ -152,7 +146,7 @@ fn bookmark(repo: &ReadonlyRepo, name: &str) -> Option<CommitId> {
 }
 
 #[test]
-fn fetch_imports_commits_with_identical_ids() {
+fn fetch_imports_commits_with_native_ids() {
     block_on(async {
         let remote = GitRemote::new();
         std::os::unix::fs::symlink("a.txt", remote.work.join("link")).unwrap();
@@ -174,9 +168,9 @@ fn fetch_imports_commits_with_identical_ids() {
         assert_eq!(stats.commits, 2);
         assert_eq!(stats.updated_bookmarks, ["main"]);
 
-        // The commit id is git's id, with no mapping.
+        // Garnet addresses the native record, independently of Git.
         let main = bookmark(&repo, "main").unwrap();
-        assert_eq!(main.hex(), head);
+        assert_ne!(main.hex(), head);
         let commit = repo.store().get_commit_async(&main).await.unwrap();
         assert_eq!(commit.description(), "second\n");
         assert_eq!(commit.author().name, "Git User");
@@ -201,7 +195,53 @@ fn fetch_imports_commits_with_identical_ids() {
         let (repo, stats) = fetch(&bridge, &again, &remote.url()).await.unwrap();
         assert_eq!(stats.commits, 1);
         assert_eq!(stats.blobs, 1);
-        assert_eq!(bookmark(&repo, "main").unwrap().hex(), next);
+        assert_ne!(bookmark(&repo, "main").unwrap().hex(), next);
+        assert_ne!(bookmark(&repo, "main").unwrap(), main);
+    });
+}
+
+/// Full-history acceptance test. Use a ripgrep mirror for a small real repo;
+/// TMPDIR must have sufficient space for an independent file:// store.
+#[test]
+#[ignore = "requires a non-shallow local SHA-1 Git repository"]
+fn full_history_import() {
+    block_on(async {
+        let source = std::path::PathBuf::from(
+            std::env::var_os("GARNET_TEST_GIT_REPO").expect("set GARNET_TEST_GIT_REPO"),
+        );
+        assert_eq!(git(&source, &["rev-parse", "--show-object-format"]), "sha1");
+        assert_eq!(
+            git(&source, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+        let expected: usize = git(&source, &["rev-list", "--count", "--branches"])
+            .parse()
+            .unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let ws = attach(&common::file_url(store.path()), WorkspaceChoice::New).await;
+        let scratch = tempfile::tempdir().unwrap();
+        let bridge = bridge_for(&ws.repo, scratch.path());
+        let (repo, stats) = fetch(&bridge, &ws.repo, source.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stats.commits, expected);
+        let branch = git(&source, &["symbolic-ref", "--short", "HEAD"]);
+        let tip = bookmark(&repo, &branch).unwrap();
+        let commit = repo.store().get_commit_async(&tip).await.unwrap();
+        let file = std::env::var("GARNET_TEST_FILE").unwrap_or_else(|_| "README.md".into());
+        let contents = read_file(&repo, &commit.tree(), &file).await.unwrap();
+        assert_eq!(
+            contents.trim(),
+            git(&source, &["show", &format!("HEAD:{file}")])
+        );
+        let (_, again) = fetch(&bridge, &repo, source.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(again, Default::default());
+        eprintln!(
+            "Imported {} commits, {} trees, {} blobs",
+            stats.commits, stats.trees, stats.blobs
+        );
     });
 }
 
@@ -229,6 +269,71 @@ async fn commit_on(
 }
 
 #[test]
+fn sha1_headers_and_reverse_alias_survive_export() {
+    use garnet_store::aliases::CommitAliases;
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let git_repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let odb = git_repo.odb().unwrap();
+        let tree = odb.write(git2::ObjectType::Tree, b"").unwrap();
+        let mut raw = format!("tree {tree}\nauthor A <a@b> 123 -0000\ncommitter B <b@b> 124 +0130\nx-example one\ngpgsig test\n continuation\nx-example two\n\n").into_bytes();
+        raw.extend(b"non-UTF8: \xff\n");
+        let source = odb.write(git2::ObjectType::Commit, &raw).unwrap();
+        git_repo
+            .reference("refs/heads/main", source, false, "fixture")
+            .unwrap();
+        let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let cache = tempfile::tempdir().unwrap();
+        let bridge = bridge_for(&ws.repo, cache.path());
+        let (repo, _) = fetch(&bridge, &ws.repo, dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let id = bookmark(&repo, "main").unwrap();
+        let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+        let n = id.as_bytes().try_into().unwrap();
+        assert_eq!(
+            backend
+                .resolve("git", "sha1", &source.to_string())
+                .await
+                .unwrap(),
+            Some(n)
+        );
+        assert_eq!(backend.reverse("git", "sha1", &n).await.unwrap(), None);
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new("copy"), RefTarget::normal(id));
+        let repo = tx.commit("name a copy").await.unwrap();
+        push(
+            &bridge,
+            &repo,
+            dir.path().to_str().unwrap(),
+            &PushSelection::All,
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_repo.refname_to_id("refs/heads/copy").unwrap(), source);
+        assert_eq!(
+            backend.reverse("git", "sha1", &n).await.unwrap().unwrap(),
+            source.to_string()
+        );
+        let other = GitRemote::new();
+        push(
+            &bridge,
+            &repo,
+            &other.url(),
+            &PushSelection::Bookmarks(vec!["copy".into()]),
+        )
+        .await
+        .unwrap();
+        let fresh = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let cache = tempfile::tempdir().unwrap();
+        let bridge = bridge_for(&fresh.repo, cache.path());
+        let (restored, _) = fetch(&bridge, &fresh.repo, &other.url()).await.unwrap();
+        assert_eq!(bookmark(&restored, "copy").unwrap().as_bytes(), n);
+    });
+}
+
+#[test]
 fn push_then_restore_into_an_empty_store() {
     block_on(async {
         let remote = GitRemote::new();
@@ -241,7 +346,8 @@ fn push_then_restore_into_an_empty_store() {
         let bridge = bridge_for(&repo, scratch.path());
         let (repo, _) = fetch(&bridge, &repo, &remote.url()).await.unwrap();
 
-        let base_id = CommitId::try_from_hex(&base).unwrap();
+        let base_id = bookmark(&repo, "main").unwrap();
+        assert_ne!(base_id.hex(), base);
         let repo = commit_on(
             &repo,
             &base_id,
@@ -266,9 +372,9 @@ fn push_then_restore_into_an_empty_store() {
             .unwrap();
         assert_eq!(stats.updated_bookmarks, ["feature", "main"]);
 
-        // Plain git sees the same ids and accepts every object.
-        assert_eq!(git(&remote.bare, &["rev-parse", "main"]), main.hex());
-        assert_eq!(git(&remote.bare, &["rev-parse", "feature"]), feature.hex());
+        // Plain Git sees exported IDs and accepts every object.
+        assert_ne!(git(&remote.bare, &["rev-parse", "main"]), main.hex());
+        assert_ne!(git(&remote.bare, &["rev-parse", "feature"]), feature.hex());
         git(&remote.bare, &["fsck", "--strict", "--no-dangling"]);
         assert_eq!(git(&remote.bare, &["show", "main:b.txt"]), "from jj");
         let raw = git(&remote.bare, &["cat-file", "-p", "main"]);
@@ -314,7 +420,8 @@ fn push_is_rejected_when_the_remote_moved() {
 
         // Someone else pushes to the remote after our fetch.
         let theirs = remote.commit(&[("their.txt", "theirs\n")], "theirs");
-        let base_id = CommitId::try_from_hex(&base).unwrap();
+        let base_id = bookmark(&repo, "main").unwrap();
+        assert_ne!(base_id.hex(), base);
         let repo = commit_on(&repo, &base_id, &[("ours.txt", "ours\n")], "ours", "main").await;
 
         let selection = PushSelection::Bookmarks(vec!["main".to_owned()]);

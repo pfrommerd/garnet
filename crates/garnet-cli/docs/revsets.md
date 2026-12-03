@@ -5,8 +5,8 @@ Expressions in this language are called "revsets" (the idea comes from
 [Mercurial](https://www.mercurial-scm.org/repo/hg/help/revsets)). The language
 consists of symbols, operators, and functions.
 
-Most `garnet` commands accept a revset (or multiple). Many commands, such as
-`garnet edit <revset>` expect the revset to resolve to a single commit; it is an
+Most `gn` commands accept a revset (or multiple). Many commands, such as
+`gn edit <revset>` expect the revset to resolve to a single commit; it is an
 error to pass a revset that resolves to more than one commit (or zero commits)
 to such commands.
 
@@ -41,7 +41,7 @@ prefix or [a divergent change ID][divergent-change]. To refer to a
 Use [single or double quotes][string-literals] to prevent a symbol from being
 interpreted as an expression. For example, `"x-"` is the symbol `x-`, not the
 parents of symbol `x`. Taking shell quoting into account, you may need to use
-something like `garnet log -r '"x-"'`.
+something like `gn log -r '"x-"'`.
 
 [divergent-change]: glossary.md#divergent-change
 [change-offset]: glossary.md#change-offset
@@ -429,7 +429,7 @@ revsets (expressions) as arguments.
 * `files(expression)`: Commits modifying paths matching the given [fileset
   expression](filesets.md).
 
-  Paths are relative to the directory `garnet` was invoked from. A directory name
+  Paths are relative to the directory `gn` was invoked from. A directory name
   will match all files in that directory and its subdirectories.
 
   For example, `files(foo)` will match files `foo`, `foo/bar`, `foo/bar/baz`.
@@ -646,7 +646,7 @@ for a comprehensive list.
 
 * `builtin_log()`: Resolves to `present(@) |
   ancestors(immutable_heads().., 2) | trunk()`. It is used as the default value
-  for `revsets.log`, which is the set of revisions shown by `garnet log` if no
+  for `revsets.log`, which is the set of revisions shown by `gn log` if no
   revisions or paths are specified.
 
 * `builtin_immutable_heads()`: Resolves to `trunk() | tags() |
@@ -661,12 +661,12 @@ for a comprehensive list.
   required. The full set of immutable commits is `::immutable_heads()` (i.e.,
   `immutable()`). See [here](config.md#set-of-immutable-commits) for details.
 
-* `immutable()`: The set of commits that `garnet` treats as immutable. This is
+* `immutable()`: The set of commits that `gn` treats as immutable. This is
   equivalent to `::(immutable_heads() | root())`. It is not recommended to redefine
   this alias. Note that modifying this will *not* change whether a commit is immutable.
   To do that, edit `immutable_heads()`.
 
-* `mutable()`: The set of commits that `garnet` treats as mutable. This is
+* `mutable()`: The set of commits that `gn` treats as mutable. This is
   equivalent to `~immutable()`. It is not recommended to redefine this alias.
   Note that modifying this will *not* change whether a commit is immutable.
   To do that, edit `immutable_heads()`.
@@ -685,49 +685,49 @@ for a comprehensive list.
 Show the parent(s) of the working-copy commit (like `git log -1 HEAD`):
 
 ```shell
-garnet log -r @-
+gn log -r @-
 ```
 
 Show all ancestors of the working copy (like plain `git log`)
 
 ```shell
-garnet log -r ::@
+gn log -r ::@
 ```
 
 Show commits not on any remote bookmark:
 
 ```shell
-garnet log -r 'remote_bookmarks()..'
+gn log -r 'remote_bookmarks()..'
 ```
 
 Show commits not on `origin` (if you have other remotes like `fork`):
 
 ```shell
-garnet log -r 'remote_bookmarks(remote=origin)..'
+gn log -r 'remote_bookmarks(remote=origin)..'
 ```
 
 Show the initial commits in the repo (the ones Git calls "root commits"):
 
 ```shell
-garnet log -r 'root()+'
+gn log -r 'root()+'
 ```
 
 Show some important commits (like `git log --simplify-by-decoration`):
 
 ```shell
-garnet log -r 'tags() | bookmarks()'
+gn log -r 'tags() | bookmarks()'
 ```
 
 Show local commits leading up to the working copy, as well as descendants of
 those commits:
 
 ```shell
-garnet log -r '(remote_bookmarks()..@)::'
+gn log -r '(remote_bookmarks()..@)::'
 ```
 
 Show commits authored by "martinvonz" and containing the word "reset" in the
 description:
 
 ```shell
-garnet log -r 'author(*martinvonz*) & description(*reset*)'
+gn log -r 'author(*martinvonz*) & description(*reset*)'
 ```

@@ -30,6 +30,11 @@ use crate::client::DaemonOpStore;
 use crate::client::DaemonWorkingCopy;
 use crate::socket_path;
 
+/// The mount is serving requests but has no active workspace.
+#[derive(Debug, thiserror::Error)]
+#[error("no workspace selected.")]
+pub struct NoWorkspaceSelected;
+
 /// Returns the factory that loads workspaces by connecting to the daemon
 /// that mounted them.
 pub fn workspace_loader_factory() -> Box<dyn WorkspaceLoaderFactory> {
@@ -88,6 +93,9 @@ impl WorkspaceLoader for DaemonWorkspaceLoader {
         let load_err = |err: Box<dyn std::error::Error + Send + Sync>| {
             StoreLoadError::Backend(BackendLoadError::new(err))
         };
+        if self.conn.info().workspace_id.is_none() {
+            return Err(load_err(NoWorkspaceSelected.into()).into());
+        }
         let merge_options = user_settings
             .merge_options()
             .map_err(|err| load_err(err.into()))?;

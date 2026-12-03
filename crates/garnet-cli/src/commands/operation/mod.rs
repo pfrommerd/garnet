@@ -73,17 +73,17 @@ pub async fn cmd_operation(
     }
 }
 
-// pub for `garnet undo`
+// pub for `gn undo`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum RevertWhatToRestore {
-    /// The garnet repo state and local bookmarks
+    /// The gn repo state and local bookmarks
     Repo,
     /// The remote-tracking bookmarks. Do not restore these if you'd like to
     /// push after the undo
     RemoteTracking,
 }
 
-// pub for `garnet undo`
+// pub for `gn undo`
 pub(crate) const DEFAULT_REVERT_WHAT: [RevertWhatToRestore; 2] = [
     RevertWhatToRestore::Repo,
     RevertWhatToRestore::RemoteTracking,

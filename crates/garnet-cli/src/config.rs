@@ -281,17 +281,17 @@ fn create_dir_all(path: &Path) -> std::io::Result<()> {
 struct UnresolvedConfigEnv {
     user_config_dir: Option<PathBuf>,
     home_dir: Option<PathBuf>,
-    jj_config: Option<String>,
+    gn_config: Option<String>,
     system_config_dir: Option<PathBuf>,
 }
 
 impl UnresolvedConfigEnv {
     fn root_config_dir(&self) -> Option<PathBuf> {
-        self.user_config_dir.as_deref().map(|c| c.join("jj"))
+        self.user_config_dir.as_deref().map(|c| c.join("gn"))
     }
 
     fn resolve_user(self) -> Vec<ConfigPath> {
-        if let Some(paths) = self.jj_config {
+        if let Some(paths) = self.gn_config {
             return split_paths(&paths)
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(ConfigPath::new)
@@ -300,16 +300,16 @@ impl UnresolvedConfigEnv {
 
         let mut paths = vec![];
         let home_config_path = self.home_dir.map(|mut home_dir| {
-            home_dir.push(".jjconfig.toml");
+            home_dir.push(".gnconfig.toml");
             ConfigPath::new(home_dir)
         });
         let platform_config_path = self.user_config_dir.clone().map(|mut config_dir| {
-            config_dir.push("jj");
+            config_dir.push("gn");
             config_dir.push("config.toml");
             ConfigPath::new(config_dir)
         });
         let platform_config_dir = self.user_config_dir.map(|mut config_dir| {
-            config_dir.push("jj");
+            config_dir.push("gn");
             config_dir.push("conf.d");
             ConfigPath::new(config_dir)
         });
@@ -321,7 +321,7 @@ impl UnresolvedConfigEnv {
         }
 
         // This should be the default config created if there's
-        // no user config and `garnet config edit` is executed.
+        // no user config and `gn config edit` is executed.
         if let Some(path) = platform_config_path {
             paths.push(path);
         }
@@ -337,9 +337,9 @@ impl UnresolvedConfigEnv {
 
     fn resolve_system(&self) -> Vec<ConfigPath> {
         if let Some(path) = self.system_config_dir.as_ref()
-            && self.jj_config.is_none()
+            && self.gn_config.is_none()
         {
-            [path.join("jj/config.toml"), path.join("jj/conf.d")]
+            [path.join("gn/config.toml"), path.join("gn/conf.d")]
                 .into_iter()
                 .map(ConfigPath::new)
                 .collect()
@@ -387,7 +387,7 @@ impl ConfigEnv {
         let env = UnresolvedConfigEnv {
             user_config_dir,
             home_dir: home_dir.clone(),
-            jj_config: env::var("JJ_CONFIG").ok(),
+            gn_config: env::var("GN_CONFIG").ok(),
             system_config_dir,
         };
         let environment = env::vars_os()
@@ -697,7 +697,7 @@ impl ConfigEnv {
         let matches_path = |p: &Path| p == path || Some(p) == canonical_path.as_deref();
 
         // 1. Check if it matches an already loaded layer (user, system, repo,
-        //    workspace, --config-file, JJ_CONFIG, etc.)
+        //    workspace, --config-file, GN_CONFIG, etc.)
         for layer in config.as_ref().layers() {
             if let Some(layer_path) = layer.path.as_ref()
                 && matches_path(layer_path)
@@ -727,8 +727,8 @@ impl ConfigEnv {
             return Ok(ConfigFile::load_or_empty(ConfigSource::Workspace, path)?);
         }
 
-        // 4. Check user config paths (e.g. ~/.config/jj/config.toml,
-        //    ~/.jjconfig.toml, or files in conf.d)
+        // 4. Check user config paths (e.g. ~/.config/gn/config.toml,
+        //    ~/.gnconfig.toml, or files in conf.d)
         for user_path in self.user_config_paths() {
             if matches_path(user_path) || is_file_in_config_dir(path, user_path) {
                 if let Some(parent) = path.parent() {
@@ -739,11 +739,11 @@ impl ConfigEnv {
         }
 
         Err(user_error(format!(
-            "Configuration file '{}' is not a valid garnet configuration file location",
+            "Configuration file '{}' is not a valid gn configuration file location",
             path.display()
         ))
         .hinted(
-            "Valid config locations include user configs (`~/.config/jj/config.toml` or \
+            "Valid config locations include user configs (`~/.config/gn/config.toml` or \
              `conf.d/*.toml`), repo/workspace configs, or files loaded with the global flag \
              `--config-file <PATH>`.",
         ))
@@ -760,7 +760,19 @@ impl ConfigEnv {
             hostname: self.hostname.as_deref().unwrap_or(""),
             environment: &self.environment,
         };
-        jj_lib::config::resolve(config.as_ref(), &context)
+        let mut resolved = jj_lib::config::resolve(config.as_ref(), &context)?;
+        // Other backends have their own key selection (e.g. GPG uses user.email).
+        if matches!(
+            resolved.get::<String>("signing.backend").as_deref(),
+            Ok("ssh")
+        ) {
+            let mut defaults = ConfigLayer::empty(ConfigSource::Default);
+            defaults
+                .set_value("signing.key", "~/.ssh/id_ed25519.pub")
+                .unwrap();
+            resolved.add_layer(defaults);
+        }
+        Ok(resolved)
     }
 }
 
@@ -1801,12 +1813,12 @@ mod tests {
 
     fn config_path_home_existing() -> TestCase {
         TestCase {
-            files: &["home/.jjconfig.toml"],
+            files: &["home/.gnconfig.toml"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 ..Default::default()
             },
-            wants: vec![Want::existing("home/.jjconfig.toml")],
+            wants: vec![Want::existing("home/.gnconfig.toml")],
         }
     }
 
@@ -1817,34 +1829,34 @@ mod tests {
                 home_dir: Some("home".into()),
                 ..Default::default()
             },
-            wants: vec![Want::new("home/.jjconfig.toml")],
+            wants: vec![Want::new("home/.gnconfig.toml")],
         }
     }
 
     fn config_path_home_existing_platform_new() -> TestCase {
         TestCase {
-            files: &["home/.jjconfig.toml"],
+            files: &["home/.gnconfig.toml"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
             wants: vec![
-                Want::existing("home/.jjconfig.toml"),
-                Want::new("config/jj/config.toml"),
+                Want::existing("home/.gnconfig.toml"),
+                Want::new("config/gn/config.toml"),
             ],
         }
     }
 
     fn config_path_platform_existing() -> TestCase {
         TestCase {
-            files: &["config/jj/config.toml"],
+            files: &["config/gn/config.toml"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
-            wants: vec![Want::existing("config/jj/config.toml")],
+            wants: vec![Want::existing("config/gn/config.toml")],
         }
     }
 
@@ -1855,7 +1867,7 @@ mod tests {
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
-            wants: vec![Want::new("config/jj/config.toml")],
+            wants: vec![Want::new("config/gn/config.toml")],
         }
     }
 
@@ -1867,37 +1879,37 @@ mod tests {
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
-            wants: vec![Want::new("config/jj/config.toml")],
+            wants: vec![Want::new("config/gn/config.toml")],
         }
     }
 
-    fn config_path_jj_config_existing() -> TestCase {
+    fn config_path_gn_config_existing() -> TestCase {
         TestCase {
             files: &["custom.toml"],
             env: UnresolvedConfigEnv {
-                jj_config: Some("custom.toml".into()),
+                gn_config: Some("custom.toml".into()),
                 ..Default::default()
             },
             wants: vec![Want::existing("custom.toml")],
         }
     }
 
-    fn config_path_jj_config_new() -> TestCase {
+    fn config_path_gn_config_new() -> TestCase {
         TestCase {
             files: &[],
             env: UnresolvedConfigEnv {
-                jj_config: Some("custom.toml".into()),
+                gn_config: Some("custom.toml".into()),
                 ..Default::default()
             },
             wants: vec![Want::new("custom.toml")],
         }
     }
 
-    fn config_path_jj_config_existing_multiple() -> TestCase {
+    fn config_path_gn_config_existing_multiple() -> TestCase {
         TestCase {
             files: &["custom1.toml", "custom2.toml"],
             env: UnresolvedConfigEnv {
-                jj_config: Some(
+                gn_config: Some(
                     join_paths(["custom1.toml", "custom2.toml"])
                         .unwrap()
                         .into_string()
@@ -1912,11 +1924,11 @@ mod tests {
         }
     }
 
-    fn config_path_jj_config_new_multiple() -> TestCase {
+    fn config_path_gn_config_new_multiple() -> TestCase {
         TestCase {
             files: &["custom1.toml"],
             env: UnresolvedConfigEnv {
-                jj_config: Some(
+                gn_config: Some(
                     join_paths(["custom1.toml", "custom2.toml"])
                         .unwrap()
                         .into_string()
@@ -1928,11 +1940,11 @@ mod tests {
         }
     }
 
-    fn config_path_jj_config_empty_paths_filtered() -> TestCase {
+    fn config_path_gn_config_empty_paths_filtered() -> TestCase {
         TestCase {
             files: &["custom1.toml"],
             env: UnresolvedConfigEnv {
-                jj_config: Some(
+                gn_config: Some(
                     join_paths(["custom1.toml", "", "custom2.toml"])
                         .unwrap()
                         .into_string()
@@ -1944,11 +1956,11 @@ mod tests {
         }
     }
 
-    fn config_path_jj_config_empty() -> TestCase {
+    fn config_path_gn_config_empty() -> TestCase {
         TestCase {
             files: &[],
             env: UnresolvedConfigEnv {
-                jj_config: Some("".to_owned()),
+                gn_config: Some("".to_owned()),
                 ..Default::default()
             },
             wants: vec![],
@@ -1957,57 +1969,57 @@ mod tests {
 
     fn config_path_config_pick_platform() -> TestCase {
         TestCase {
-            files: &["config/jj/config.toml"],
+            files: &["config/gn/config.toml"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
-            wants: vec![Want::existing("config/jj/config.toml")],
+            wants: vec![Want::existing("config/gn/config.toml")],
         }
     }
 
     fn config_path_config_pick_home() -> TestCase {
         TestCase {
-            files: &["home/.jjconfig.toml"],
+            files: &["home/.gnconfig.toml"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
             wants: vec![
-                Want::existing("home/.jjconfig.toml"),
-                Want::new("config/jj/config.toml"),
+                Want::existing("home/.gnconfig.toml"),
+                Want::new("config/gn/config.toml"),
             ],
         }
     }
 
     fn config_path_platform_new_conf_dir_existing() -> TestCase {
         TestCase {
-            files: &["config/jj/conf.d/_"],
+            files: &["config/gn/conf.d/_"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
             wants: vec![
-                Want::new("config/jj/config.toml"),
-                Want::existing("config/jj/conf.d"),
+                Want::new("config/gn/config.toml"),
+                Want::existing("config/gn/conf.d"),
             ],
         }
     }
 
     fn config_path_platform_existing_conf_dir_existing() -> TestCase {
         TestCase {
-            files: &["config/jj/config.toml", "config/jj/conf.d/_"],
+            files: &["config/gn/config.toml", "config/gn/conf.d/_"],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
                 user_config_dir: Some("config".into()),
                 ..Default::default()
             },
             wants: vec![
-                Want::existing("config/jj/config.toml"),
-                Want::existing("config/jj/conf.d"),
+                Want::existing("config/gn/config.toml"),
+                Want::existing("config/gn/conf.d"),
             ],
         }
     }
@@ -2015,9 +2027,9 @@ mod tests {
     fn config_path_all_existing() -> TestCase {
         TestCase {
             files: &[
-                "config/jj/conf.d/_",
-                "config/jj/config.toml",
-                "home/.jjconfig.toml",
+                "config/gn/conf.d/_",
+                "config/gn/config.toml",
+                "home/.gnconfig.toml",
             ],
             env: UnresolvedConfigEnv {
                 home_dir: Some("home".into()),
@@ -2026,9 +2038,9 @@ mod tests {
             },
             // Precedence order is important
             wants: vec![
-                Want::existing("home/.jjconfig.toml"),
-                Want::existing("config/jj/config.toml"),
-                Want::existing("config/jj/conf.d"),
+                Want::existing("home/.gnconfig.toml"),
+                Want::existing("config/gn/config.toml"),
+                Want::existing("config/gn/conf.d"),
             ],
         }
     }
@@ -2047,12 +2059,12 @@ mod tests {
     #[test_case(config_path_platform_existing())]
     #[test_case(config_path_platform_new())]
     #[test_case(config_path_new_prefer_platform())]
-    #[test_case(config_path_jj_config_existing())]
-    #[test_case(config_path_jj_config_new())]
-    #[test_case(config_path_jj_config_existing_multiple())]
-    #[test_case(config_path_jj_config_new_multiple())]
-    #[test_case(config_path_jj_config_empty_paths_filtered())]
-    #[test_case(config_path_jj_config_empty())]
+    #[test_case(config_path_gn_config_existing())]
+    #[test_case(config_path_gn_config_new())]
+    #[test_case(config_path_gn_config_existing_multiple())]
+    #[test_case(config_path_gn_config_new_multiple())]
+    #[test_case(config_path_gn_config_empty_paths_filtered())]
+    #[test_case(config_path_gn_config_empty())]
     #[test_case(config_path_config_pick_platform())]
     #[test_case(config_path_config_pick_home())]
     #[test_case(config_path_platform_new_conf_dir_existing())]
@@ -2084,7 +2096,7 @@ mod tests {
 
     fn system_config_path_none() -> TestCase {
         TestCase {
-            files: &["etc/jj/config.toml", "system/jj/conf.d/_"],
+            files: &["etc/gn/config.toml", "system/gn/conf.d/_"],
             env: Default::default(),
             wants: vec![],
         }
@@ -2092,23 +2104,23 @@ mod tests {
 
     fn system_config_path_existing() -> TestCase {
         TestCase {
-            files: &["system/jj/config.toml", "system/jj/conf.d/_"],
+            files: &["system/gn/config.toml", "system/gn/conf.d/_"],
             env: UnresolvedConfigEnv {
                 system_config_dir: Some("system".into()),
                 ..Default::default()
             },
             wants: vec![
-                Want::existing("system/jj/config.toml"),
-                Want::existing("system/jj/conf.d"),
+                Want::existing("system/gn/config.toml"),
+                Want::existing("system/gn/conf.d"),
             ],
         }
     }
 
-    fn system_config_path_jj_config() -> TestCase {
+    fn system_config_path_gn_config() -> TestCase {
         TestCase {
-            files: &["system/jj/config.toml"],
+            files: &["system/gn/config.toml"],
             env: UnresolvedConfigEnv {
-                jj_config: Some("custom.toml".into()),
+                gn_config: Some("custom.toml".into()),
                 system_config_dir: Some("system".into()),
                 ..Default::default()
             },
@@ -2118,7 +2130,7 @@ mod tests {
 
     #[test_case(system_config_path_none())]
     #[test_case(system_config_path_existing())]
-    #[test_case(system_config_path_jj_config())]
+    #[test_case(system_config_path_gn_config())]
     fn test_system_config_path(case: TestCase) {
         let tmp = setup_config_fs(case.files);
         let env = resolve_config_env(&case.env, tmp.path());
@@ -2163,7 +2175,7 @@ mod tests {
         let env = UnresolvedConfigEnv {
             user_config_dir: env.user_config_dir.as_ref().map(|p| root.join(p)),
             home_dir: home_dir.clone(),
-            jj_config: env.jj_config.as_ref().map(|p| {
+            gn_config: env.gn_config.as_ref().map(|p| {
                 join_paths(split_paths(p).map(|p| {
                     if p.as_os_str().is_empty() {
                         return p;

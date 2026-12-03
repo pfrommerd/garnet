@@ -28,20 +28,20 @@ use crate::ui::Ui;
 /// Undo the last operation
 ///
 /// If used once after a normal (non-`undo`) operation, this will undo that last
-/// operation by restoring its parent. If `garnet undo` is used repeatedly, it will
+/// operation by restoring its parent. If `gn undo` is used repeatedly, it will
 /// restore increasingly older operations, going further back into the past.
 ///
-/// There is also a complementary `garnet redo` command that would instead move in
-/// the direction of the future after one or more `garnet undo`s.
+/// There is also a complementary `gn redo` command that would instead move in
+/// the direction of the future after one or more `gn undo`s.
 ///
-/// Use `garnet op log` to visualize the log of past operations, including a
-/// detailed description of any past undo/redo operations. See also `garnet op
+/// Use `gn op log` to visualize the log of past operations, including a
+/// detailed description of any past undo/redo operations. See also `gn op
 /// restore` to explicitly restore an older operation by its id (available in
 /// the operation log).
 ///
-/// By default, `garnet undo` refuses to undo an operation that was performed in
+/// By default, `gn undo` refuses to undo an operation that was performed in
 /// another workspace, since that is usually not what you meant to undo. Pass
-/// `--allow-cross-workspace` to undo it anyway, or use `garnet op revert` to revert
+/// `--allow-cross-workspace` to undo it anyway, or use `gn op revert` to revert
 /// a specific operation.
 #[derive(clap::Args, Clone, Debug)]
 pub struct UndoArgs {
@@ -125,7 +125,7 @@ pub async fn cmd_undo(
             op_workspace_name.as_symbol()
         ))
         .hinted(
-            "Use `--allow-cross-workspace` to undo it anyway, or use `garnet op revert` to revert a \
+            "Use `--allow-cross-workspace` to undo it anyway, or use `gn op revert` to revert a \
              specific operation",
         ));
     }
@@ -141,7 +141,7 @@ pub async fn cmd_undo(
         )?;
         writeln!(
             ui.hint_default(),
-            "Run `garnet workspace forget`, then mount the workspace again."
+            "Run `gn workspace forget`, then mount the workspace again."
         )?;
     }
 
@@ -150,15 +150,15 @@ pub async fn cmd_undo(
         Ok(None) => return Err(user_error("Cannot undo root operation")),
         Err(_) => {
             return Err(user_error("Cannot undo a merge operation")
-                .hinted("Consider using `garnet op restore` instead"));
+                .hinted("Consider using `gn op restore` instead"));
         }
     };
 
     // Avoid the creation of a linked list by restoring to the original
     // operation directly, if we're about to restore an undo-operation. If we
-    // didn't do this, repeated calls of `garnet new ; garnet undo` would create an
+    // didn't do this, repeated calls of `gn new ; gn undo` would create an
     // ever-growing linked list of undo-operations that restore each other.
-    // Calling `garnet undo` one more time would have to restore to the operation
+    // Calling `gn undo` one more time would have to restore to the operation
     // at the very beginning of the linked list, which would require walking the
     // entire thing unnecessarily.
     if let Some(target_op_parent_hex) = target_op_parent

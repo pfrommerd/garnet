@@ -27,8 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use garnet_api::wire::DaemonInfo;
+use garnet_repo::{CreateMode, WorkspaceProvider};
 use garnet_store::local;
-use garnet_store::repository::ObjectStoreRepository;
+use garnet_store::workspaces::SecondaryWorkspaceStores;
 use jj_lib::settings::UserSettings;
 use sha2::Digest as _;
 use tokio::net::UnixListener;
@@ -50,7 +51,9 @@ const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
 pub struct DaemonConfig {
     /// Store location, e.g. `s3://bucket/repo` or `file:///path/to/store`.
     pub store_url: String,
-    /// A workspace name or full ID; `None` creates a new workspace.
+    /// Backing URL for local/ workspace metadata. None uses daemon-private memory.
+    pub local_store_url: Option<String>,
+    /// A workspace selector; `None` leaves the mount empty until create or switch.
     pub workspace_id: Option<String>,
     /// The directory the workspace appears in.
     pub mount_point: PathBuf,
@@ -157,11 +160,17 @@ impl RunningDaemon {
         mount_filesystem: bool,
     ) -> Result<Self, DaemonError> {
         let settings = &settings::daemon_settings(settings)?;
-        let workspace_id = config
-            .workspace_id
-            .clone()
-            .unwrap_or_else(local::new_workspace_id);
-        local::validate_workspace_id(&workspace_id)?;
+        let workspace_id = match &config.workspace_id {
+            Some(id) => {
+                local::validate_workspace_id(id.strip_prefix("local/").unwrap_or(id))?;
+                id.replace('/', ".")
+            }
+            None => {
+                let digest =
+                    sha2::Sha256::digest(config.mount_point.as_os_str().as_encoded_bytes());
+                format!("mount.{}", garnet_store::gitfmt::hex(&digest[..8]))
+            }
+        };
         let state_dir = match &config.state_dir {
             Some(dir) => dir.clone(),
             None => default_state_dir(&config.store_url, &workspace_id)?,
@@ -173,21 +182,34 @@ impl RunningDaemon {
                 .map_err(io_at(&state_dir))?
                 .join(state_dir)
         };
-        let repository = Arc::new(
-            ObjectStoreRepository::from_url(&config.store_url, &root.join("repo"))
-                .map_err(DaemonError::Open)?
-                .with_local_forks(root.join("offline")),
-        );
-        let workspace = repository
-            .ensure_workspace(config.workspace_id.as_deref())
+        let secondary = SecondaryWorkspaceStores::new(config.local_store_url.as_deref())
+            .map_err(DaemonError::Open)?;
+        let workspaces = attachment::open_routed(&config.store_url, &root.join("repo"), &secondary)
+            .map_err(DaemonError::Open)?;
+        let workspace = if let Some(selector) = config.workspace_id.as_deref() {
+            let info = async {
+                if let Ok(id) = selector.parse() {
+                    return workspaces.require_workspace(id).await;
+                }
+                let entries = workspaces.list_workspaces().await?;
+                if let Some(id) = garnet_repo::match_workspace(&entries, selector)? {
+                    return workspaces.require_workspace(id).await;
+                }
+                let bases = workspaces.repository.trunk().get_op_heads().await?;
+                workspaces
+                    .create_workspace(selector, &bases, CreateMode::OpenOrCreate)
+                    .await
+            }
             .await
             .map_err(DaemonError::Open)?;
+            Some(info)
+        } else {
+            None
+        };
         let prepared = attachment::prepare(
             settings,
             &config.mount_point,
-            &root.join("repo"),
-            &config.store_url,
-            repository.clone(),
+            workspaces.clone(),
             workspace,
             false,
             None,
@@ -197,9 +219,9 @@ impl RunningDaemon {
         let info = prepared.info.clone();
         let filesystem = Arc::new(garnet_fuse::Filesystem::new(
             prepared.tree.clone(),
-            prepared.raw.clone(),
+            prepared.workspaces.repository.clone(),
             root.join("scratch"),
-            false,
+            prepared.info.detached,
         ));
 
         let socket_path = garnet_api::socket_path(&config.mount_point);
@@ -249,7 +271,8 @@ impl RunningDaemon {
             settings.clone(),
             root,
             config.mount_point,
-            repository,
+            workspaces,
+            secondary,
         );
         attachment.follow(&shared, subscription);
         // `fsync` on a file in the mount waits for a snapshot.

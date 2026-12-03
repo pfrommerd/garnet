@@ -131,7 +131,7 @@ pub struct MergeToolPartialResolutionError {
 pub enum MergeToolConfigError {
     #[error(transparent)]
     Config(#[from] ConfigGetError),
-    #[error("The tool `{tool_name}` cannot be used as a merge tool with `garnet resolve`")]
+    #[error("The tool `{tool_name}` cannot be used as a merge tool with `gn resolve`")]
     MergeArgsNotConfigured { tool_name: String },
     #[error(
         "The diff editor `{tool_name}` is not supported: only `:builtin` is available, because \
@@ -197,7 +197,7 @@ fn editor_args_from_settings(
         let default_editor = BUILTIN_EDITOR_NAME;
         writeln!(
             ui.hint_default(),
-            "Using default editor '{default_editor}'; run `garnet config set --user {key} :builtin` \
+            "Using default editor '{default_editor}'; run `gn config set --user {key} :builtin` \
              to disable this message."
         )
         .ok();

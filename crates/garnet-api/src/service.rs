@@ -58,13 +58,18 @@ pub trait Daemon {
     async fn update_op_heads(old_ids: Vec<Id>, new_id: Id) -> ApiResult<()>;
 
     /// Management requests operate on the mount, not on jj's working copy.
-    async fn list_workspaces() -> ApiResult<Vec<garnet_repo::WorkspaceInfo>>;
+    async fn list_workspaces(store: Option<String>) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>>;
     async fn switch_workspace(
-        id: String,
+        id: garnet_repo::WorkspaceId,
         store: Option<String>,
         revision: Option<String>,
-    ) -> ApiResult<()>;
-    async fn fork_local(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
+    ) -> ApiResult<garnet_repo::WorkspaceInfo>;
+    async fn fork_workspace(
+        name: String,
+        from: garnet_repo::WorkspaceId,
+    ) -> ApiResult<garnet_repo::WorkspaceInfo>;
+    async fn create_workspace(name: String) -> ApiResult<()>;
+    async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
 
     // Working copy. Everything but `wc_state` and `wc_lock` requires the
     // lock, which belongs to the connection and is released when the

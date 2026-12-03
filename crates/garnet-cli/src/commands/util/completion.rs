@@ -26,18 +26,18 @@ use crate::ui::Ui;
 
 Apply it by running one of these:
 
-- Bash: `source <(garnet util completion bash)`
-- Fish: `garnet util completion fish | source`
+- Bash: `source <(gn util completion bash)`
+- Fish: `gn util completion fish | source`
 - Nushell:
      ```nu
-     garnet util completion nushell | save -f "completions-garnet.nu"
-     use "completions-garnet.nu" *  # Or `source "completions-garnet.nu"`
+     gn util completion nushell | save -f "completions-gn.nu"
+     use "completions-gn.nu" *  # Or `source "completions-gn.nu"`
      ```
 - Zsh:
      ```shell
      autoload -U compinit
      compinit
-     source <(garnet util completion zsh)
+     source <(gn util completion zsh)
      ```
 
 See the docs on [command-line completion] for more details.
@@ -81,7 +81,7 @@ impl ShellCompletion {
 
         let mut buf = Vec::new();
 
-        let bin_name = "garnet";
+        let bin_name = "gn";
 
         match self {
             Self::Bash => generate(Shell::Bash, cmd, bin_name, &mut buf),

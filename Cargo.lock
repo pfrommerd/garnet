@@ -1868,17 +1868,16 @@ dependencies = [
 name = "garnet-git"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "futures",
  "garnet-store",
  "git2",
  "jj-lib",
- "libc",
- "libgit2-sys",
  "pollster",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1898,6 +1897,7 @@ name = "garnet-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bincode",
  "bytes",
  "futures",
  "garnet-repo",

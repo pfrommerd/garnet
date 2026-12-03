@@ -6,8 +6,12 @@ use std::sync::{Arc, RwLock, Weak};
 
 use futures::StreamExt as _;
 use garnet_api::wire::{ApiError, ApiResult, DaemonInfo, Id};
-use garnet_repo::{HeadSubscription, Repository as _, WorkspaceHandle, WorkspaceInfo};
-use garnet_store::repository::{ObjectStoreRepository, WorkspaceLocation};
+use garnet_repo::{
+    CreateMode, HeadSubscription, WorkspaceHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
+    WorkspaceRouter,
+};
+use garnet_store::repository::ObjectStoreRepository;
+use garnet_store::workspaces::SecondaryWorkspaceStores;
 use jj_lib::backend::CommitId;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
@@ -22,11 +26,24 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::server::Shared;
 use crate::working_copy::WorkingCopy;
 
+pub(crate) type Workspaces = WorkspaceRouter<ObjectStoreRepository>;
+pub(crate) fn open_routed(
+    url: &str,
+    state: &Path,
+    secondary: &SecondaryWorkspaceStores,
+) -> garnet_repo::Result<Arc<Workspaces>> {
+    let repo = Arc::new(ObjectStoreRepository::from_url(url, state)?);
+    Ok(Arc::new(WorkspaceRouter::new(
+        repo,
+        secondary.for_repository(url, state)?,
+    )))
+}
+
 const INTERNAL: u64 = u64::MAX;
 const FOLLOW: u64 = u64::MAX - 1;
 
 pub(crate) struct Prepared {
-    pub raw: Arc<dyn garnet_repo::RawBackend>,
+    pub workspaces: Arc<Workspaces>,
     pub info: DaemonInfo,
     pub loader: RepoLoader,
     pub heads: WorkspaceHandle,
@@ -38,38 +55,46 @@ pub(crate) struct Prepared {
 pub(crate) async fn prepare(
     settings: &UserSettings,
     mount: &Path,
-    state: &Path,
-    url: &str,
-    repository: Arc<ObjectStoreRepository>,
-    info: WorkspaceInfo,
+    workspaces: Arc<Workspaces>,
+    info: Option<WorkspaceInfo>,
     existing_only: bool,
     revision: Option<String>,
 ) -> garnet_repo::Result<Prepared> {
-    let state = state.canonicalize()?;
-    let heads = repository.open_workspace(&info.id).await?;
-    let subscription = if revision.is_none() {
+    let repository = &workspaces.repository;
+    let state = repository.state_dir().canonicalize()?;
+    let heads = match &info {
+        Some(info) => workspaces.open_workspace(&info.id).await?,
+        None => repository.trunk(),
+    };
+    let subscription = if info.is_some() && revision.is_none() {
         heads.subscribe().await?
     } else {
         None
     };
-    if revision.is_none() && subscription.is_none() {
+    if info.is_some() && revision.is_none() && subscription.is_none() {
         tracing::warn!(
             workspace = %heads.id(),
             "head notifications unavailable; this mount will not follow changes from other mounts"
         );
     }
-    let raw = repository.clone();
     let loader = garnet_repo::repo_loader(
         settings,
-        repository,
+        repository.clone(),
         heads.clone(),
         Some((WorkspaceName::DEFAULT, mount)),
     )?;
     let loader_for_task = loader.clone();
-    let workspace_name = info.name.clone();
-    let detached = revision.is_some();
+    let workspace_name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+    let unattached = info.is_none();
+    let detached = unattached || revision.is_some();
     let (tree, operation) = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
+            if unattached {
+                return Ok((
+                    loader_for_task.store().root_commit().tree(),
+                    loader_for_task.op_store().root_operation_id().clone(),
+                ));
+            }
             let mut repo = if detached || existing_only {
                 let ids = loader_for_task.op_heads_store().get_op_heads().await?;
                 let op_store = loader_for_task.op_store();
@@ -139,9 +164,9 @@ pub(crate) async fn prepare(
     let info = DaemonInfo {
         protocol_version: garnet_api::PROTOCOL_VERSION,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-        workspace_id: *heads.id(),
-        workspace_name: info.name,
-        store_url: url.to_owned(),
+        workspace_id: info.as_ref().map(|i| i.id),
+        workspace_name: info.map(|i| i.name).unwrap_or_default(),
+        store_url: repository.live_url().to_owned(),
         state_dir: state,
         detached,
         commit_id_length: backend.commit_id_length(),
@@ -153,7 +178,7 @@ pub(crate) async fn prepare(
         concurrency: backend.concurrency(),
     };
     Ok(Prepared {
-        raw,
+        workspaces,
         info,
         loader,
         heads,
@@ -174,8 +199,8 @@ pub(crate) struct MountState {
     settings: UserSettings,
     root: PathBuf,
     mount: PathBuf,
-    live_url: String,
-    repository: Arc<ObjectStoreRepository>,
+    workspaces: Arc<Workspaces>,
+    secondary: SecondaryWorkspaceStores,
 }
 
 impl MountState {
@@ -184,11 +209,12 @@ impl MountState {
         settings: UserSettings,
         root: PathBuf,
         mount: PathBuf,
-        repository: Arc<ObjectStoreRepository>,
+        workspaces: Arc<Workspaces>,
+        secondary: SecondaryWorkspaceStores,
     ) -> Arc<Self> {
         Arc::new(Self {
-            live_url: shared.info.store_url.clone(),
-            repository,
+            workspaces,
+            secondary,
             active: RwLock::new(shared),
             serial: Mutex::new(()),
             snapshots: Mutex::new(()),
@@ -256,68 +282,52 @@ impl MountState {
             .join(garnet_store::gitfmt::hex(&digest))
     }
 
+    fn selected_store(&self, old: &Shared, store: Option<String>) -> ApiResult<Arc<Workspaces>> {
+        Ok(match store {
+            Some(url) if url == self.workspaces.repository.live_url() => self.workspaces.clone(),
+            Some(url) => {
+                open_routed(&url, &self.state_path(&url), &self.secondary).map_err(other)?
+            }
+            None => old.workspaces.clone(),
+        })
+    }
+
     pub async fn switch(
         self: &Arc<Self>,
         old: &Arc<Shared>,
-        workspace: String,
+        workspace: WorkspaceId,
         store: Option<String>,
         revision: Option<String>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<WorkspaceInfo> {
         let _serial = self.serial.lock().await;
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
         }
-        let (url, state, repository, info) = if let Some(url) = store {
-            let state = self.state_path(&url);
-            let repository =
-                Arc::new(ObjectStoreRepository::from_url(&url, &state).map_err(other)?);
-            let info = repository
-                .locate_workspace(&workspace)
-                .await
-                .map_err(other)?
-                .info()
-                .clone();
-            (url, state, repository, info)
-        } else {
-            match self
-                .repository
-                .locate_workspace(&workspace)
-                .await
-                .map_err(other)?
-            {
-                WorkspaceLocation::Live(info) => (
-                    self.live_url.clone(),
-                    self.root.join("repo"),
-                    self.repository.clone(),
-                    info,
-                ),
-                WorkspaceLocation::Local { info, objects } => {
-                    if !info.reachable {
-                        return Err(ApiError::Other(format!(
-                            "Local fork {} is not reachable",
-                            info.id
-                        )));
-                    }
-                    let url = url::Url::from_directory_path(&objects)
-                        .map_err(|_| ApiError::Other("Cannot form local fork store URL".into()))?
-                        .to_string();
-                    let state = objects.with_file_name("verify");
-                    (url, state, self.repository.clone(), info)
-                }
-            }
-        };
+        let workspaces = self.selected_store(old, store)?;
+        let info = workspaces
+            .require_workspace(workspace)
+            .await
+            .map_err(other)?;
         let prepared = prepare(
             &self.settings,
             &self.mount,
-            &state,
-            &url,
-            repository,
-            info,
+            workspaces,
+            Some(info.clone()),
             true,
             revision,
         )
         .await
         .map_err(other)?;
+        self.activate(old, prepared, None).await?;
+        Ok(info)
+    }
+
+    async fn activate(
+        self: &Arc<Self>,
+        old: &Arc<Shared>,
+        prepared: Prepared,
+        abandon: Option<WorkspaceId>,
+    ) -> ApiResult<()> {
         // What was written to the old workspace stays with it. The command
         // asking for the switch is itself under way, so do not wait for
         // commands to finish.
@@ -326,9 +336,15 @@ impl MountState {
         // the old connection. No old tree reads are needed to replace it.
         let _lock = old.working_copy.guard(INTERNAL).await;
         let _requests = old.access.write().await;
+        if let Some(entry) = abandon {
+            old.workspaces
+                .abandon_workspace(entry)
+                .await
+                .map_err(other)?;
+        }
         let tree = prepared.tree.clone();
         let detached = prepared.info.detached;
-        let raw = prepared.raw.clone();
+        let raw = prepared.workspaces.repository.clone();
         let (new, subscription) =
             make_shared(prepared, old.filesystem.clone(), old.shutdown.clone());
         {
@@ -341,32 +357,116 @@ impl MountState {
         Ok(())
     }
 
-    pub async fn fork_local(&self, old: &Arc<Shared>, name: String) -> ApiResult<WorkspaceInfo> {
+    pub async fn create(self: &Arc<Self>, old: &Arc<Shared>, name: String) -> ApiResult<()> {
         let _serial = self.serial.lock().await;
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
         }
-        let base = {
-            let _lock = old.working_copy.guard(INTERNAL).await;
-            old.working_copy.current().1
-        };
-        garnet_store::offline::prepare_local_fork(
+        let trunk = old
+            .workspaces
+            .repository
+            .trunk()
+            .get_op_heads()
+            .await
+            .map_err(ApiError::other)?;
+        let base = select_head(old.workspaces.repository.as_ref(), &trunk)
+            .await
+            .map_err(other)?
+            .ok_or_else(|| ApiError::Other("Cannot create from divergent trunk heads".into()))?;
+        let info = old
+            .workspaces
+            .create_workspace(&name, std::slice::from_ref(base), CreateMode::New)
+            .await
+            .map_err(other)?;
+        let prepared = prepare(
             &self.settings,
-            &old.info.store_url,
-            old.info.workspace_id,
-            &base,
-            &self.root.join("offline"),
-            &name,
+            &self.mount,
+            old.workspaces.clone(),
+            Some(info),
+            false,
+            None,
         )
         .await
-        .map_err(other)
+        .map_err(other)?;
+        self.activate(old, prepared, None).await
     }
 
-    pub async fn list(&self, active: &Arc<Shared>) -> ApiResult<Vec<WorkspaceInfo>> {
+    pub async fn abandon(
+        self: &Arc<Self>,
+        old: &Arc<Shared>,
+        target: WorkspaceId,
+    ) -> ApiResult<()> {
+        let _serial = self.serial.lock().await;
+        if !self.current(old) {
+            return Err(ApiError::WorkspaceChanged);
+        }
+        if Some(target) == old.info.workspace_id {
+            let empty = prepare(
+                &self.settings,
+                &self.mount,
+                old.workspaces.clone(),
+                None,
+                false,
+                None,
+            )
+            .await
+            .map_err(other)?;
+            return self.activate(old, empty, Some(target)).await;
+        }
+        old.workspaces
+            .abandon_workspace(target)
+            .await
+            .map_err(other)
+    }
+
+    pub async fn fork(
+        self: &Arc<Self>,
+        old: &Arc<Shared>,
+        name: String,
+        source: WorkspaceId,
+    ) -> ApiResult<WorkspaceInfo> {
+        let _serial = self.serial.lock().await;
+        if !self.current(old) {
+            return Err(ApiError::WorkspaceChanged);
+        }
+        let current = old.info.workspace_id.ok_or_else(|| {
+            ApiError::Other("No workspace selected; switch to or create a workspace first".into())
+        })?;
+        let base = if source == current {
+            self.record(false).await.map_err(other)?;
+            let _lock = old.working_copy.guard(INTERNAL).await;
+            old.working_copy.current().1
+        } else {
+            let handle = old
+                .workspaces
+                .open_workspace(&source)
+                .await
+                .map_err(other)?;
+            let ids = handle.get_op_heads().await.map_err(ApiError::other)?;
+            select_head(old.workspaces.repository.as_ref(), &ids)
+                .await
+                .map_err(other)?
+                .ok_or_else(|| ApiError::Other("Cannot fork divergent workspace heads".into()))?
+                .clone()
+        };
+        old.workspaces
+            .create_workspace(&name, &[base], CreateMode::New)
+            .await
+            .map_err(other)
+    }
+
+    pub async fn list(
+        &self,
+        active: &Arc<Shared>,
+        store: Option<String>,
+    ) -> ApiResult<Vec<WorkspaceInfo>> {
         if !self.current(active) {
             return Err(ApiError::WorkspaceChanged);
         }
-        self.repository.list_workspaces().await.map_err(other)
+        self.selected_store(active, store)?
+            .list_workspaces()
+            .await
+            .map_err(other)
     }
 
     pub fn follow(
@@ -429,6 +529,7 @@ pub(crate) fn make_shared(
 ) -> (Arc<Shared>, Option<HeadSubscription>) {
     (
         Arc::new(Shared {
+            workspaces: prepared.workspaces,
             info: prepared.info,
             store: prepared.loader.store().clone(),
             op_store: prepared.loader.op_store().clone(),

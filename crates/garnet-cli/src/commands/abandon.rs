@@ -36,8 +36,8 @@ use crate::ui::Ui;
 /// Abandon a revision
 ///
 /// Abandon a revision, rebasing descendants onto its parent(s). The behavior is
-/// similar to `garnet restore --changes-in`; the difference is that `garnet abandon`
-/// gives you a new change, while `garnet restore` updates the existing change.
+/// similar to `gn restore --changes-in`; the difference is that `gn abandon`
+/// gives you a new change, while `gn restore` updates the existing change.
 ///
 /// If a working-copy commit gets abandoned, it will be given a new, empty
 /// commit. This is true in general; it is not specific to this command.

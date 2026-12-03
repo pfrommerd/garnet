@@ -53,7 +53,7 @@ use crate::ui::Ui;
 ///
 /// * [Conflicted bookmarks]
 ///
-/// Note: You can use `garnet diff --summary -r <rev>` to see the changed files for
+/// Note: You can use `gn diff --summary -r <rev>` to see the changed files for
 /// a specific revision.
 ///
 /// [Conflicted bookmarks]:
@@ -220,7 +220,7 @@ pub(crate) async fn cmd_status(
         }
         writeln!(
             formatter.labeled("hint").with_heading("Hint: "),
-            "Use `garnet bookmark list` to see details. Use `garnet bookmark set <name> -r <rev>` to \
+            "Use `gn bookmark list` to see details. Use `gn bookmark set <name> -r <rev>` to \
              resolve."
         )?;
     }
@@ -236,7 +236,7 @@ pub(crate) async fn cmd_status(
         }
         writeln!(
             formatter.labeled("hint").with_heading("Hint: "),
-            "Use `garnet bookmark list` to see details. Resolve by fetching an updated bookmark from \
+            "Use `gn bookmark list` to see details. Resolve by fetching an updated bookmark from \
              the remote."
         )?;
     }

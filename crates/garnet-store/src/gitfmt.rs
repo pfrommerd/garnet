@@ -1,9 +1,6 @@
-//! Git SHA-256 object format: hashing, tree and commit encoding.
-//!
-//! Object ids are exactly what `git --object-format=sha256` computes, so a
-//! repository can be pushed to and restored from a SHA-256 git remote without
-//! an id mapping. jj-specific commit metadata follows the conventions of jj's
-//! own git backend (`change-id`, `jj:trees`, `jj:conflict-labels` headers).
+//! Git-format helpers, blob hashing and decoding of legacy SHA-256 commits.
+//! New commits and tree IDs use the native identity formats; conversions to
+//! external Git IDs belong to `garnet-git`.
 
 use jj_lib::backend::ChangeId;
 use jj_lib::backend::Commit;
@@ -40,6 +37,9 @@ pub const MODE_EXEC: u32 = 0o100755;
 pub const MODE_SYMLINK: u32 = 0o120000;
 pub const MODE_TREE: u32 = 0o040000;
 pub const MODE_SUBMODULE: u32 = 0o160000;
+/// Native tree discriminator: an external gitlink whose ID is 20 bytes.
+/// This bit is never emitted in the Git projection.
+pub const MODE_SHA1_SUBMODULE: u32 = MODE_SUBMODULE | (1 << 24);
 
 pub const CHANGE_ID_HEADER: &str = "change-id";
 pub const JJ_TREES_HEADER: &str = "jj:trees";
@@ -285,6 +285,11 @@ impl StoredTree {
                 }
                 TreeValue::Symlink(id) => (MODE_SYMLINK, oid_from_slice(id.as_bytes())?, None),
                 TreeValue::Tree(id) => (MODE_TREE, oid_from_slice(id.as_bytes())?, None),
+                TreeValue::GitSubmodule(id) if id.as_bytes().len() == 20 => {
+                    let mut oid = [0; 32];
+                    oid[..20].copy_from_slice(id.as_bytes());
+                    (MODE_SHA1_SUBMODULE, oid, None)
+                }
                 TreeValue::GitSubmodule(id) => {
                     (MODE_SUBMODULE, oid_from_slice(id.as_bytes())?, None)
                 }
@@ -313,6 +318,8 @@ impl StoredTree {
                 TreeValue::Tree(TreeId::from_bytes(&entry.oid))
             } else if entry.mode == MODE_SYMLINK {
                 TreeValue::Symlink(SymlinkId::from_bytes(&entry.oid))
+            } else if entry.mode == MODE_SHA1_SUBMODULE {
+                TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid[..20]))
             } else if entry.mode == MODE_SUBMODULE {
                 TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid))
             } else if entry.is_regular_file() {

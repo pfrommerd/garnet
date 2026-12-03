@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::content_archive::TreeRecord;
 use async_trait::async_trait;
 use futures::AsyncRead;
 use futures::TryStreamExt as _;
@@ -19,21 +20,18 @@ use jj_lib::backend::CopyHistory;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::CopyRecord;
 use jj_lib::backend::FileId;
-use jj_lib::backend::MillisSinceEpoch;
 use jj_lib::backend::RelatedCopy;
 use jj_lib::backend::SecureSig;
 use jj_lib::backend::SigningFn;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::Tree;
 use jj_lib::backend::TreeId;
-use jj_lib::merge::Merge;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 
 use crate::content_archive::CommitRecord;
 use crate::gitfmt;
-use crate::gitfmt::GitTreeEntry;
 use crate::gitfmt::Oid;
 use crate::gitfmt::StoredTree;
 use crate::odb::Kind;
@@ -41,7 +39,7 @@ use crate::odb::Odb;
 use crate::remote::Remote;
 
 /// Commit backend whose objects live in an object store and are addressed by
-/// git SHA-256 ids.
+/// native commit and tree IDs.
 #[derive(Debug, Clone)]
 pub struct S3Backend {
     odb: Arc<Odb>,
@@ -95,74 +93,21 @@ impl S3Backend {
     pub const NAME: &str = "garnet";
 
     pub fn new(remote: Arc<Remote>) -> Self {
+        Self::from_odb(Arc::new(Odb::new(remote)))
+    }
+
+    pub fn from_odb(odb: Arc<Odb>) -> Self {
         Self {
-            odb: Arc::new(Odb::new(remote)),
-            root_commit_id: CommitId::from_bytes(&[0; gitfmt::OID_LEN]),
-            root_change_id: ChangeId::from_bytes(&[0; gitfmt::CHANGE_ID_LEN]),
-            empty_tree_id: TreeId::from_bytes(&gitfmt::empty_tree_oid()),
+            root_commit_id: CommitId::from_bytes(&[0; 32]),
+            root_change_id: ChangeId::from_bytes(&[0; 16]),
+            empty_tree_id: TreeId::from_bytes(&TreeRecord::empty().id()),
+            odb,
         }
     }
 
     /// The underlying object database.
     pub fn odb(&self) -> &Arc<Odb> {
         &self.odb
-    }
-
-    /// Writes the tree git should show for a conflicted commit: the first
-    /// side's files plus `.jjconflict-*` subtrees that keep every term
-    /// reachable.
-    async fn write_conflict_tree(&self, conflict: &Merge<TreeId>) -> BackendResult<Oid> {
-        let mut entries: Vec<(GitTreeEntry, Option<u64>)> = Vec::new();
-        let named = conflict
-            .removes()
-            .enumerate()
-            .map(|(i, id)| (format!(".jjconflict-base-{i}"), id))
-            .chain(
-                conflict
-                    .adds()
-                    .enumerate()
-                    .map(|(i, id)| (format!(".jjconflict-side-{i}"), id)),
-            );
-        for (name, id) in named {
-            let entry = GitTreeEntry {
-                mode: gitfmt::MODE_TREE,
-                name: name.into_bytes(),
-                oid: oid_of(id)?,
-            };
-            entries.push((entry, None));
-        }
-        let readme = gitfmt::JJ_CONFLICT_README.as_bytes();
-        let readme_id = self
-            .odb
-            .write_blob(readme)
-            .await
-            .map_err(|err| write_err("file", err))?;
-        entries.push((
-            GitTreeEntry {
-                mode: gitfmt::MODE_FILE,
-                name: gitfmt::JJ_CONFLICT_README_FILE_NAME.into(),
-                oid: readme_id,
-            },
-            Some(readme.len() as u64),
-        ));
-        let first_id = conflict.first();
-        let first = self
-            .odb
-            .read_tree(&oid_of(first_id)?)
-            .await
-            .map_err(|err| read_err(first_id, err))?
-            .ok_or_else(|| not_found(first_id))?;
-        for (entry, size) in first.entries().map_err(|err| read_err(first_id, err))? {
-            if !entry.name.starts_with(b".jjconflict")
-                && entry.name != gitfmt::JJ_CONFLICT_README_FILE_NAME.as_bytes()
-            {
-                entries.push((entry, size));
-            }
-        }
-        self.odb
-            .write_tree(&StoredTree::from_entries(entries))
-            .await
-            .map_err(|err| write_err("tree", err))
     }
 }
 
@@ -320,6 +265,11 @@ impl Backend for S3Backend {
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
+        if crate::native::NativeCommit::is_native(&data) {
+            return crate::native::NativeCommit::decode(&data)
+                .and_then(|c| c.to_jj())
+                .map_err(|err| read_err(id, err));
+        }
         CommitRecord::access_record(&data)
             .map_err(|err| read_err(id, err))?
             .to_jj(id.as_bytes(), &self.root_commit_id)
@@ -337,34 +287,19 @@ impl Backend for S3Backend {
                 "Cannot write a commit with no parents".into(),
             ));
         }
-        let git_tree = match contents.root_tree.as_resolved() {
-            Some(tree_id) => oid_of(tree_id)?,
-            None => self.write_conflict_tree(&contents.root_tree).await?,
-        };
-        let mut git = gitfmt::commit_from_jj(&contents, git_tree, &self.root_commit_id)
-            .map_err(|err| write_err("commit", err))?;
+        let mut native =
+            crate::native::NativeCommit::from_jj(&contents).map_err(|e| write_err("commit", e))?;
         if let Some(sign) = sign_with {
-            let data = git.encode();
-            let sig = sign(&data).map_err(|err| write_err("commit", err))?;
-            git.extra_headers
-                .push((gitfmt::SIGNATURE_HEADER.into(), sig.clone()));
+            let data = native.encode().map_err(|e| write_err("commit", e))?;
+            let sig = sign(&data).map_err(|e| write_err("commit", e))?;
+            native.signature = Some(sig.clone());
             contents.secure_sig = Some(SecureSig { data, sig });
         }
         let oid = self
             .odb
-            .write_commit(&git.encode())
+            .write_native(&native)
             .await
-            .map_err(|err| write_err("commit", err))?;
-
-        // Report what was actually stored: git keeps whole seconds, and the
-        // virtual root commit is never a parent of a merge.
-        for signature in [&mut contents.author, &mut contents.committer] {
-            let millis = signature.timestamp.timestamp.0;
-            signature.timestamp.timestamp = MillisSinceEpoch(millis.div_euclid(1000) * 1000);
-        }
-        if contents.parents.len() > 1 {
-            contents.parents.retain(|id| *id != self.root_commit_id);
-        }
+            .map_err(|e| write_err("commit", e))?;
         Ok((CommitId::from_bytes(&oid), contents))
     }
 

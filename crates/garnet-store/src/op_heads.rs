@@ -40,7 +40,6 @@ pub struct GarnetOpHeadsStore {
 pub struct HeadLog {
     id: WorkspaceId,
     heads: GarnetOpHeadsStore,
-    replica: Option<Arc<crate::repository::LocalReplica>>,
     feed: Option<Arc<dyn crate::watch::HeadFeed>>,
 }
 
@@ -50,26 +49,11 @@ impl HeadLog {
         heads: GarnetOpHeadsStore,
         feed: Option<Arc<dyn crate::watch::HeadFeed>>,
     ) -> Self {
-        Self {
-            id,
-            heads,
-            feed,
-            replica: None,
-        }
-    }
-}
-
-impl HeadLog {
-    pub(crate) fn with_replica(mut self, replica: Arc<crate::repository::LocalReplica>) -> Self {
-        self.replica = Some(replica);
-        self
+        Self { id, heads, feed }
     }
 }
 
 impl Workspace for HeadLog {
-    fn local_stores(&self) -> Option<garnet_repo::LoaderStores> {
-        Some(self.replica.as_ref()?.stores())
-    }
     fn id(&self) -> &WorkspaceId {
         &self.id
     }

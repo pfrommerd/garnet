@@ -11,9 +11,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::archive;
-use crate::content_archive::{
-    BlobManifest, BytesOrVec, CommitRecord, MappedTree, PackIndex, PackedRecord, TreeRecord,
-};
+use crate::content_archive::{BlobManifest, MappedTree, PackIndex, PackedRecord, TreeRecord};
 use crate::gitfmt::{self, FormatError, Oid, StoredTree};
 use crate::remote::{Remote, RemoteError};
 
@@ -504,7 +502,7 @@ impl Odb {
     }
 
     pub async fn read_header(&self, id: &Oid) -> OdbResult<Option<(Kind, u64)>> {
-        if *id == gitfmt::empty_tree_oid() {
+        if *id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid() {
             return Ok(Some((Kind::Tree, 0)));
         }
         if let Some(location) = self.location(id) {
@@ -558,7 +556,7 @@ impl Odb {
     }
 
     pub async fn map_tree(&self, id: &Oid) -> OdbResult<Option<Bytes>> {
-        if *id == gitfmt::empty_tree_oid() {
+        if *id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid() {
             return Ok(Some(TreeRecord::empty().encode_record()?));
         }
         Ok(self.read_kind(id, Kind::Tree).await?.map(archive::aligned))
@@ -586,27 +584,6 @@ impl Odb {
         Ok(Some(tree))
     }
 
-    pub async fn read_git(&self, id: &Oid) -> OdbResult<Option<(Kind, Bytes)>> {
-        if *id == gitfmt::empty_tree_oid() {
-            return Ok(Some((Kind::Tree, Bytes::new())));
-        }
-        let Some((kind, data)) = self.read(id).await? else {
-            return Ok(None);
-        };
-        let bytes = match kind {
-            Kind::Blob => data,
-            Kind::Tree => Bytes::from(TreeRecord::checked(&archive::aligned(data))?.to_git()?.git),
-            Kind::Commit => {
-                let data = archive::aligned(data);
-                match CommitRecord::access_record(&data)?.git_bytes() {
-                    BytesOrVec::Borrowed(body) => data.slice_ref(body),
-                    BytesOrVec::Owned(body) => Bytes::from(body),
-                }
-            }
-        };
-        Ok(Some((kind, bytes)))
-    }
-
     async fn put(&self, key: &str, bytes: Bytes) -> OdbResult<()> {
         if bytes.len() > self.cap {
             return Err(
@@ -615,14 +592,6 @@ impl Odb {
         }
         self.remote.put_if_absent(key, bytes).await?;
         Ok(())
-    }
-
-    fn encode_import(kind: Kind, payload: Vec<u8>) -> OdbResult<Bytes> {
-        match kind {
-            Kind::Commit => Ok(CommitRecord::from_git(&payload)?.encode_record()?),
-            // Tree data is already a Garnet record; import supplies the file sizes.
-            Kind::Tree | Kind::Blob => Ok(Bytes::from(payload)),
-        }
     }
 
     async fn write_payload(
@@ -683,7 +652,7 @@ impl Odb {
             {
                 continue;
             }
-            let data = Self::encode_import(kind, payload)?;
+            let data = Bytes::from(payload);
             if data.len() + HEADER > self.cap / 8 {
                 standalone.push((kind, oid, git_size, data));
                 continue;
@@ -773,13 +742,8 @@ impl Odb {
         if self.known.lock().unwrap().contains(id) || self.location(id).is_some() {
             return Ok(());
         }
-        self.write_payload(
-            kind,
-            id,
-            git_size,
-            Self::encode_import(kind, payload.to_vec())?,
-        )
-        .await
+        self.write_payload(kind, id, git_size, Bytes::copy_from_slice(payload))
+            .await
     }
 
     pub async fn write_blob(&self, content: &[u8]) -> OdbResult<Oid> {
@@ -892,9 +856,10 @@ impl Odb {
     }
 
     pub async fn write_tree(&self, tree: &StoredTree) -> OdbResult<Oid> {
-        let id = tree.oid();
-        if id != gitfmt::empty_tree_oid() {
-            let data = TreeRecord::from_git(tree)?.encode_record()?;
+        let record = TreeRecord::from_git(tree)?;
+        let id = record.id();
+        if !record.entries.is_empty() {
+            let data = record.encode_record()?;
             self.write_payload(Kind::Tree, &id, tree.git.len() as u64, data)
                 .await?;
         }
@@ -908,9 +873,10 @@ impl Odb {
         Ok(Some(TreeRecord::checked(&data)?.to_git()?))
     }
 
-    pub async fn write_commit(&self, data: &[u8]) -> OdbResult<Oid> {
-        let id = gitfmt::hash_object("commit", data);
-        self.write(Kind::Commit, &id, data.len() as u64, data)
+    pub async fn write_native(&self, commit: &crate::native::NativeCommit) -> OdbResult<Oid> {
+        let data = commit.encode()?;
+        let id = crate::native::NativeCommit::id(&data);
+        self.write_payload(Kind::Commit, &id, data.len() as u64, data.into())
             .await?;
         Ok(id)
     }

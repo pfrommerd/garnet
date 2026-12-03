@@ -1,14 +1,16 @@
 //! Object-store-backed storage for jj: commit backend, operation store and
 //! per-workspace operation heads.
 
+pub mod aliases;
 pub mod backend;
 mod catalog;
 pub mod local;
 pub mod mmap_store;
+pub mod native;
 pub mod odb;
-pub mod offline;
 pub mod op_heads;
 pub mod op_store;
+pub mod workspaces;
 
 pub mod remote;
 pub mod repository;

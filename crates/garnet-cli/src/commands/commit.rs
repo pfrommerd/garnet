@@ -32,24 +32,24 @@ use crate::ui::Ui;
 
 /// Update the description and create a new change on top [default alias: ci]
 ///
-/// When called without path arguments or `--interactive`, `garnet commit` is
-/// equivalent to `garnet describe` followed by `garnet new`.
+/// When called without path arguments or `--interactive`, `gn commit` is
+/// equivalent to `gn describe` followed by `gn new`.
 ///
 /// When using `--interactive` or path arguments, the selected changes stay in
 /// the current commit while the remaining changes are moved to a new
-/// working-copy commit on top. This is very similar to `garnet split`. Differences
+/// working-copy commit on top. This is very similar to `gn split`. Differences
 /// include:
 ///
-/// * `garnet commit` is not interactive by default (it selects all changes).
+/// * `gn commit` is not interactive by default (it selects all changes).
 ///
-/// * `garnet commit` doesn't have a `-r` option. It always acts on the working-copy
+/// * `gn commit` doesn't have a `-r` option. It always acts on the working-copy
 ///   commit (@).
 ///
-/// * `garnet split` (without `-o`/`-A`/`-B`) will move bookmarks forward from the
-///   old change to the child change. `garnet commit` doesn't move bookmarks
+/// * `gn split` (without `-o`/`-A`/`-B`) will move bookmarks forward from the
+///   old change to the child change. `gn commit` doesn't move bookmarks
 ///   forward.
 ///
-/// * `garnet split` allows you to move the selected changes to a different
+/// * `gn split` allows you to move the selected changes to a different
 ///   destination with `-o`/`-A`/`-B`.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct CommitArgs {
@@ -162,8 +162,8 @@ new working-copy commit.
                 ui.hint_default(),
                 "
                 The commit message was left empty.
-                If this was not intentional, run `garnet undo` to restore the previous state.
-                Or run `garnet desc @-` to add a description to the parent commit.
+                If this was not intentional, run `gn undo` to restore the previous state.
+                Or run `gn desc @-` to add a description to the parent commit.
                 "
             )?;
         }

@@ -43,7 +43,7 @@ use crate::ui::Ui;
 /// revisions are preceded by a "-" and new target revisions are preceded by a
 /// "+".
 ///
-/// See [`garnet help -k bookmarks`][bookmarks] for more information.
+/// See [`gn help -k bookmarks`][bookmarks] for more information.
 ///
 /// [bookmarks]: https://docs.jj-vcs.dev/latest/bookmarks
 #[derive(clap::Args, Clone, Debug)]
@@ -98,7 +98,7 @@ pub struct BookmarkListArgs {
     ///
     /// All 0-argument methods of the [`CommitRef` type][CommitRef] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// The default template can be set by the `templates.bookmark_list`
     /// setting.
@@ -137,7 +137,7 @@ pub async fn cmd_bookmark_list(
         (None, None) => StringExpression::all(),
     };
     let matched_local_targets: HashSet<_> = if let Some(revisions) = &args.revisions {
-        // Match against local targets only, which is consistent with "garnet git push".
+        // Match against local targets only, which is consistent with "gn git push".
         let mut expression = workspace_command.parse_union_revsets(ui, revisions)?;
         // Intersects with the set of local bookmark targets to minimize the lookup
         // space.
@@ -207,7 +207,7 @@ pub async fn cmd_bookmark_list(
     {
         writeln!(
             ui.hint_default(),
-            "Some bookmarks have conflicts. Use `garnet bookmark set <name> -r <rev>` to resolve."
+            "Some bookmarks have conflicts. Use `gn bookmark set <name> -r <rev>` to resolve."
         )?;
     }
 

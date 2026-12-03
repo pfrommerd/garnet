@@ -124,7 +124,7 @@ enum Command {
     #[command(subcommand)]
     File(file::FileCommand),
     Fix(fix::FixArgs),
-    /// Sync with a SHA-256 git remote, for archival and restoration
+    /// Sync with a SHA-1 or SHA-256 Git repository
     #[command(subcommand)]
     Git(git::GitCommand),
     Help(help::HelpArgs),
@@ -159,7 +159,7 @@ enum Command {
     Util(util::UtilCommand),
     Version(version::VersionArgs),
     Web(web::WebArgs),
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "w")]
     Workspace(workspace::WorkspaceCommand),
 }
 

@@ -34,7 +34,7 @@ use crate::ui::Ui;
 
 /// Move existing bookmarks to target revision
 ///
-/// Unlike `garnet bookmark set`, this command cannot create new bookmarks.
+/// Unlike `gn bookmark set`, this command cannot create new bookmarks.
 ///
 /// If bookmark names are given, the specified bookmarks will be updated to
 /// point to the target revision.

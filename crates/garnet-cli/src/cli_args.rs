@@ -47,11 +47,11 @@ use crate::ui::Ui;
 
 /// Garnet (a cloud-backed version control system built on Jujutsu)
 ///
-/// To get started, see the tutorial at [`garnet help -k tutorial`][tutorial].
+/// To get started, see the tutorial at [`gn help -k tutorial`][tutorial].
 ///
 /// [tutorial]: https://docs.jj-vcs.dev/latest/tutorial/
 #[derive(clap::Parser, Clone, Debug)]
-#[command(name = "garnet")]
+#[command(name = "gn", bin_name = "gn")]
 pub struct Args {
     #[command(flatten)]
     pub global_args: GlobalArgs,
@@ -89,12 +89,12 @@ pub struct GlobalArgs {
     /// will also not be updated.
     ///
     /// The command will print the resulting operation ID. You can pass that to
-    /// e.g. `garnet --at-op` to inspect the resulting repo state, or you can pass
-    /// it to `garnet op restore` to restore the repo to that state. You can also
-    /// pass the ID to `garnet op integrate` to integrate the operation.
+    /// e.g. `gn --at-op` to inspect the resulting repo state, or you can pass
+    /// it to `gn op restore` to restore the repo to that state. You can also
+    /// pass the ID to `gn op integrate` to integrate the operation.
     ///
     /// Note that this does *not* prevent side effects outside the repo. For
-    /// example, `garnet git push --no-integrate-operation` will still perform the
+    /// example, `gn git push --remote <URL> --no-integrate-operation` will still perform the
     /// push.
     #[arg(long, global = true)]
     pub no_integrate_operation: bool,
@@ -117,12 +117,12 @@ pub struct GlobalArgs {
     /// any.
     ///
     /// You can use `--at-op=<operation ID>` to see what the repo looked like at
-    /// an earlier operation. For example `garnet --at-op=<operation ID> st` will
-    /// show you what `garnet st` would have shown you when the given operation had
+    /// an earlier operation. For example `gn --at-op=<operation ID> st` will
+    /// show you what `gn st` would have shown you when the given operation had
     /// just finished. `--at-op=@` is pretty much the same as the default except
     /// that divergent operations will never be merged.
     ///
-    /// Use `garnet op log` to find the operation ID you want. Any unambiguous
+    /// Use `gn op log` to find the operation ID you want. Any unambiguous
     /// prefix of the operation ID is enough.
     ///
     /// When loading the repo at an earlier operation, the working copy will be
@@ -152,7 +152,7 @@ pub struct EarlyArgs {
 
     /// Silence non-primary command output
     ///
-    /// For example, `garnet file list` will still list files, but it won't tell
+    /// For example, `gn file list` will still list files, but it won't tell
     /// you if the working copy was snapshotted or if descendants were rebased.
     ///
     /// Warnings and errors will still be printed.
@@ -268,11 +268,11 @@ fn resolve_default_command(
         } else {
             writeln!(
                 ui.hint_default(),
-                "Use `garnet -h` for a list of available commands."
+                "Use `gn -h` for a list of available commands."
             )?;
             writeln!(
                 ui.hint_no_heading(),
-                "Run `garnet config set --user ui.default-command log` to disable this message."
+                "Run `gn config set --user ui.default-command log` to disable this message."
             )?;
 
             vec!["log".to_string()]

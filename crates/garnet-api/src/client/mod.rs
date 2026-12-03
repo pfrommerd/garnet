@@ -17,4 +17,5 @@ pub use op_heads::DaemonOpHeadsStore;
 pub use op_store::DaemonOpStore;
 pub use working_copy::DaemonWorkingCopy;
 pub use working_copy::LockedDaemonWorkingCopy;
+pub use workspace::NoWorkspaceSelected;
 pub use workspace::workspace_loader_factory;

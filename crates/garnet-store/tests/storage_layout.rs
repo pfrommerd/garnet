@@ -13,6 +13,30 @@ use object_store::path::Path;
 const CAP: usize = 4 * 1024 * 1024;
 
 #[tokio::test]
+async fn provider_aliases_are_shared_immutable_and_namespaced() {
+    use garnet_store::{S3Backend, aliases::CommitAliases};
+    let remote = Remote::with_store("memory://aliases", Arc::new(InMemory::new()), "repo");
+    let a = S3Backend::new(remote.clone());
+    let b = S3Backend::new(remote);
+    let id = [1; 32];
+    let other = [2; 32];
+    a.register("xyz", "v1", "abc", &id).await.unwrap();
+    assert_eq!(b.resolve("xyz", "v1", "abc").await.unwrap(), Some(id));
+    assert_eq!(b.reverse("xyz", "v1", &id).await.unwrap(), None);
+    assert!(b.register("xyz", "v1", "abc", &other).await.is_err());
+    b.cache_reverse("xyz", "v1", "abc", &id).await.unwrap();
+    assert!(a.cache_reverse("xyz", "v1", "def", &id).await.is_err());
+    assert_eq!(
+        a.reverse("xyz", "v1", &id).await.unwrap().as_deref(),
+        Some("abc")
+    );
+    assert_eq!(a.resolve("xyz", "v1", "def").await.unwrap(), None);
+    assert_eq!(b.resolve("git", "v1", "abc").await.unwrap(), None);
+    assert!(b.register("xyz", "of", "abc", &id).await.is_err());
+    assert!(b.register("xyz", "v1", "../abc", &id).await.is_err());
+}
+
+#[tokio::test]
 async fn cold_reader_discovers_packs_and_packs_respect_cap() {
     let inner = Arc::new(InMemory::new());
     let cache = tempfile::tempdir().unwrap();
@@ -54,7 +78,10 @@ async fn cold_reader_discovers_packs_and_packs_respect_cap() {
             reader.read_header(&id).await.unwrap(),
             Some((Kind::Blob, size))
         );
-        assert_eq!(reader.read_git(&id).await.unwrap().unwrap().1, body);
+        assert_eq!(
+            reader.read_kind(&id, Kind::Blob).await.unwrap().unwrap(),
+            body
+        );
     }
 }
 

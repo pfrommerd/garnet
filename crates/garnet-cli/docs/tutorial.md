@@ -14,34 +14,33 @@ This text assumes that the reader is familiar with Git.
 If you haven't already, make sure you
 [install and configure Garnet](install-and-setup.md).
 
-## Cloning a Git repository
+## Importing a Git repository
 
-> **Hint:** Most identifiers used in this tutorial will be different when you
-> try this at home!
-
-Let's start by cloning GitHub's Hello-World repo using `garnet`:
+Start a mount in one terminal and leave it running:
 
 ```shell
-# Note the "git" before "clone" (there is no support for cloning native garnet
-# repos yet)
-$ garnet git clone https://github.com/octocat/Hello-World
-Fetching into new repo in "/tmp/tmp.O1DWMiaKd4/Hello-World"
-remote: Enumerating objects: 13, done.
-remote: Total 13 (delta 0), reused 0 (delta 0), pack-reused 13 (from 1)
-bookmark: master@origin          [new] untracked
-bookmark: octocat-patch-1@origin [new] untracked
-bookmark: test@origin            [new] untracked
-Setting the revset alias `trunk()` to `master@origin`
-Working copy  (@) now at: kntqzsqt d7439b06 (empty) (no description set)
-Parent commit (@-)      : orrkosyo 7fd1a60b master | (empty) Merge pull request #6 from Spaceghost/patch-1
-Added 1 files, modified 0 files, removed 0 files
-$ cd Hello-World
+$ mkdir -p "$HOME/gn-store"
+$ gn mount "file://$HOME/gn-store" "$HOME/Hello-World"
 ```
 
-Running `garnet st` (short for `garnet status`) now yields something like this:
+In another terminal, create a workspace, fetch the branches and start a change
+on top of the imported `master` bookmark:
 
 ```shell
-$ garnet st
+$ cd "$HOME/Hello-World"
+$ gn w create tutorial
+$ gn git fetch --remote https://github.com/octocat/Hello-World.git
+$ gn new master
+```
+
+HTTPS requires a build with the `git-https` feature. With a local Git checkout,
+use its path as the argument to `--remote` instead. Identifiers in the examples
+below will differ from those in your workspace.
+
+Running `gn st` (short for `gn status`) now yields something like this:
+
+```shell
+$ gn st
 The working copy has no changes.
 Working copy  (@) : kntqzsqt d7439b06 (empty) (no description set)
 Parent commit (@-): orrkosyo 7fd1a60b master | (empty) Merge pull request #6 from Spaceghost/patch-1
@@ -54,15 +53,13 @@ identifiers: the "change ID" and the "commit ID".
 The parent commit, for example, has the change ID `orrkosyo` and the commit ID
 `7fd1a60b`.
 
-> **Git users:** The commit ID/hash is what you're used to from Git and should
-> match what you see when you look at the repository using `git log` in a Git
-> checkout of the repository.
-> The change ID however, is a new concept, unique to Garnet.
+> **Git users:** Garnet has its own native commit IDs; they can differ from Git's
+> hashes. The change ID stays stable when you rewrite a commit.
 
 We can also see from the output above that our working copy is an actual commit
 with a commit ID (`d7439b06` in the example). When you make a change in the
 working copy, the working-copy commit gets automatically amended by the next
-`garnet` command.
+`gn` command.
 
 > **Git users:** This is a huge difference from Git where the working copy is a
 > separate concept and not yet a commit.
@@ -73,7 +70,7 @@ A change is a commit that can evolve while keeping a stable identifier (similar
 to Gerrit's Change-Id). In other words: You can make changes to files in a
 change, resulting in a new commit hash, but the change ID will remain the same.
 
-You can see that our clone operation automatically created a new change:
+You can see that `gn new master` created a new change:
 
 ```shell
 Working copy  (@) : kntqzsqt d7439b06 (empty) (no description set)
@@ -92,7 +89,7 @@ we don't forget what we're working on:
 # This brings up $EDITOR (or `nano` or `Notepad` by default).
 # Enter something like "Say goodbye" in the editor and then save the file and close
 # the editor.
-$ garnet describe
+$ gn describe
 Working copy  (@) now at: kntqzsqt e427edcf (empty) Say goodbye
 Parent commit (@-)      : orrkosyo 7fd1a60b master | (empty) Merge pull request #6 from Spaceghost/patch-1
 ```
@@ -102,7 +99,7 @@ Now make the change in the README:
 ```shell
 # Adjust as necessary for compatibility with your flavor of `sed`
 $ sed -i 's/Hello/Goodbye/' README
-$ garnet st
+$ gn st
 Working copy changes:
 M README
 Working copy  (@) : kntqzsqt 5d39e19d Say goodbye
@@ -112,15 +109,15 @@ Parent commit (@-): orrkosyo 7fd1a60b master | (empty) Merge pull request #6 fro
 Note that you didn't have to tell Garnet to add the change like you would with
 `git add`. You actually don't even need to tell it when you add new files or
 remove existing files. To untrack a path, add it to your `.gitignore` and run
-`garnet file untrack <path>`.
+`gn file untrack <path>`.
 
 Also note that the commit hash for our current change (`kntqzsqt`) changed from
 `e427edcf` to `5d39e19d`!
 
-To see the diff, run `garnet diff`:
+To see the diff, run `gn diff`:
 
 ```shell
-$ garnet diff --git  # Feel free to skip the `--git` flag
+$ gn diff --git  # Feel free to skip the `--git` flag
 diff --git a/README b/README
 index 980a0d5f19..1ce3f81130 100644
 --- a/README
@@ -138,46 +135,46 @@ As you may have noticed, the working-copy commit's ID changed both when we
 edited the description and when we edited the README. However, the parent commit
 stayed the same. Each change to the working-copy commit amends the previous
 version. So how do we tell Garnet that we are done amending the current change
-and want to start working on a new one? That is what `garnet new` is for. That will
+and want to start working on a new one? That is what `gn new` is for. That will
 create a new commit on top of your current working-copy commit. The new commit
 is for the working-copy changes.
 
 So, let's say we're now done with this change, so we create a new change:
 
 ```shell
-$ garnet new
+$ gn new
 Working copy  (@) now at: mpqrykyp aef4df99 (empty) (no description set)
 Parent commit (@-)      : kntqzsqt 5d39e19d Say goodbye
-$ garnet st
+$ gn st
 The working copy has no changes.
 Working copy  (@) : mpqrykyp aef4df99 (empty) (no description set)
 Parent commit (@-): kntqzsqt 5d39e19d Say goodbye
 ```
 
 If we later realize that we want to make further changes, we can make them in
-the working copy and then run `garnet squash`. That command squashes (moves) the
+the working copy and then run `gn squash`. That command squashes (moves) the
 changes from a given commit into its parent commit. Like most commands, it acts
 on the working-copy commit by default. When run on the working-copy commit, it
 behaves very similar to `git commit --amend`.
 
-Alternatively, we can use `garnet edit <commit>` to resume editing a commit in the
+Alternatively, we can use `gn edit <commit>` to resume editing a commit in the
 working copy. Any further changes in the working copy will then amend the
 commit. Whether you choose to create a new change and squash, or to edit,
 typically depends on how done you are with the change; if the change is almost
-done, it makes sense to use `garnet new` so you can easily review your adjustments
-with `garnet diff` before running `garnet squash`.
+done, it makes sense to use `gn new` so you can easily review your adjustments
+with `gn diff` before running `gn squash`.
 
-To view how a change has evolved over time, we can use `garnet evolog` to see each
+To view how a change has evolved over time, we can use `gn evolog` to see each
 recorded change for the current commit. This records changes to the working
 copy, message, squashes, rebases, etc.
 
 ## The log command and "revsets"
 
 You're probably familiar with `git log`. Garnet has very similar functionality
-in its `garnet log` command:
+in its `gn log` command:
 
 ```shell
-$ garnet log
+$ gn log
 @  mpqrykyp martinvonz@google.com 2023-02-12 15:00:22 aef4df99
 │  (empty) (no description set)
 ○  kntqzsqt martinvonz@google.com 2023-02-12 14:56:59 5d39e19d
@@ -193,7 +190,7 @@ can give either ID to commands that take revisions as arguments. We will
 generally prefer change IDs because they stay the same when the commit is
 rewritten.
 
-By default, `garnet log` lists your local commits, with some remote commits added
+By default, `gn log` lists your local commits, with some remote commits added
 for context. The `~` indicates that the commit has parents that are not included
 in the graph. We can use the `--revisions`/`-r` flag to select a different set
 of revisions to list. The flag accepts a ["revset"](revsets.md), which is an
@@ -204,7 +201,7 @@ branches). We can combine expressions with `|` for union, `&` for intersection
 and `~` for difference. For example:
 
 ```shell
-$ garnet log -r '@ | root() | bookmarks()'
+$ gn log -r '@ | root() | bookmarks()'
 @  mpqrykyp martinvonz@google.com 2023-02-12 15:00:22 aef4df99
 │  (empty) (no description set)
 ~  (elided revisions)
@@ -223,32 +220,32 @@ ancestors (`::foo`), descendants (`foo::`), DAG range (`foo::bar`, like
 `git log --ancestry-path`), range (`foo..bar`, same as Git's). See
 [the revset documentation](revsets.md) for all revset operators and functions.
 
-> **Hint:** If the default `garnet log` omits some commits you expect to see, you
-> can always run `garnet log -r ::` (or, equivalently, `garnet log -r 'all()'`) to see
+> **Hint:** If the default `gn log` omits some commits you expect to see, you
+> can always run `gn log -r ::` (or, equivalently, `gn log -r 'all()'`) to see
 > all the commits.
 
 ## Conflicts
 
 Now let's see how Garnet deals with merge conflicts. We'll start by making some
-commits. We use `garnet new` with the `--message`/`-m` option to set change
+commits. We use `gn new` with the `--message`/`-m` option to set change
 descriptions (commit messages) right away.
 
 ```shell
 # Start creating a chain of commits off of the `master` bookmark
-$ garnet new master -m A; echo a > file1
+$ gn new master -m A; echo a > file1
 Working copy  (@) now at: nuvyytnq 00a2aeed (empty) A
 Parent commit (@-)      : orrkosyo 7fd1a60b master | (empty) Merge pull request #6 from Spaceghost/patch-1
 Added 0 files, modified 1 files, removed 0 files
-$ garnet new -m B1; echo b1 > file1
+$ gn new -m B1; echo b1 > file1
 Working copy  (@) now at: ovknlmro 967d9f9f (empty) B1
 Parent commit (@-)      : nuvyytnq 5dda2f09 A
-$ garnet new -m B2; echo b2 > file1
+$ gn new -m B2; echo b2 > file1
 Working copy  (@) now at: puqltutt 8ebeaffa (empty) B2
 Parent commit (@-)      : ovknlmro 7d7c6e6b B1
-$ garnet new -m C; echo c > file2
+$ gn new -m C; echo c > file2
 Working copy  (@) now at: qzvqqupx 62a3c6d3 (empty) C
 Parent commit (@-)      : puqltutt daa6ffd5 B2
-$ garnet log
+$ gn log
 @  qzvqqupx martinvonz@google.com 2023-02-12 15:07:41 2370ddf3
 │  C
 ○  puqltutt martinvonz@google.com 2023-02-12 15:07:33 daa6ffd5
@@ -269,7 +266,7 @@ modifies a different file. Let's now rebase B2 directly onto A. We use the
 `--source`/`-s` option on the change ID of B2, and `--onto`/`-o` option on A.
 
 ```shell
-$ garnet rebase -s puqltutt -o nuvyytnq  # Replace the IDs by what you have for B2 and A
+$ gn rebase -s puqltutt -o nuvyytnq  # Replace the IDs by what you have for B2 and A
 Rebased 2 commits to destination
 Working copy  (@) now at: qzvqqupx 1978b534 (conflict) C
 Parent commit (@-)      : puqltutt f7fb5943 (conflict) B2
@@ -281,12 +278,12 @@ New conflicts appeared in 2 commits:
   puqltutt f7fb5943 (conflict) B2
 Hint: To resolve the conflicts, start by creating a commit on top of
 the first conflicted commit:
-  garnet new puqltutt
-Then use `garnet resolve`, or edit the conflict markers in the file directly.
-Once the conflicts are resolved, you can inspect the result with `garnet diff`.
-Then run `garnet squash` to move the resolution into the conflicted commit.
+  gn new puqltutt
+Then use `gn resolve`, or edit the conflict markers in the file directly.
+Once the conflicts are resolved, you can inspect the result with `gn diff`.
+Then run `gn squash` to move the resolution into the conflicted commit.
 
-$ garnet log
+$ gn log
 @  qzvqqupx martinvonz@google.com 2023-02-12 15:08:33 1978b534 (conflict)
 │  C
 ×  puqltutt martinvonz@google.com 2023-02-12 15:08:33 f7fb5943 (conflict)
@@ -302,7 +299,7 @@ $ garnet log
 ~
 ```
 
-There are several things worth noting here. First, the `garnet rebase` command said
+There are several things worth noting here. First, the `gn rebase` command said
 "Rebased 2 commits". That's because we asked it to rebase commit B2 with the
 `-s` option, which also rebases descendants (commit C in this case). Second,
 because B2 modified the same file (and word) as B1, rebasing it resulted in
@@ -315,14 +312,14 @@ top of B2. Once we've resolved the conflict, we'll squash the conflict
 resolution into the conflicted B2. That might look like this:
 
 ```shell
-$ garnet new puqltutt  # Replace the ID by what you have for B2
+$ gn new puqltutt  # Replace the ID by what you have for B2
 Working copy  (@) now at: zxoosnnp c7068d1c (conflict) (empty) (no description set)
 Parent commit (@-)      : puqltutt f7fb5943 (conflict) B2
 Added 0 files, modified 0 files, removed 1 files
 Warning: There are unresolved conflicts at these paths:
 file1    2-sided conflict
 
-$ garnet st
+$ gn st
 The working copy has no changes.
 Working copy  (@) : zxoosnnp c7068d1c (conflict) (empty) (no description set)
 Parent commit (@-): puqltutt f7fb5943 (conflict) B2
@@ -330,10 +327,10 @@ Warning: There are unresolved conflicts at these paths:
 file1    2-sided conflict
 Hint: To resolve the conflicts, start by creating a commit on top of
 the conflicted commit:
-  garnet new puqltutt
-Then use `garnet resolve`, or edit the conflict markers in the file directly.
-Once the conflicts are resolved, you can inspect the result with `garnet diff`.
-Then run `garnet squash` to move the resolution into the conflicted commit.
+  gn new puqltutt
+Then use `gn resolve`, or edit the conflict markers in the file directly.
+Once the conflicts are resolved, you can inspect the result with `gn diff`.
+Then run `gn squash` to move the resolution into the conflicted commit.
 
 $ cat file1
 <<<<<<< conflict 1 of 1
@@ -347,20 +344,20 @@ b2
 
 $ echo resolved > file1
 
-$ garnet st
+$ gn st
 Working copy changes:
 M file1
 Working copy  (@) : zxoosnnp c2a31a06 (no description set)
 Parent commit (@-): puqltutt f7fb5943 (conflict) B2
 Hint: Conflict in parent commit has been resolved in working copy
 
-$ garnet squash
+$ gn squash
 Rebased 1 descendant commits
 Working copy  (@) now at: ntxxqymr e3c279cc (empty) (no description set)
 Parent commit (@-)      : puqltutt 2c7a658e B2
 Existing conflicts were resolved or abandoned from 2 commits.
 
-$ garnet log
+$ gn log
 @  ntxxqymr martinvonz@google.com 2023-02-12 19:34:09 e3c279cc
 │  (empty) (no description set)
 │ ○  qzvqqupx martinvonz@google.com 2023-02-12 19:34:09 b9da9d28
@@ -381,37 +378,37 @@ $ garnet log
 Note that commit C automatically got rebased on top of the resolved B2, and that
 C is also resolved (since it modified only a different file).
 
-By the way, if we want to get rid of B1 now, we can run `garnet abandon
+By the way, if we want to get rid of B1 now, we can run `gn abandon
 ovknlmro`. That will hide the commit from the log output and will rebase any
 descendants to its parent.
 
 ## The operation log
 
 Garnet keeps a record of all changes you've made to the repo in what's called
-the "operation log". Use the `garnet op` (short for `garnet operation`) family of
-commands to interact with it. To list the operations, use `garnet op log`:
+the "operation log". Use the `gn op` (short for `gn operation`) family of
+commands to interact with it. To list the operations, use `gn op log`:
 
 ```shell
-$ garnet op log
+$ gn op log
 @  d3b77addea49 martinvonz@vonz.svl.corp.google.com 3 minutes ago, lasted 3 milliseconds
 │  squash commits into f7fb5943a6b9460eb106dba2fac5cac1625c6f7a
-│  args: garnet squash
+│  args: gn squash
 ○  6fc1873c1180 martinvonz@vonz.svl.corp.google.com 3 minutes ago, lasted 1 milliseconds
 │  snapshot working copy
-│  args: garnet st
+│  args: gn st
 ○  ed91f7bcc1fb martinvonz@vonz.svl.corp.google.com 6 minutes ago, lasted 1 milliseconds
 │  new empty commit
-│  args: garnet new puqltutt
+│  args: gn new puqltutt
 ○  367400773f87 martinvonz@vonz.svl.corp.google.com 12 minutes ago, lasted 3 milliseconds
 │  rebase commit daa6ffd5a09a8a7d09a65796194e69b7ed0a566d and descendants
-│  args: garnet rebase -s puqltutt -o nuvyytnq
+│  args: gn rebase -s puqltutt -o nuvyytnq
 [many more lines]
 ```
 
-The most useful command is `garnet undo`, which will undo your last operation.
+The most useful command is `gn undo`, which will undo your last operation.
 
 ```shell
-$ garnet undo
+$ gn undo
 Reverted operation: d3b77addea49 (2025-05-12 00:27:27) squash commits into f7fb5943a6b9460eb106dba2fac5cac1625c6f7a
 Working copy  (@) now at: zxoosnnp 63874fe6 (no description set)
 Parent commit (@-)      : puqltutt f7fb5943 (conflict) B2
@@ -420,12 +417,12 @@ New conflicts appeared in 2 commits:
   puqltutt f7fb5943 (conflict) B2
 Hint: To resolve the conflicts, start by creating a commit on top of
 the first conflicted commit:
-  garnet new puqltutt
-Then use `garnet resolve`, or edit the conflict markers in the file directly.
-Once the conflicts are resolved, you can inspect the result with `garnet diff`.
-Then run `garnet squash` to move the resolution into the conflicted commit.
+  gn new puqltutt
+Then use `gn resolve`, or edit the conflict markers in the file directly.
+Once the conflicts are resolved, you can inspect the result with `gn diff`.
+Then run `gn squash` to move the resolution into the conflicted commit.
 
-$ garnet log
+$ gn log
 @  zxoosnnp martinvonz@google.com 2023-02-12 19:34:09 63874fe6
 │  (no description set)
 │ ×  qzvqqupx martinvonz@google.com 2023-02-12 15:08:33 1978b534 (conflict)
@@ -443,18 +440,18 @@ $ garnet log
 ~
 ```
 
-As you can perhaps see, that undid the `garnet squash` invocation we used for
+As you can perhaps see, that undid the `gn squash` invocation we used for
 squashing the conflict resolution into commit B2 earlier. Notice that it also
 updated the working copy.
 
 You can also view the repo the way it looked after some earlier operation. For
-example, if you want to see `garnet log` output right after the `garnet rebase`
-operation, try `garnet log --at-op=367400773f87` but use the hash from your own
-`garnet op log`.
+example, if you want to see `gn log` output right after the `gn rebase`
+operation, try `gn log --at-op=367400773f87` but use the hash from your own
+`gn op log`.
 
 ## Moving content changes between commits
 
-You have already seen how `garnet squash` can combine the changes from two commits
+You have already seen how `gn squash` can combine the changes from two commits
 into one. There are several other commands for changing the contents of existing
 commits.
 
@@ -462,20 +459,20 @@ We'll need some more complex content to test these commands, so let's create a
 few more commits:
 
 ```shell
-$ garnet new master -m abc; printf 'a\nb\nc\n' > file
+$ gn new master -m abc; printf 'a\nb\nc\n' > file
 Working copy  (@) now at: ztqrpvnw f94e49cf (empty) abc
 Parent commit (@-)      : orrkosyo 7fd1a60b master | (empty) Merge pull request #6 from Spaceghost/patch-1
 Added 0 files, modified 0 files, removed 1 files
 
-$ garnet new -m ABC; printf 'A\nB\nc\n' > file
+$ gn new -m ABC; printf 'A\nB\nc\n' > file
 Working copy  (@) now at: kwtuwqnm 6f30cd1f (empty) ABC
 Parent commit (@-)      : ztqrpvnw 51002261 abc
 
-$ garnet new -m ABCD; printf 'A\nB\nC\nD\n' > file
+$ gn new -m ABCD; printf 'A\nB\nC\nD\n' > file
 Working copy  (@) now at: mrxqplyk a6749154 (empty) ABCD
 Parent commit (@-)      : kwtuwqnm 30aecc08 ABC
 
-$ garnet log -r master::@
+$ gn log -r master::@
 @  mrxqplyk martinvonz@google.com 2023-02-12 19:38:21 b98c607b
 │  ABCD
 ○  kwtuwqnm martinvonz@google.com 2023-02-12 19:38:12 30aecc08
@@ -490,14 +487,14 @@ $ garnet log -r master::@
 We "forgot" to capitalize "c" in the second commit when we capitalized the other
 letters. We then fixed that in the third commit when we also added "D". It would
 be cleaner to move the capitalization of "c" into the second commit. We can do
-that by running `garnet squash` with the `--interactive`/`-i` option on the third
-commit. Remember that `garnet squash` moves all the changes from one commit into its
-parent. `garnet squash -i` moves only part of the changes into its parent. Now try
+that by running `gn squash` with the `--interactive`/`-i` option on the third
+commit. Remember that `gn squash` moves all the changes from one commit into its
+parent. `gn squash -i` moves only part of the changes into its parent. Now try
 that:
 
 ```shell
-$ garnet squash -i
-Hint: Using default editor ':builtin'; run `garnet config set --user ui.diff-editor :builtin` to disable this message.
+$ gn squash -i
+Hint: Using default editor ':builtin'; run `gn config set --user ui.diff-editor :builtin` to disable this message.
 Rebased 1 descendant commits
 Working copy  (@) now at: mrxqplyk 52a6c7fd ABCD
 Parent commit (@-)      : kwtuwqnm 643061ac ABC
@@ -512,7 +509,7 @@ options (keyboard navigation is currently limited).
 
 [^alternative_diff_editors]: There are many other diff editors you could use.
 For example, if you have [Meld](https://meldmerge.org) installed and in the
-PATH, you can use it via `garnet squash -i --tool meld` or a fancier config with `garnet
+PATH, you can use it via `gn squash -i --tool meld` or a fancier config with `gn
 squash -i --tool meld-3`. You can configure the default with the
 [`ui.diff-editor` option](config.md#editing-diffs); those docs also explain how
 to specify a path to an executable if it is not in the PATH.
@@ -521,7 +518,7 @@ If we look at the diff of the second commit, we now see that all three lines got
 capitalized:
 
 ```shell
-$ garnet diff -r @- --git
+$ gn diff -r @- --git
 diff --git a/file b/file
 index de980441c3..b1e67221af 100644
 --- a/file
@@ -536,17 +533,17 @@ index de980441c3..b1e67221af 100644
 ```
 
 The child change ("ABCD" in our case) will have the same content *state* after
-the `garnet squash` command. That means that you can move any changes you want into
+the `gn squash` command. That means that you can move any changes you want into
 the parent change, even if they touch the same word, and it won't cause any
 conflicts.
 
 Let's try one final command for changing the contents of an existing commit. That
-command is `garnet diffedit`, which lets you edit the changes in a commit without
+command is `gn diffedit`, which lets you edit the changes in a commit without
 checking it out.
 
 ```shell
-$ garnet diffedit -r @-
-Hint: Using default editor ':builtin'; run `garnet config set --user ui.diff-editor :builtin` to disable this message.
+$ gn diffedit -r @-
+Hint: Using default editor ':builtin'; run `gn config set --user ui.diff-editor :builtin` to disable this message.
 Rebased 1 descendant commits
 Working copy  (@) now at: mrxqplyk 1c72cd50 (conflict) ABCD
 Parent commit (@-)      : kwtuwqnm 70985eaa ABC
@@ -557,36 +554,27 @@ New conflicts appeared in 1 commits:
   mrxqplyk 1c72cd50 (conflict) ABCD
 Hint: To resolve the conflicts, start by creating a commit on top of
 the conflicted commit:
-  garnet new mrxqplyk
-Then use `garnet resolve`, or edit the conflict markers in the file directly.
-Once the conflicts are resolved, you can inspect the result with `garnet diff`.
-Then run `garnet squash` to move the resolution into the conflicted commit.
+  gn new mrxqplyk
+Then use `gn resolve`, or edit the conflict markers in the file directly.
+Once the conflicts are resolved, you can inspect the result with `gn diff`.
+Then run `gn squash` to move the resolution into the conflicted commit.
 ```
 
 In the diff editor, use the arrow keys and spacebar to select all lines but the
 last. Press 'c' to save the changes and close it. You can now inspect the
-rewritten commit with `garnet diff -r @-` again, and you should see your deletion of
-the last line. Unlike `garnet squash -i`, which left the content state of the commit
-unchanged, `garnet diffedit` (typically) results in a different state, which means
+rewritten commit with `gn diff -r @-` again, and you should see your deletion of
+the last line. Unlike `gn squash -i`, which left the content state of the commit
+unchanged, `gn diffedit` (typically) results in a different state, which means
 that descendant commits may have conflicts.
 
-Another command for rewriting contents of existing commits is `garnet split`. Now
-that you've seen how `garnet squash -i` and `garnet diffedit` work, you can hopefully
+Another command for rewriting contents of existing commits is `gn split`. Now
+that you've seen how `gn squash -i` and `gn diffedit` work, you can hopefully
 figure out how it works (with the help of the instructions in the diff).
 
 ## Using an existing Git repository
 
-If you already have a local Git checkout, you can start using Garnet in that
-directory instead of cloning:
+From a mounted Garnet workspace, import branches directly from a local checkout:
 
 ```shell
-$ cd path/to/my-git-repo
-$ garnet git init
+$ gn git fetch --remote /path/to/my-git-repo
 ```
-
-This creates a [colocated
-workspace](git-compatibility.md#colocated-jujutsugit-workspaces) (`.gn/` next to
-`.git/`), so you can use both `garnet` and `git` commands in the same directory. See
-[Creating a repo backed by an existing Git
-repo](git-compatibility.md#creating-a-repo-backed-by-an-existing-git-repo) for
-more details.

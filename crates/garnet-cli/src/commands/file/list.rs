@@ -38,7 +38,7 @@ pub(crate) struct FileListArgs {
     ///
     /// All 0-argument methods of the [`TreeEntry` type][TreeEntry] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// The default template can be set by the `templates.file_list`
     /// setting.

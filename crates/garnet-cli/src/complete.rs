@@ -139,19 +139,6 @@ pub fn untracked_tags() -> Vec<CompletionCandidate> {
 
 fn untracked_refs(kind: &str, help_template: &str) -> Vec<CompletionCandidate> {
     with_jj(|jj, _settings| {
-        let remotes = jj
-            .build()
-            .arg("git")
-            .arg("remote")
-            .arg("list")
-            .output()
-            .map_err(user_error)?;
-        let remotes = String::from_utf8_lossy(&remotes.stdout);
-        let remotes = remotes
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .collect_vec();
-
         let ref_table = jj
             .build()
             .arg(kind)
@@ -173,6 +160,16 @@ fn untracked_refs(kind: &str, help_template: &str) -> Vec<CompletionCandidate> {
             .map_err(user_error)?;
         let ref_table = String::from_utf8_lossy(&ref_table.stdout);
 
+        let remotes = ref_table
+            .lines()
+            .filter_map(|line| {
+                line.split('\t')
+                    .nth(1)?
+                    .rsplit_once('@')
+                    .map(|(_, remote)| remote)
+            })
+            .unique()
+            .collect_vec();
         let mut possible_refs_to_track = Vec::new();
         let mut already_tracked_refs = HashSet::new();
 
@@ -279,9 +276,13 @@ pub fn git_remotes() -> Vec<CompletionCandidate> {
     with_jj(|jj, _| {
         let output = jj
             .build()
-            .arg("git")
-            .arg("remote")
-            .arg("list")
+            .args([
+                "bookmark",
+                "list",
+                "--all-remotes",
+                "--template",
+                r#"if(remote && remote != "git", remote ++ "\n")"#,
+            ])
             .output()
             .map_err(user_error)?;
 
@@ -289,7 +290,8 @@ pub fn git_remotes() -> Vec<CompletionCandidate> {
 
         Ok(stdout
             .lines()
-            .filter_map(|line| line.split_once(' ').map(|(name, _url)| name))
+            .sorted()
+            .dedup()
             .map(CompletionCandidate::new)
             .collect())
     })
@@ -318,7 +320,7 @@ pub fn aliases() -> Vec<CompletionCandidate> {
             // This is opinionated, but many people probably have several
             // single- or two-letter aliases they use all the time. These
             // aliases don't need to be completed and they would only clutter
-            // the output of `garnet <TAB>`.
+            // the output of `gn <TAB>`.
             .filter(|alias| alias.len() > 2)
             .filter(|alias| {
                 settings
@@ -1141,13 +1143,13 @@ pub fn revision_conflicted_files(current: &std::ffi::OsStr) -> Vec<CompletionCan
     conflicted_files_from_rev(&parse::revision_or_wc(), current)
 }
 
-/// Specific function for completing file paths for `garnet squash`
+/// Specific function for completing file paths for `gn squash`
 pub fn squash_revision_files(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let rev = parse::squash_revision().unwrap_or_else(|| "@".into());
     modified_files_from_rev(rev, current)
 }
 
-/// Specific function for completing file paths for `garnet interdiff`
+/// Specific function for completing file paths for `gn interdiff`
 pub fn interdiff_files(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let Some((from, to)) = parse::range() else {
         return Vec::new();
@@ -1166,7 +1168,7 @@ pub fn interdiff_files(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     })
 }
 
-/// Specific function for completing file paths for `garnet log`
+/// Specific function for completing file paths for `gn log`
 pub fn log_files(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     let mut rev = parse::revisions().join(")|(");
     if rev.is_empty() {
@@ -1177,7 +1179,7 @@ pub fn log_files(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     all_files_from_rev(rev, current)
 }
 
-/// Shell out to garnet during dynamic completion generation
+/// Shell out to gn during dynamic completion generation
 ///
 /// In case of errors, print them and early return an empty vector.
 fn with_jj<F>(completion_fn: F) -> Vec<CompletionCandidate>
@@ -1192,7 +1194,7 @@ where
         })
 }
 
-/// Shell out to garnet during dynamic completion generation
+/// Shell out to gn during dynamic completion generation
 ///
 /// This is necessary because dynamic completion code needs to be aware of
 /// global configuration like custom storage backends. Dynamic completion
@@ -1235,7 +1237,7 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
             .ok();
     }
     let mut config = config_env.resolve_config(&raw_config)?;
-    // skip 2 because of the clap_complete prelude: garnet -- jj <actual args...>
+    // skip 2 because of the clap_complete prelude: gn -- gn <actual args...>
     let args = std::env::args_os().skip(2);
     let args = expand_args(&ui, &app, args, &config)?;
     let arg_matches = app
@@ -1309,7 +1311,7 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
     Ok((builder, settings))
 }
 
-/// A helper struct to allow completion functions to call garnet multiple times with
+/// A helper struct to allow completion functions to call gn multiple times with
 /// different arguments.
 struct JjBuilder {
     cmd: std::path::PathBuf,
@@ -1418,7 +1420,7 @@ mod parse {
         parse_range_impl(std::env::args)
     }
 
-    // Special parse function only for `garnet squash`. While squash has --from and
+    // Special parse function only for `gn squash`. While squash has --from and
     // --to arguments, only files within --from should be completed, because
     // the files changed only in some other revision in the range between
     // --from and --to cannot be squashed into --to like that.

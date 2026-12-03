@@ -25,8 +25,8 @@ use crate::ui::Ui;
 /// as a human; it is mostly meant for scripts.
 ///
 /// If you want to see the ID of the current operation after this command, run
-/// `garnet operation log --limit 1`. However, since that command also snapshots the
-/// working copy, there would be no need to run `garnet util snapshot` first.
+/// `gn operation log --limit 1`. However, since that command also snapshots the
+/// working copy, there would be no need to run `gn util snapshot` first.
 ///
 /// ### Example of programmatic snapshotting
 ///
@@ -34,40 +34,40 @@ use crate::ui::Ui;
 ///
 /// ```bash
 /// $ echo content > new-file.txt
-/// # At this point, `garnet` does not know about `new-file.txt`.
+/// # At this point, `gn` does not know about `new-file.txt`.
 /// $ ./my-script-that-runs-jj-commands
-/// # Since the script ran `garnet` commands, the changes to `new-file.txt` have
+/// # Since the script ran `gn` commands, the changes to `new-file.txt` have
 /// # been snapshotted in an operation, which you can see with:
-/// $ garnet operation log --patch
+/// $ gn operation log --patch
 /// ```
 ///
-/// If `my-script-that-runs-jj-commands` has a "sandwich" of `garnet util snapshot`
+/// If `my-script-that-runs-jj-commands` has a "sandwich" of `gn util snapshot`
 /// at the beginning and end of the script, then the operation that captures
-/// `new-file.txt` will be distinct from the operations created by the `garnet`
-/// commands in that script. In addition, the `garnet operation log --patch` that
+/// `new-file.txt` will be distinct from the operations created by the `gn`
+/// commands in that script. In addition, the `gn operation log --patch` that
 /// you ran on the command-line after the script would also have its own
-/// operation if needed. However, without `garnet util snapshot`, these operations
+/// operation if needed. However, without `gn util snapshot`, these operations
 /// will be mixed together in the operation log. If this is important to you,
-/// then `garnet util snapshot` is useful here to explicitly trigger a snapshot.
+/// then `gn util snapshot` is useful here to explicitly trigger a snapshot.
 ///
 /// ### Checking if the operation ID changed
 ///
 /// If you want to compare "before and after" operation IDs, it may be better to
-/// use `garnet operation log --no-graph --limit 1 -T id` to query for operation
+/// use `gn operation log --no-graph --limit 1 -T id` to query for operation
 /// information, which you can store in a variable in a script. You can then
 /// compare these values as needed to figure out if anything changed during a
-/// `garnet` command, such as:
+/// `gn` command, such as:
 ///
 /// ```bash
-/// start_op_id="$(garnet op log -G -n 1 -T id)"
-/// garnet git fetch || exit
-/// fetch_op_id="$(garnet op log -G -n 1 -T id)"
+/// start_op_id="$(gn op log -G -n 1 -T id)"
+/// gn git fetch --remote "$url" || exit
+/// fetch_op_id="$(gn op log -G -n 1 -T id)"
 /// if [[ "${start_op_id}" == "${fetch_op_id}" ]]; then
 ///   # Nothing was fetched.
 ///   exit 0
 /// fi
-/// garnet rebase -r 'mutable()' -o 'trunk()'
-/// rebase_op_id="$(garnet op log -G -n 1 -T id)"
+/// gn rebase -r 'mutable()' -o 'trunk()'
+/// rebase_op_id="$(gn op log -G -n 1 -T id)"
 /// if [[ "${fetch_op_id}" == "${rebase_op_id}" ]]; then
 ///   # Nothing was rebased.
 ///   exit 0
@@ -75,7 +75,7 @@ use crate::ui::Ui;
 /// echo "Fetched and rebased!"
 /// ```
 ///
-/// Note that `garnet util snapshot` does not output an operation ID, so it is not
+/// Note that `gn util snapshot` does not output an operation ID, so it is not
 /// suitable for checks such as these.
 #[derive(clap::Args, Clone, Debug)]
 #[command(verbatim_doc_comment)]

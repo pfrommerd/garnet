@@ -1,24 +1,24 @@
 # Configuration
 
-These are the config settings available to jj/Garnet.
+These are the config settings available to `gn`.
 
 ## Config files and TOML
 
-`garnet` loads several types of config settings:
+`gn` loads several types of config settings:
 
 - The built-in settings. These cannot be edited. They can be viewed in the
-  [`cli/src/config/`][config dir] directory in `garnet`'s source repo.
+  [`cli/src/config/`][config dir] directory in `gn`'s source repo.
 
-- The user settings. These can be edited with `garnet config edit --user`. User
+- The user settings. These can be edited with `gn config edit --user`. User
   settings are located in [the user config files], which can be found with
-  `garnet config path --user`.
+  `gn config path --user`.
 
-- The repo settings. These can be edited with `garnet config edit --repo`, or found
-  with `garnet config path --repo`. For security reasons, they are not located
+- The repo settings. These can be edited with `gn config edit --repo`, or found
+  with `gn config path --repo`. For security reasons, they are not located
   inside the repo.
 
-- The workspace settings. These can be edited with `garnet config edit --workspace`,
-  or found with `garnet config path --workspace`. For security reasons, they are not
+- The workspace settings. These can be edited with `gn config edit --workspace`,
+  or found with `gn config path --workspace`. For security reasons, they are not
   located inside the workspace.
 
 - Settings from [environment variable overrides](#environment-variable-overrides)
@@ -31,7 +31,7 @@ in the list are overridden by the settings from later items if they disagree.
 Every type of config except for the built-in settings is optional.
 
 Individual config files can also be targeted with
-`garnet config {edit,set,unset} --file <PATH>`.
+`gn config {edit,set,unset} --file <PATH>`.
 
 You can enable JSON Schema validation in your editor by adding a `#:schema`
 reference at the top of your TOML config files. See [JSON Schema Support] for
@@ -199,7 +199,7 @@ You can also use a 6-digit hex code for more control over the exact color used:
 change_id = "#ff1525"
 ```
 
-`garnet` also supports colors from the [ANSI 256-color palette] as `ansi-color-<N>`,
+`gn` also supports colors from the [ANSI 256-color palette] as `ansi-color-<N>`,
 where `<N>` is a number between 0 and 255:
 
 ```toml
@@ -242,7 +242,7 @@ Which elements can be colored is not yet documented, but see the
 
 ### Default command
 
-When `garnet` is run with no explicit subcommand, the value of the
+When `gn` is run with no explicit subcommand, the value of the
 `ui.default-command` setting will be used instead. Possible values are any valid
 subcommand name, subcommand alias, or user-defined alias (defaults to `"log"`).
 
@@ -282,7 +282,7 @@ Closes #NNNN
 
 ### Duplicate commit description
 
-By default, `garnet duplicate` copies the descriptions from the original commits.
+By default, `gn duplicate` copies the descriptions from the original commits.
 You can customize this behavior by specifying the `duplicate_description`
 template, which is given a [`Commit` object](templates.md#commit-type) of the
 original commit.
@@ -304,7 +304,7 @@ Note that `description` usually ends with a `\n` if it is not blank. Use
 
 ### New commit description
 
-When `garnet new` creates a commit without an explicit `-m` message, it evaluates
+When `gn new` creates a commit without an explicit `-m` message, it evaluates
 the `new_description` template to populate the description. By default, this
 template is empty.
 
@@ -329,7 +329,7 @@ if(parents.len() > 1,
 
 ### Bookmark / tag listing order
 
-By default, `garnet bookmark list` and `garnet tag list` display bookmarks and tags
+By default, `gn bookmark list` and `gn tag list` display bookmarks and tags
 sorted alphabetically by name. You can customize this sorting behavior by
 specifying sort keys in your config file:
 
@@ -349,7 +349,7 @@ When the `--sort` option is used, the configuration is ignored.
 
 ### Bookmark advance default targets
 
-The `garnet bookmark advance` command moves bookmarks forward in the graph. The
+The `gn bookmark advance` command moves bookmarks forward in the graph. The
 default values for what bookmarks to advance and where to advance them to are:
 
 ```toml
@@ -508,7 +508,7 @@ show-path-prefix = true
 
 #### Diff stat options
 
-When using a subcommand that displays the diff stat menu like `garnet show --stat`,
+When using a subcommand that displays the diff stat menu like `gn show --stat`,
 the bar portion that renders as `++--` can be limited to a maximum width in
 characters.
 
@@ -550,11 +550,11 @@ diff-args = ["--color=always", "$left", "$right"]
 
 - If `diff-args` is not specified, `["$left", "$right"]` will be used by default.
 
-- If `diff-args = []`, `garnet` will refuse to use this tool for diff formatting.
+- If `diff-args = []`, `gn` will refuse to use this tool for diff formatting.
   This is a way to explicitly state that a certain tool (e.g. `mergiraf`) does
   not work for viewing diffs.
 
-By default `garnet` will invoke external tools with a directory containing the left
+By default `gn` will invoke external tools with a directory containing the left
 and right sides. The `diff-invocation-mode` config can change this to file by file
 invocations as follows:
 
@@ -566,7 +566,7 @@ diff-formatter = "vimdiff"
 diff-invocation-mode = "file-by-file"
 ```
 
-By default `garnet` will display a warning when the command exits with a non-success
+By default `gn` will display a warning when the command exits with a non-success
 error code. The `diff-expected-exit-codes` config can suppress this warning
 message for specific exit codes:
 
@@ -637,7 +637,7 @@ Immutable commits (other than the root commit) can be rewritten using the
 
     Using `--ignore-immutable` will allow you to rewrite any commit in the
     history, and all descendants, without warning. Use this power wisely, and
-    remember `garnet undo`.
+    remember `gn undo`.
 
 ### Behavior of prev and next commands
 
@@ -661,10 +661,10 @@ needing the original behavior.
 
 You can configure the template used when no `-T` is specified.
 
-- `templates.config_list` for `garnet config list`
-- `templates.workspace_list` for `garnet workspace list`
+- `templates.config_list` for `gn config list`
+- `templates.workspace_list` for `gn workspace list`
 
-If you want to see the config variable origin (type and path) when you do `garnet config list`
+If you want to see the config variable origin (type and path) when you do `gn config list`
 you can add this to your config:
 
 ```toml
@@ -676,7 +676,7 @@ config_list = "builtin_config_list_detailed"
 
 ### Default revisions
 
-You can configure the revisions `garnet log` would show when neither `-r` nor any paths are specified.
+You can configure the revisions `gn log` would show when neither `-r` nor any paths are specified.
 
 ```toml
 [revsets]
@@ -698,8 +698,8 @@ The default value for `revsets.log` is `builtin_log()`, which is defined as
 ### Default revisions for operation diffs
 
 You can configure the set of revisions that are considered "interesting" when
-showing the difference between two operations (e.g. in `garnet op show`,
-`garnet op diff`, or `garnet op log -p`). Revisions that are not in this set are
+showing the difference between two operations (e.g. in `gn op show`,
+`gn op diff`, or `gn op log -p`). Revisions that are not in this set are
 elided into a summary count.
 
 ```toml
@@ -714,7 +714,7 @@ The default value for `revsets.op-diff-changes-in` is
 ### Prioritize Revsets in the Log over @
 
 In some situations the default graph can be hard to read, for example when working with big merges.
-To improve this behavior you can configure which revset in the `garnet log` graph is displayed on
+To improve this behavior you can configure which revset in the `gn log` graph is displayed on
 the left instead of `@`.
 
 The following example will prioritize the change with the description "megamerge" with a fallback
@@ -729,11 +729,11 @@ log-graph-prioritize = 'coalesce(description("megamerge\n"), trunk())'
 
 You can configure the template used when no `-T` is specified.
 
-- `templates.evolog` for `garnet evolog`
-- `templates.log` for `garnet log`
-- `templates.show` for `garnet show`
-- `templates.op_log` for `garnet op log`
-- `templates.op_show` for `garnet op show`
+- `templates.evolog` for `gn evolog`
+- `templates.log` for `gn log`
+- `templates.show` for `gn show`
+- `templates.op_log` for `gn op log`
+- `templates.op_show` for `gn op show`
 
 ```toml
 [templates]
@@ -749,7 +749,7 @@ op_log = "builtin_op_log_compact"
 op_show = "builtin_op_log_compact"
 ```
 
-If you want to see the full description when you do `garnet log` you can add this to
+If you want to see the full description when you do `gn log` you can add this to
 your config:
 
 ```toml
@@ -829,7 +829,7 @@ To customize these separately, use the `format_short_commit_id()` and
 
 ```toml
 [template-aliases]
-# Uppercase change ids. `garnet` treats change and commit ids as case-insensitive.
+# Uppercase change ids. `gn` treats change and commit ids as case-insensitive.
 'format_short_change_id(id)' = 'format_short_id(id).upper()'
 ```
 
@@ -861,7 +861,7 @@ Can be customized by the `format_timestamp()` template alias.
 'format_timestamp(timestamp)' = 'timestamp.ago()'
 ```
 
-`garnet op log` defaults to relative timestamps. To use absolute timestamps, you
+`gn op log` defaults to relative timestamps. To use absolute timestamps, you
 will need to modify the `format_time_range()` template alias.
 
 ```toml
@@ -886,7 +886,7 @@ Can be customized by the `format_short_signature()` template alias.
 ### Commit timestamp
 
 Commits have both an "author timestamp" and "committer timestamp". By default,
-garnet displays the committer timestamp, but can be changed to show the author
+gn displays the committer timestamp, but can be changed to show the author
 timestamp instead.
 
 The function must return a timestamp because the return value will likely be
@@ -924,9 +924,9 @@ show-cryptographic-signatures = true
 
 ## Pager
 
-By default, garnet will paginate output that would scroll off the screen. It does
+By default, gn will paginate output that would scroll off the screen. It does
 this by passing output through `less -FRXK` on most platforms (on Windows it uses
-[the pager](#builtin-pager) that is built-in to garnet).
+[the pager](#builtin-pager) that is built-in to gn).
 
 Which pager to use can be customized by setting `ui.pager`. When choosing a
 pager, ensure that it either supports color codes or that you disable color (see
@@ -940,13 +940,13 @@ Examples:
 
 ```shell
 # Pipe output through `less -FRXK` (default on non-Windows platforms)
-$ garnet config set --user ui.pager "less -FRXK"
+$ gn config set --user ui.pager "less -FRXK"
 
 # Use the built-in pager (default on Windows)
-$ garnet config set --user ui.pager :builtin
+$ gn config set --user ui.pager :builtin
 
 # Use `$PAGER` environment variable if set (on non-Windows platforms)
-$ garnet config set --user ui.pager '["sh", "-c", "exec ${PAGER:-less -FRXK}"]'
+$ gn config set --user ui.pager '["sh", "-c", "exec ${PAGER:-less -FRXK}"]'
 ```
 
 Additionally, paging behavior can be toggled via `ui.paginate` like so:
@@ -963,7 +963,7 @@ paginate = "never"
 
 Our builtin pager is based on
 [`streampager`](https://github.com/markbt/streampager/) but is configured within
-`garnet`'s config. It is configured via the `ui.streampager` table.
+`gn`'s config. It is configured via the `ui.streampager` table.
 
 #### Key bindings
 
@@ -984,7 +984,7 @@ The built-in pager does not support mouse input.
 #### Wrapping config
 
 Wrapping performed by the pager happens *in addition to* any
-wrapping that `garnet` itself does.
+wrapping that `gn` itself does.
 
 ```toml
 [ui.streampager]
@@ -1051,7 +1051,7 @@ You can define aliases for commands, including their arguments. For example:
 
 ```toml
 [aliases]
-# `garnet l` shows commits on the working-copy commit's (anonymous) bookmark
+# `gn l` shows commits on the working-copy commit's (anonymous) bookmark
 # compared to the `main` bookmark
 l = ["log", "-r", "(main..@):: | (main..@)-"]
 ```
@@ -1077,8 +1077,8 @@ l.definition = ["log", "-r", "(main..@):: | (main..@)-"]
 l.doc = "Log pending changes"
 ```
 
-This alias syntax can only run a single garnet command. However, you may want to
-execute multiple garnet commands with a single alias, or run arbitrary scripts that
+This alias syntax can only run a single gn command. However, you may want to
+execute multiple gn commands with a single alias, or run arbitrary scripts that
 complement your version control workflow. This can be done, but be aware of the
 danger:
 
@@ -1086,21 +1086,21 @@ danger:
 
     The following technique just provides a convenient syntax for running
     arbitrary code on your system. Using it irresponsibly may cause damage
-    ranging from breaking the behavior of `garnet undo` to wiping your file system.
+    ranging from breaking the behavior of `gn undo` to wiping your file system.
     Exercise the same amount of caution while writing these aliases as you would
     when typing commands into the terminal!
 
     This feature may be removed or replaced by an embedded scripting language in
     the future.
 
-The command `garnet util exec` will simply run any command you pass to it as an
+The command `gn util exec` will simply run any command you pass to it as an
 argument. Additional arguments are passed through. Here are some examples:
 
 ```toml
 [aliases]
-my-script = ["util", "exec", "--", "my-jj-script"]
+my-script = ["util", "exec", "--", "my-gn-script"]
 #                            ^^^^
-# This makes sure that flags are passed to your script instead of parsed by garnet.
+# This makes sure that flags are passed to your script instead of parsed by gn.
 my-inline-script = ["util", "exec", "--", "bash", "-c", """
 set -euo pipefail
 echo "Look Ma, everything in one file!"
@@ -1117,8 +1117,8 @@ echo "args: $@"
 ### Disabling aliases
 
 Sometimes you may want to disable an alias, such as a built-in alias that you
-prefer not to use (for example, `garnet des<tab>` may result in `garnet desc<cursor>`
-instead of `garnet describe <cursor>` because there are two possible completions,
+prefer not to use (for example, `gn des<tab>` may result in `gn desc<cursor>`
+instead of `gn describe <cursor>` because there are two possible completions,
 `desc` and `describe`, with the same prefix) or an alias defined in an earlier
 config that you want to disable in a later layer (such as in a repo config or
 in a [conditional variables](#conditional-variables) scope). To do so, set
@@ -1130,7 +1130,7 @@ desc.enabled = false
 
 best-log = {
   enabled = false,  # WIP; don't enable yet
-  doc = "The best `garnet log`",
+  doc = "The best `gn log`",
   definition = ["log", "-r", "the_perfect_revset()"]
 }
 ```
@@ -1187,13 +1187,13 @@ The following variables will be substituted:
 ## Editing diffs
 
 The `ui.diff-editor` setting affects the default tool used for editing diffs
-(e.g. `garnet split`, `garnet squash -i`). If it is not set, the special value
+(e.g. `gn split`, `gn squash -i`). If it is not set, the special value
 `:builtin` is used. It launches a built-in TUI tool (known as [scm-diff-editor])
 to edit the diff in your terminal.
 
 [scm-diff-editor]: https://github.com/arxanas/scm-record?tab=readme-ov-file#scm-diff-editor
 
-You can try a different tool temporarily by doing e.g. `garnet split --tool meld` or
+You can try a different tool temporarily by doing e.g. `gn split --tool meld` or
 you can set the option to change the default. This requires that you have an
 appropriate tool installed, see for example [the instructions for using
 Meld](#using-meld-as-a-diff-editor).
@@ -1217,7 +1217,7 @@ program = "/path/to/meld" # May be necessary if `meld` is not in the PATH
 edit-args = ["--newtab", "$left", "$right"]
 ```
 
-`garnet` makes the following substitutions:
+`gn` makes the following substitutions:
 
 - `$left` is a directory containing the original contents before any changes.
 
@@ -1226,7 +1226,7 @@ edit-args = ["--newtab", "$left", "$right"]
 
 - If no `edit-args` are specified, `["$left", "$right"]` are set by default.
 
-- If `edit-args = []`, `garnet` will refuse to use this tool for diff editing. This is a way to explicitly state that a certain tool (e.g. `mergiraf`) does not work for diff editing.
+- If `edit-args = []`, `gn` will refuse to use this tool for diff editing. This is a way to explicitly state that a certain tool (e.g. `mergiraf`) does not work for diff editing.
 
 Like diff viewing, diff editors are invoked with a directory containing the left
 and right sides by default. The `edit-invocation-mode` config controls this
@@ -1314,18 +1314,18 @@ and an editing pane in the middle. This allow you to see both sides of the
 original diff while editing.
 
 If you use `ui.diff-editor = "meld-3"`, note that you can still get the 2-pane
-Meld view using `garnet diff --tool meld`. `diffedit3` has a button you can use to
+Meld view using `gn diff --tool meld`. `diffedit3` has a button you can use to
 switch to a 2-pane view.
 
 To configure other diff editors in this way, you can include `$output` together
-with `$left` and `$right` in `merge-tools.TOOL.edit-args`. `garnet` will replace
+with `$left` and `$right` in `merge-tools.TOOL.edit-args`. `gn` will replace
 `$output` with the directory where the diff editor will be expected to put the
 result of the user's edits. Initially, the contents of `$output` will be the
 same as the contents of `$right`.
 
 ### `JJ-INSTRUCTIONS`
 
-When editing a diff, garnet will include a synthetic file called `JJ-INSTRUCTIONS`
+When editing a diff, gn will include a synthetic file called `JJ-INSTRUCTIONS`
 in the diff with instructions on how to edit the diff. Any changes you make to
 this file will be ignored. To suppress the creation of this file, set
 `ui.diff-instructions = false`.
@@ -1341,11 +1341,11 @@ obtained as follows:
 
 - **Mac OS:** Install Homebrew and run `brew install --cask meld`.
   This will install both an app in `/Applications/Meld.app` and the command-line
-  `meld` command that `garnet` uses. You can read about [more details and other
+  `meld` command that `gn` uses. You can read about [more details and other
   options](https://gist.github.com/ilyagr/1b40f6061d8ad320cee4c12843df1a23) but,
   as of this writing, this is by far the easiest.
 
-`garnet` has two diff editing configurations that use Meld: `meld` for a 2-pane view
+`gn` has two diff editing configurations that use Meld: `meld` for a 2-pane view
 and `meld-3` for a [three-pane view](#experimental-3-pane-diff-editing).
 
 There is also a `meld` [merge tool](#3-way-merge-tools-for-conflict-resolution)
@@ -1366,7 +1366,7 @@ experience, you can follow [instructions from the Wiki] to configure the
 ## 3-way merge tools for conflict resolution
 
 The `ui.merge-editor` key specifies the tool used for three-way merge tools
-by `garnet resolve`. For example:
+by `gn resolve`. For example:
 
 ```toml
 [ui]
@@ -1396,7 +1396,7 @@ The following tools can be used out of the box, as long as they are installed:
 
 Using VS Code as a merge tool works well with VS Code's [Remote
 Development](https://code.visualstudio.com/docs/remote/remote-overview)
-functionality, as long as `garnet` is called from VS Code's terminal.
+functionality, as long as `gn` is called from VS Code's terminal.
 
 ### Setting up a custom merge tool
 
@@ -1422,10 +1422,10 @@ program = "vim"
 merge-tool-edits-conflict-markers = true    # See below for an explanation
 ```
 
-`garnet` makes the following substitutions:
+`gn` makes the following substitutions:
 
 - `$output` (REQUIRED) is replaced with the name of the file that the merge tool
-  should output. `garnet` will read this file after the merge tool exits.
+  should output. `gn` will read this file after the merge tool exits.
 
 - `$left` and `$right` are replaced with the paths to two files containing the
   content of each side of the conflict.
@@ -1435,7 +1435,7 @@ merge-tool-edits-conflict-markers = true    # See below for an explanation
 
 - `$marker_length` is replaced with the length of the conflict markers which
   should be used for the file. This can be useful if the merge tool parses
-  and/or generates conflict markers. Usually, `garnet` uses conflict markers of
+  and/or generates conflict markers. Usually, `gn` uses conflict markers of
   length 7, but they can be longer if necessary to make parsing unambiguous.
 
 - `$path` is replaced with the path in the repository at which the file
@@ -1450,8 +1450,8 @@ resolution.
 
 By default, the merge tool starts with an empty output file. If the tool puts
 anything into the output file and exits with the 0 exit code,
-`garnet` assumes that the conflict is fully resolved, while if the tool exits with
-a non-zero exit code, `garnet` assumes that the merge should be canceled.
+`gn` assumes that the conflict is fully resolved, while if the tool exits with
+a non-zero exit code, `gn` assumes that the merge should be canceled.
 This is appropriate for most graphical merge tools.
 
 For merge tools which try to automatically resolve conflicts without user input,
@@ -1459,20 +1459,20 @@ this behavior may not be desired. For instance, some automatic merge tools use
 an exit code of 1 to indicate that some conflicts were unable to be resolved and
 that the output file should contain conflict markers. In that case, you could
 set the config option `merge-tools.TOOL.merge-conflict-exit-codes = [1]` to tell
-`garnet` to expect conflict markers in the output file if the exit code is 1. If a
-merge tool produces output using Git's "diff3" conflict style, `garnet` should be
-able to parse it correctly, so many Git merge drivers should be usable with `garnet`
+`gn` to expect conflict markers in the output file if the exit code is 1. If a
+merge tool produces output using Git's "diff3" conflict style, `gn` should be
+able to parse it correctly, so many Git merge drivers should be usable with `gn`
 as well.
 
 Some tools (e.g. `vimdiff`) can present a multi-way diff but don't resolve
-conflict themselves. When using such tools, `garnet`
+conflict themselves. When using such tools, `gn`
 can help you by populating the output file with conflict markers before starting
 the merge tool (instead of leaving the output file empty and letting the merge
 tool fill it in). To do that, set the
 `merge-tools.vimdiff.merge-tool-edits-conflict-markers = true` option.
 
 With this option set, if the output file still contains conflict markers after
-the conflict is done, `garnet` assumes that the conflict was only partially resolved
+the conflict is done, `gn` assumes that the conflict was only partially resolved
 and parses the conflict markers to get the new state of the conflict. The
 conflict is considered fully resolved when there are no conflict markers left.
 The conflict marker style can also be customized per tool using the
@@ -1481,7 +1481,7 @@ The conflict marker style can also be customized per tool using the
 
 ## Code formatting and other file content transformations
 
-The `garnet fix` command allows you to efficiently rewrite files in complex commit
+The `gn fix` command allows you to efficiently rewrite files in complex commit
 graphs with no risk of introducing conflicts, using tools like `clang-format` or
 `prettier`. The tools run as subprocesses that take a file content on standard
 input and repeat it, with any desired changes, on standard output.
@@ -1501,11 +1501,11 @@ values have the following properties:
   to an executable file. Arguments can contain these variables that will be
   replaced:
   - `$root` will be replaced with the workspace root path (the directory
-    containing the .garnet directory).
+    containing the .gn directory).
   - `$path` will be replaced with the repo-relative path of the file being
     fixed. It is useful to provide the path to tools that include the path in
     error messages, or behave differently based on the directory or file name.
-- `patterns`: List of filesets (see: `garnet help -k filesets`), determining which
+- `patterns`: List of filesets (see: `gn help -k filesets`), determining which
   files the tool will affect based on their path. If this list is empty, no
   files will be affected by the tool. If there are multiple patterns, the tool
   is applied only once to each file in the union of the patterns.
@@ -1533,7 +1533,7 @@ values have the following properties:
   Setting this to `true` is useful if the tool should run regardless of diffs
   (e.g., to sort imports, or run with `--include-unchanged-files`).
 
-`garnet fix` provides the file content anonymously on standard input, but the name
+`gn fix` provides the file content anonymously on standard input, but the name
 of the file being formatted may be important for include sorting or other output
 like error messages. To address this, you can use the `$root` and `$path` in
 your arguments.
@@ -1552,7 +1552,7 @@ patterns = ["glob:'**/*.c'",
 
 ### Sort and remove duplicate lines from a file
 
-`garnet fix` can also be used with tools that are not considered code formatters.
+`gn fix` can also be used with tools that are not considered code formatters.
 
 Suppose you have a list of words in a text file in your repository, and you want
 to keep the file sorted alphabetically and remove any duplicate words.
@@ -1565,7 +1565,7 @@ patterns = ["word_list.txt"]
 
 ### Enforce code formatting on modified lines
 
-You can configure `garnet fix` to run a formatter only on the modified lines of a
+You can configure `gn fix` to run a formatter only on the modified lines of a
 file, rather than formatting the entire file. This is particularly useful for
 avoiding unrelated formatting changes in untouched parts of a file.
 
@@ -1577,11 +1577,11 @@ these arguments repeated for each modified line range (e.g. `--lines=10-20
 Additionally, you can use `run-tool-if-zero-line-ranges` to control the
 behavior when a diff results in zero line ranges (which can happen when lines
 are only deleted or with `--include-unchanged-files`). If `false` (the default),
-`garnet` will skip the tool entirely for that file. If `true`, `garnet` will run the tool
+`gn` will skip the tool entirely for that file. If `true`, `gn` will run the tool
 even when there are zero line ranges calculated. This is useful for tools that
 perform file-wide operations, such as import sorting.
 
-Note that you can use the `--all-lines` CLI flag for `garnet fix` to ignore these
+Note that you can use the `--all-lines` CLI flag for `gn fix` to ignore these
 line ranges and format the entire modified file instead.
 
 Example of `clang-format` with line ranges:
@@ -1651,18 +1651,18 @@ patterns = ["glob:'**/*.rs'"]
 Then to use the tool in a specific repository, set the `enabled` config:
 
 ```shell
-$ garnet config set --repo fix.tools.rustfmt.enabled true
+$ gn config set --repo fix.tools.rustfmt.enabled true
 ```
 
 ## `run`: Running commands across revisions {: #run }
 
-The `garnet run` command executes a command against each revision in a set,
+The `gn run` command executes a command against each revision in a set,
 checking out each one into an isolated working copy, running the command, and
 amending the revision with any resulting changes.
 
 ### `run.jobs`: Default parallelism {: #run.jobs }
 
-By default `garnet run` processes one revision at a time. You can increase
+By default `gn run` processes one revision at a time. You can increase
 parallelism with the `run.jobs` setting:
 
 ```toml
@@ -1674,15 +1674,18 @@ The value must be a positive integer. The `--jobs` / `-j` CLI flag overrides
 this setting for a single invocation:
 
 ```shell
-garnet run -j 4 -- cargo fmt
+gn run -j 4 -- cargo fmt
 ```
 
 ## Commit Signing
 
-`garnet` can be configured to sign and verify the commits it creates using either
+`gn` can be configured to sign and verify the commits it creates using either
 GnuPG or SSH signing keys.
 
-To do this you need to configure a signing backend.
+Garnet defaults to SSH signing with `~/.ssh/id_ed25519.pub`. For a mount,
+load the matching private key into your SSH agent so signing can run without
+prompting. To select a different key, set `signing.key`; to use GnuPG, set
+`signing.backend` as shown below.
 
 Setting the backend to `"none"` disables signing.
 
@@ -1787,12 +1790,12 @@ backends.ssh.revocation-list = "/path/to/revocation-list"
 
 ### Manually signing commits
 
-You can use [`garnet sign`](./cli-reference.md#jj-sign)/[`garnet unsign`](./cli-reference.md#jj-unsign)
+You can use [`gn sign`](./cli-reference.md#gn-sign)/[`gn unsign`](./cli-reference.md#gn-unsign)
 to sign/unsign commits manually.
 
 !!! warning
 
-    `garnet sign` always signs commits, even if they are already signed by the
+    `gn sign` always signs commits, even if they are already signed by the
     user. While this is cumbersome for users signing via hardware devices, we
     cannot reliably check if a commit is already signed without creating a
     signature (see [this issue](https://github.com/jj-vcs/jj/issues/5786)).
@@ -1841,7 +1844,7 @@ the push starts. If the push fails, the commits stay signed and retrying
 does not have to sign them again. If nothing needs signing, no extra
 transaction is created.
 
-Because signing and pushing are separate operations, `garnet undo` of the push
+Because signing and pushing are separate operations, `gn undo` of the push
 operation would not undo the commit signatures.
 
 ## Commit Signature Verification
@@ -1866,7 +1869,7 @@ Colocation allows some amount of two-way interoperability, but it can perform
 worse in large repos.
 
 The setting `git.colocate` is a boolean option that controls whether or not the
-`garnet git init` and `garnet git clone` commands should create colocated workspace by
+`gn git init` and `gn git clone` commands should create colocated workspace by
 default. Set `git.colocate` to `false` to disable it.
 
 See [Colocated Garnet/Git workspaces](git-compatibility.md#colocated-jujutsugit-workspaces)
@@ -1889,142 +1892,23 @@ all code forges support SHA-256 repositories yet.
 [objects]: https://git-scm.com/book/en/v2/Git-Internals-Git-Objects
 [transition]: https://git-scm.com/docs/hash-function-transition
 
-### Default remotes for `garnet git fetch` and `garnet git push`
+### Git fetch and push destinations
 
-By default, if a single remote exists it is used for `garnet git fetch` and `garnet git
-push`; however if multiple remotes exist, the default remote is assumed to be
-named `"origin"`, just like in Git. Sometimes this is undesirable, e.g. when you
-want to fetch from a different remote than you push to, such as a GitHub fork.
-
-To change this behavior, you can modify the [repository
-configuration](#config-files-and-toml) variable `git.fetch`, which can be a
-single remote, or a list of remotes to fetch from multiple places:
+Pass the Git repository URL or a local repository path on every invocation:
 
 ```sh
-garnet config set --repo git.fetch "upstream"
-garnet config set --repo git.fetch '["origin", "upstream"]'
+gn git fetch --remote /path/to/project.git
+gn git push --remote /path/to/project.git --bookmark main
 ```
 
-By default, the specified pattern matches remote names with glob syntax. You can
-also use other [string pattern syntax](revsets.md#string-patterns):
+Fetch imports branches as tracked bookmarks. Push uses the last known branch
+positions for that endpoint, including when the same bookmark exists in several
+Git repositories. After upgrading from named remotes, fetch once using the URL
+to establish those positions before pushing.
 
-```sh
-garnet config set --repo git.fetch "regex:'^(remote|upstream)'"
-garnet config set --repo git.fetch '["remote*", "upstream*"]'
-```
+### Automatic local bookmark creation on `gn git clone`
 
-Similarly, you can also set the variable `git.push` to cause `garnet git push` to
-push to a different remote:
-
-```sh
-garnet config set --repo git.push "github"
-garnet config set --repo git.push "regex:'^(remote|upstream)'"
-garnet config set --repo git.push '["remote*", "upstream*"]'
-```
-
-### Default bookmarks and tags to fetch
-
-You can configure which bookmarks and tags to fetch by default per remote, using
-the `remotes.<name>.fetch-bookmarks`/`fetch-tags` config. The value is a [string
-pattern](./revsets.md#string-patterns) that matches the names of the bookmarks
-and tags to fetch. If `remotes.<name>.fetch-bookmarks` is not configured, the
-default fetch refspecs for the remotes are read from the Git configuration.
-
-The glob pattern supports only `*` (other wildcard characters like `?` are *not*
-supported). You can combine patterns with logical operators to specify multiple
-bookmarks and tags, but only union and negative intersection are supported.
-
-```toml
-[remotes.origin]
-fetch-bookmarks = "~gh-pages"
-fetch-tags = "v*"
-```
-
-### Automatic tracking of bookmarks
-
-You can configure which bookmarks to track automatically per remote, using the
-`remotes.<name>.auto-track-bookmarks` config. The value is a
-[string pattern](./revsets.md#string-patterns) that matches the names of the
-bookmarks to track. This setting is applied to all new bookmarks, including ones
-created locally and ones fetched from the remote. For example:
-
-```toml
-[remotes.origin]
-auto-track-bookmarks = "*"
-```
-
-This will simply track all bookmarks for the remote "origin". There are various
-reasons to restrict which bookmarks to track:
-
-- When collaborating with other people via the same remote, you may not want to
-  track all the bookmarks of your collaborators. Similarly, you may not want to
-  push some of your bookmarks to the remote at all; these may only be intended
-  for local use. Many people use a "personal prefix" in their bookmark names.
-  This marks a bookmark as belonging to one person, making it possible to track
-  and push only bookmarks with that prefix. For example, Alice may set her
-  configuration like so:
-
-  ```toml
-  [remotes.origin]
-  auto-track-bookmarks = "alice/*"
-  ```
-
-  That way, bookmarks pushed by other people (who probably use a different
-  prefix or none at all) are not tracked automatically. At the same time, Alice
-  can create bookmarks without the prefix for local-only use. You can also
-  configure Garnet to use your prefix for generated bookmark names; see the
-  section
-  ["Generated bookmark names on push"](#generated-bookmark-names-on-push).
-
-- Another reason to restrict the bookmarks to track may be that you're not
-  collaborating with people using the same remote, but a different one. For
-  example, if you make a fork on GitHub, your fork will usually be called
-  "origin", while the repository you forked from is usually called "upstream".
-  In that case, you may want to track all bookmarks from your fork, but only the
-  "main" bookmark from upstream. Here's an example how to achieve that:
-
-  ```toml
-  [remotes.origin]
-  auto-track-bookmarks = "*"
-  [remotes.upstream]
-  auto-track-bookmarks = "main"
-  ```
-
-- If you're collaborating with people on the same remote, but your bookmark
-  names don't follow a pattern that allows a bookmark's "owner" to be identified
-  (e.g. `alice/*`), you can use `auto-track-created-bookmarks` instead:
-
-  ```toml
-  [remotes.origin]
-  auto-track-created-bookmarks = "*"
-  ```
-
-  This pattern will only apply to bookmarks you create with `garnet bookmark create`
-  and `garnet bookmark set`. The disadvantage of this option is the fact that you
-  will have to track your own bookmarks manually if you fetch them from the
-  remote. This may happen regularly if you use multiple computers to work on the
-  same project.
-
-- Lastly, you may be working on various projects with different conventions for
-  bookmark names. In that case, it can be handy to apply different configuration
-  to different (groups of) repositories. Read about how to do that in the
-  section ["Conditional variables"](#conditional-variables).
-
-### Default revisions to push
-
-You can configure the default target revisions to push. By default, any tracking
-bookmarks and tags pointing to these revisions are pushed.
-
-The `remote` symbol expands to the name of the remote (e.g. `"origin"`).
-
-```toml
-[revsets]
-git-push = 'remote_bookmarks(remote=exact:remote)..@'
-```
-
-### Automatic local bookmark creation on `garnet git clone`
-
-When cloning a new Git repository, `garnet` by default creates a local bookmark
+When cloning a new Git repository, `gn` by default creates a local bookmark
 tracking the default remote bookmark (such as `main` for `main@origin`.) If you
 aren't going to update the `main` bookmark locally, the tracking bookmark isn't
 necessary.
@@ -2038,7 +1922,7 @@ track-default-bookmark-on-clone = false
 
 ### Abandon commits that became unreachable in Git
 
-By default, when `garnet` imports refs from Git, it will look for commits that used
+By default, when `gn` imports refs from Git, it will look for commits that used
 to be [reachable][reachable] but no longer are reachable. Those commits will
 then be abandoned, and any descendant commits will be rebased off of them (as
 usual when commits are abandoned). You can disable this behavior and instead
@@ -2053,7 +1937,7 @@ abandon-unreachable-commits = false
 
 ### Replicating evolution history for fetched or imported Git commits
 
-By default, when `garnet` imports commits from Git, it attempts to reconstruct their
+By default, when `gn` imports commits from Git, it attempts to reconstruct their
 evolution history using change IDs. If you are importing a large number of
 commits, you can temporarily disable this behavior to improve performance:
 
@@ -2061,20 +1945,6 @@ commits, you can temporarily disable this behavior to improve performance:
 [git]
 record-synthetic-predecessors = false
 ```
-
-### Generated bookmark names on push
-
-`garnet git push --change` generates bookmark names with a prefix of "push-" by
-default. You can pick a different prefix and formatting by setting the
-`templates.git_push_bookmark` template. For example:
-
-```toml
-[templates]
-git_push_bookmark = '"martinvonz/push-" ++ change_id.short()'
-```
-
-This template should include expressions like `change_id` to generate unique and
-stable bookmark.
 
 ### Set of private commits
 
@@ -2110,7 +1980,7 @@ executable-path = "/path/to/git"
 
 ### Default remote
 
-To configure the default remote that `garnet gerrit upload` will push to, set
+To configure the default remote that `gn gerrit upload` will push to, set
 `gerrit.default-remote`. This can be overridden with the `--remote` option.
 
 ```toml
@@ -2120,7 +1990,7 @@ default-remote = "gerrit"
 
 ### Default remote branch
 
-To configure the default branch that `garnet gerrit upload` will push to, set
+To configure the default branch that `gn gerrit upload` will push to, set
 `gerrit.default-remote-branch`. This can be overridden with the
 `--remote-branch` option.
 
@@ -2133,7 +2003,7 @@ default-remote-branch = "main"
 
 Since version 3.3.1 Gerrit supports an alternative to the `Change-Id` trailer,
 using a [`Link` trailer][Gerrit Link trailer] in the format of
-`<review-url>/id/I<change-id>`. To have `garnet gerrit upload` automatically add a
+`<review-url>/id/I<change-id>`. To have `gn gerrit upload` automatically add a
 `Link` trailer instead of a `Change-Id` trailer, set `gerrit.review-url` to the
 URL preview you'd like to use.
 
@@ -2143,7 +2013,7 @@ review-url = "https://review.gerrithub.io/your/project"
 ```
 
 Note that if a `Change-Id` or `Link` trailer already exists in a change, then
-`garnet gerrit upload` will not add any trailer.
+`gn gerrit upload` will not add any trailer.
 
 [Gerrit Link trailer]: https://gerrit-documentation.storage.googleapis.com/Documentation/3.3.1/cmd-hook-commit-msg.html
 
@@ -2151,7 +2021,7 @@ Note that if a `Change-Id` or `Link` trailer already exists in a change, then
 
 ### Granularity of hunks
 
-`garnet` by default resolves content conflicts by splitting text into line-level
+`gn` by default resolves content conflicts by splitting text into line-level
 hunks and merge them. This can be configured to split hunks further into
 word-level hunks.
 
@@ -2165,7 +2035,7 @@ hunk-level = "line"
 
 ### Resolution of same-change conflicts
 
-`garnet` by default resolves conflicts if all sides made the same change. This
+`gn` by default resolves conflicts if all sides made the same change. This
 matches what Git and Mercurial do (in the 3-way case at least), but not what
 Darcs does. See the technical docs on the
 [same-change rule](technical/conflicts.md#same-change-rule) for background and
@@ -2183,11 +2053,11 @@ same-change = "accept"
 
 ## Converge settings
 
-The `garnet converge` command attempts to resolve divergence by replacing two or
+The `gn converge` command attempts to resolve divergence by replacing two or
 more divergent commits with a single commit. The command accepts a
 `--revisions REVSET` argument, and looks for divergence within the commits that
 match that revset. The `--revisions` argument is optional. By default
-`garnet converge` uses the `revsets.converge` revset:
+`gn converge` uses the `revsets.converge` revset:
 
 ```toml
 [revsets]
@@ -2197,7 +2067,7 @@ converge = "mutable() & divergent()"
 ## Filesystem monitor
 
 In large repositories, it may be beneficial to use a "filesystem monitor" to
-track changes to the working copy. This allows `garnet` to take working copy
+track changes to the working copy. This allows `gn` to take working copy
 snapshots without having to rescan the entire working copy.
 
 This is governed by the `fsmonitor.backend` option. Currently, the valid values
@@ -2209,7 +2079,7 @@ To configure the Watchman filesystem monitor, set
 `fsmonitor.backend = "watchman"`. Ensure that you have [installed the Watchman
 executable on your system](https://facebook.github.io/watchman/docs/install).
 
-You can configure `garnet` to use watchman triggers to automatically create
+You can configure `gn` to use watchman triggers to automatically create
 snapshots on filesystem changes by setting
 `fsmonitor.watchman.register-snapshot-trigger = true`.
 
@@ -2224,12 +2094,12 @@ register-snapshot-trigger = true
 ```
 
 You can check whether Watchman is enabled and whether it is installed correctly
-using `garnet debug watchman status`.
+using `gn debug watchman status`.
 
 Note: `watchman` heavily uses `inotify` and sets up a user watch per-file. On
 large repositories, this may cause `watchman` to fail and commands like
-`garnet status` to take longer than expected. If you experience this run
-`garnet debug watchman status` and tune your `inotify` limits.
+`gn status` to take longer than expected. If you experience this run
+`gn debug watchman status` and tune your `inotify` limits.
 
 ## Snapshot settings
 
@@ -2242,16 +2112,16 @@ get automatically tracked when they're added to the working copy. See the
 [ignore files](working-copy.md#ignored-files) are never tracked automatically.
 
 If you set `snapshot.auto-track` to a non-default value, untracked files can be
-tracked with `garnet file track`.
+tracked with `gn file track`.
 
-You can use `garnet file untrack` to untrack a file while keeping it in the working
+You can use `gn file untrack` to untrack a file while keeping it in the working
 copy. However, first [ignore](working-copy.md#ignored-files) them or remove them
 from the `snapshot.auto-track` patterns; otherwise they will be immediately
 tracked again.
 
 ### Maximum size for new files
 
-By default, as an anti-footgun measure, `garnet` will refuse to add new files to the
+By default, as an anti-footgun measure, `gn` will refuse to add new files to the
 snapshot that are larger than a certain size; the default is 1MiB. This can be
 changed by setting `snapshot.max-new-file-size` to a different value. For
 example:
@@ -2274,8 +2144,8 @@ Setting this value to zero will disable the limit entirely.
 ### Automatic update of stale working copies
 
 When a working copy becomes stale (meaning the working copy's recorded commit is
-no longer the current commit for that workspace), `garnet` will normally prompt you
-to update it with `garnet workspace update-stale`. You can configure `garnet` to
+no longer the current commit for that workspace), `gn` will normally prompt you
+to update it with `gn workspace update-stale`. You can configure `gn` to
 automatically update stale working copies by setting:
 
 ```toml
@@ -2339,50 +2209,50 @@ exec-bit-change = "respect" | "ignore" | "auto" (default)
 On Unix systems, files have a permission bit for whether they are executable as
 scripts or binary code. Garnet stores this state in the repository and will
 update it for files as you operate on a repository. If you set your working
-copy to a commit where a file is recorded as executable or not, `garnet` will
+copy to a commit where a file is recorded as executable or not, `gn` will
 adjust the permission of that file. If you change a file's executable bit
-through the filesystem, `garnet` will record that change when taking a snapshot.
+through the filesystem, `gn` will record that change when taking a snapshot.
 
 Setting this to `"ignore"` will make Garnet ignore the executable bit on the
-filesystem when updating the state for the repository. In addition, `garnet` will
+filesystem when updating the state for the repository. In addition, `gn` will
 not attempt to modify a file's executable bit and will add new files as
 "not executable." This is already the behavior on Windows, and having the
 option to enable this behavior is useful for Unix users dual-booting Windows,
 Windows users accessing files from WSL, or anyone experimenting with other
 filesystem configurations.
 
-On Unix if `"auto"` is set (the default), `garnet` will try to detect whether the
+On Unix if `"auto"` is set (the default), `gn` will try to detect whether the
 filesystem supports changing executable bits to choose between `"respect"` or
 `"ignore"`. On errors, we assume `"respect"`, except if permission was denied
 which will assume `"ignore"`.
 
 On Windows, files have no executable bit so this option is unused.
 
-You can always use `garnet file chmod` to update the recorded executable bit for a
-file manually. If this option is `"respect"`, `garnet` will also attempt to
+You can always use `gn file chmod` to update the recorded executable bit for a
+file manually. If this option is `"respect"`, `gn` will also attempt to
 propagate that change to the filesystem.
 
 Note that if you modify a file's executable bit before changing this setting
-from `"ignore"` or  `"auto"` to `"respect"`, `garnet` may not update the stored
+from `"ignore"` or  `"auto"` to `"respect"`, `gn` may not update the stored
 executable bit until you modify the file's contents or update its modification
 time, e.g. with `touch`.
 
-## Ways to specify `garnet` config: details
+## Ways to specify `gn` config: details
 
 ### User config files
 
 An easy way to find the user config file/directory is:
 
 ```bash
-garnet config path --user
+gn config path --user
 ```
 
-On all platforms, the user's global `garnet` configurations are by default loaded in
+On all platforms, the user's global `gn` configurations are by default loaded in
 the following precedence order (with later configs overriding earlier ones):
 
-- `$HOME/.jjconfig.toml`
-- `<PLATFORM_SPECIFIC>/jj/config.toml` (preferred)
-- `<PLATFORM_SPECIFIC>/jj/conf.d/*.toml`
+- `$HOME/.gnconfig.toml`
+- `<PLATFORM_SPECIFIC>/gn/config.toml` (preferred)
+- `<PLATFORM_SPECIFIC>/gn/conf.d/*.toml`
 
 where `$HOME` represents the user's home directory (`%USERPROFILE%` on Windows),
 and `<PLATFORM_SPECIFIC>` represents the platform-specific configuration
@@ -2392,17 +2262,17 @@ recommended for better integration with platform services.
 The files in the `conf.d` directory are loaded in lexicographic order. This
 allows configs to be split across multiple files and combines well with
 [Conditional Variables](#conditional-variables). Modifying user configuration
-with `garnet config {edit,set,unset} --user` targets the primary user config file
+with `gn config {edit,set,unset} --user` targets the primary user config file
 (or the first loaded file in `conf.d/`). Individual files in `conf.d/` can be
 targeted with `--file <PATH>`.
 
 | Platform        | Location of `<PLATFORM_SPECIFIC>` dir | Example config file location                              |
 | :-------------- | :------------------------------------ | :-------------------------------------------------------- |
-| Linux and macOS | `$XDG_CONFIG_HOME` or `$HOME/.config` | `/home/alice/.config/jj/config.toml`                      |
-| Windows         | `{FOLDERID_RoamingAppData}`           | `C:\Users\Alice\AppData\Roaming\jj\config.toml`           |
+| Linux and macOS | `$XDG_CONFIG_HOME` or `$HOME/.config` | `/home/alice/.config/gn/config.toml`                      |
+| Windows         | `{FOLDERID_RoamingAppData}`           | `C:\Users\Alice\AppData\Roaming\gn\config.toml`           |
 
-The location of the `garnet` user config files/directories can also be overridden
-with the `JJ_CONFIG` environment variable. If the environment variable is set
+The location of the `gn` user config files/directories can also be overridden
+with the `GN_CONFIG` environment variable. If the environment variable is set
 (even to an empty string), it will be used instead of any configuration files in
 the default locations. It can be a path to a TOML file or a directory of TOML
 files, which will be loaded in lexicographic order and merged. Multiple paths
@@ -2412,32 +2282,32 @@ user-level and system-level config files; repo and workspace configs are
 unaffected and will continue to be loaded from their respective locations.
 (There is no environment variable to disable repo or workspace configs.)
 
-For example, the following could be used to run `garnet` without loading any user or
+For example, the following could be used to run `gn` without loading any user or
 system configs:
 
 ```bash
-# Ignores any settings specified in `{PLATFORM,/etc}/jj/{config.toml,conf.d/*.toml}`,
+# Ignores any settings specified in `{PLATFORM,/etc}/gn/{config.toml,conf.d/*.toml}`,
 # but still loads repo and workspace configs.
-JJ_CONFIG= garnet log
+GN_CONFIG= gn log
 ```
 
 There are also the `--config-file <PATH>` and `--config <NAME=VALUE>`
 [global options](#specifying-config-on-the-command-line) which work with any
-`garnet` command.
+`gn` command.
 
 ### System config files
 
-On Unix-like platforms, system-wide `garnet` configurations are by default loaded in
+On Unix-like platforms, system-wide `gn` configurations are by default loaded in
 the following precedence order (with later configs overriding earlier ones).
 
-- `/etc/jj/config.toml`
-- `/etc/jj/conf.d/*.toml`
+- `/etc/gn/config.toml`
+- `/etc/gn/conf.d/*.toml`
 
 These configs can be overridden by [the user config files], and will be disabled
-in favor of the `JJ_CONFIG` environment variable if it is set.
+in favor of the `GN_CONFIG` environment variable if it is set.
 
-Existing system config files loaded by `garnet` can be edited using
-`garnet config {edit,set,unset} --file <PATH>`.
+Existing system config files loaded by `gn` can be edited using
+`gn config {edit,set,unset} --file <PATH>`.
 
 ### JSON Schema Support
 
@@ -2476,7 +2346,7 @@ Here are some popular editors with TOML schema validation support:
 
 ### Environment variable overrides
 
-Besides `$JJ_CONFIG` (which controls [where user config files are loaded
+Besides `$GN_CONFIG` (which controls [where user config files are loaded
 from](#user-config-files)), these environment variables override individual
 config keys. They take precedence over config files and are themselves
 overridden by `--config` / `--config-file`.
@@ -2503,7 +2373,7 @@ config files or environment variables. For example,
 
 ```shell
 # Must not have spaces around the `=`
-garnet --config ui.color=always --config ui.diff-editor=meld split
+gn --config ui.color=always --config ui.diff-editor=meld split
 ```
 
 The config value should be specified as a TOML expression. If it is a string
@@ -2512,15 +2382,15 @@ can be omitted. Here is an example with more advanced TOML constructs:
 
 ```shell
 # Single quotes and the '\' are interpreted by the shell (assuming a POSIX shell)
-# Double quotes are passed to garnet and are parsed as TOML syntax
-garnet log --config \
+# Double quotes are passed to gn and are parsed as TOML syntax
+gn log --config \
   'template-aliases."format_timestamp(timestamp)"="""timestamp.format("%Y-%m-%d %H:%M %:::z")"""'
 ```
 
 To load an entire TOML document, use `--config-file`:
 
 ```shell
-garnet --config-file=extra-config.toml log
+gn --config-file=extra-config.toml log
 ```
 
 ### Conditional variables
@@ -2552,7 +2422,7 @@ email = "YOUR_OSS_EMAIL@example.org"
 [--scope.ui]
 pager = "delta"
 
-# disable pagination for `garnet status`, use `delta` for `garnet diff` and `garnet show`
+# disable pagination for `gn status`, use `delta` for `gn diff` and `gn show`
 [[--scope]]
 --when.commands = ["status"]
 [--scope.ui]
@@ -2570,14 +2440,14 @@ when splitting your config across multiple files.
 The behavior of conditions are the same as when using `[[--scope]]` tables.
 
 ```toml
-# In $XDG_CONFIG_HOME/jj/config.toml
+# In $XDG_CONFIG_HOME/gn/config.toml
 [user]
 name = "YOUR NAME"
 email = "YOUR_DEFAULT_EMAIL@example.com"
 ```
 
 ```toml
-# In $XDG_CONFIG_HOME/jj/conf.d/work.toml
+# In $XDG_CONFIG_HOME/gn/conf.d/work.toml
 --when.repositories = ["~/the/work/repo"]
 
 [user]
@@ -2595,8 +2465,8 @@ You can modify specific configuration files such as those in
 doesn't already exist):
 
 ```shell
-garnet config set --file ~/.config/jj/conf.d/work.toml user.email "YOUR_WORK_EMAIL@workplace.com"
-garnet config edit --file ~/.config/jj/conf.d/work.toml
+gn config set --file ~/.config/gn/conf.d/work.toml user.email "YOUR_WORK_EMAIL@workplace.com"
+gn config edit --file ~/.config/gn/conf.d/work.toml
 ```
 
 #### Available condition keys
@@ -2608,15 +2478,15 @@ garnet config edit --file ~/.config/jj/conf.d/work.toml
   with `~` is expanded to the home directory. On Windows, directory separator may
   be either `\` or `/`. (Beware that `\` needs escape in double-quoted strings.)
 
-  Use `garnet root` to see the workspace root directory. Note that the repository path
-  is in the main workspace if you're using multiple workspaces with `garnet
+  Use `gn root` to see the workspace root directory. Note that the repository path
+  is in the main workspace if you're using multiple workspaces with `gn
   workspace`.
 
 * `--when.workspaces`: List of paths to match the workspace path prefix.
 
   The same concerns about the path as for `--when.repositories` applies.
 
-  Use `garnet root` to see the workspace root directory.
+  Use `gn root` to see the workspace root directory.
 
 * `--when.hostnames`: List of hostnames to match against the `operation.hostname`
   config setting.
@@ -2633,9 +2503,9 @@ garnet config edit --file ~/.config/jj/conf.d/work.toml
   Subcommands are space-separated and matched by prefix.
 
   ```toml
-  --when.commands = ["file"]        # matches `garnet file show`, `garnet file list`, etc
-  --when.commands = ["file show"]   # matches `garnet file show` but *NOT* `garnet file list`
-  --when.commands = ["file", "log"] # matches `garnet file` *OR* `garnet log` (*OR* subcommand of either)
+  --when.commands = ["file"]        # matches `gn file show`, `gn file list`, etc
+  --when.commands = ["file show"]   # matches `gn file show` but *NOT* `gn file list`
+  --when.commands = ["file", "log"] # matches `gn file` *OR* `gn log` (*OR* subcommand of either)
   ```
 
 * `--when.platforms`: List of platforms to match.

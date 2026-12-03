@@ -28,17 +28,17 @@ use crate::ui::Ui;
 
 /// Redo the most recently undone operation
 ///
-/// This is the natural counterpart of `garnet undo`. Repeated invocations of `garnet
-/// undo` and `garnet redo` act similarly to Undo/Redo commands in a text editor.
+/// This is the natural counterpart of `gn undo`. Repeated invocations of `gn
+/// undo` and `gn redo` act similarly to Undo/Redo commands in a text editor.
 ///
-/// Use `garnet op log` to visualize the log of past operations, including a
-/// detailed description of any past undo/redo operations. See also `garnet op
+/// Use `gn op log` to visualize the log of past operations, including a
+/// detailed description of any past undo/redo operations. See also `gn op
 /// restore` to explicitly restore an older operation by its id (available in
 /// the operation log).
 ///
-/// By default, `garnet redo` refuses to redo an undo-operation that was performed
+/// By default, `gn redo` refuses to redo an undo-operation that was performed
 /// in another workspace, since that is usually not what you meant to redo. Pass
-/// `--allow-cross-workspace` to redo it anyway, or use `garnet op revert` to revert
+/// `--allow-cross-workspace` to redo it anyway, or use `gn op revert` to revert
 /// a specific undo operation.
 #[derive(clap::Args, Clone, Debug)]
 pub struct RedoArgs {
@@ -59,7 +59,7 @@ pub async fn cmd_redo(
     let mut target_op = workspace_command.repo().operation().clone();
 
     // Growing the "redo-stack" works very similar to the
-    // [undo-stack](./undo.rs). `garnet redo` and `garnet undo` track their stacks
+    // [undo-stack](./undo.rs). `gn redo` and `gn undo` track their stacks
     // separately.
     //
     // - If the operation to redo is a regular one (neither an undo- or
@@ -139,7 +139,7 @@ pub async fn cmd_redo(
             op_workspace_name.as_symbol()
         ))
         .hinted(
-            "Use `--allow-cross-workspace` to redo it anyway, or use `garnet op revert` to revert a \
+            "Use `--allow-cross-workspace` to redo it anyway, or use `gn op revert` to revert a \
              specific undo operation",
         ));
     }
@@ -153,9 +153,9 @@ pub async fn cmd_redo(
 
     // Avoid the creation of a linked list by restoring to the original
     // operation directly, if we're about to restore a redo-operation. If
-    // we didn't do this, repeated calls of `garnet undo; garnet redo` would create
+    // we didn't do this, repeated calls of `gn undo; gn redo` would create
     // an ever-growing linked list of redo-operations that restore each
-    // other. Calling `garnet redo` one more time would have to redo a potential
+    // other. Calling `gn redo` one more time would have to redo a potential
     // undo-operation at the very beginning of the linked list, which would
     // require walking the entire thing unnecessarily.
     if let Some(target_op_parent_hex) = target_op_parent

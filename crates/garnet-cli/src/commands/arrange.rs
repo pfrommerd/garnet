@@ -149,7 +149,7 @@ pub(crate) async fn cmd_arrange(
     // TODO(https://github.com/ratatui/ansi-to-tui/issues/82): Hyperlinks do not
     // work in ratatui (the hyperlink and the rest of its line are completely
     // stripped). To prevent this from hitting any users, we will specifically
-    // disable hyperlinks in `garnet arrange`, which renders `templates.arrange`
+    // disable hyperlinks in `gn arrange`, which renders `templates.arrange`
     // with color, which may contain hyperlinks. Once this issue is closed, we
     // can remove this method.
     workspace_command.add_hyperlink_template_overrides_for_arrange();
@@ -285,7 +285,7 @@ impl State {
     /// Update the current UI commit order after parents have changed.
     fn update_commit_order(&mut self) {
         // Use the original order to get a determinisic order.
-        // TODO: Use TopoGroupedGraph so the order better matches `garnet log`
+        // TODO: Use TopoGroupedGraph so the order better matches `gn log`
         let commit_ids: Vec<&CommitId> = dag_walk::topo_order_reverse(
             self.head_order.iter(),
             |id| *id,

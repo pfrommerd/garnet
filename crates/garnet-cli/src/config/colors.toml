@@ -7,6 +7,7 @@
 "error_source heading" = { bold = true }
 "warning heading" = { fg = "yellow", bold = true }
 "hint heading" = { fg = "cyan", bold = true }
+"note heading" = { fg = "yellow", bold = true }
 
 "conflict_description" = "yellow"
 "conflict_description difficult" = "red"

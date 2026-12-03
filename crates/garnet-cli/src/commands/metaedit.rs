@@ -58,7 +58,7 @@ pub(crate) struct MetaeditArgs {
     ///
     /// This updates the change description, without opening the editor.
     ///
-    /// Use `garnet describe` if you want to use an editor.
+    /// Use `gn describe` if you want to use an editor.
     #[arg(long = "message", short, value_name = "MESSAGE")]
     message_paragraphs: Option<Vec<String>>,
 
@@ -78,7 +78,7 @@ pub(crate) struct MetaeditArgs {
     /// You can use it in combination with the JJ_USER and JJ_EMAIL
     /// environment variables to set a different author:
     ///
-    /// $ JJ_USER='Foo Bar' JJ_EMAIL=foo@bar.com garnet metaedit --update-author
+    /// $ JJ_USER='Foo Bar' JJ_EMAIL=foo@bar.com gn metaedit --update-author
     #[arg(long)]
     update_author: bool,
 
@@ -88,7 +88,7 @@ pub(crate) struct MetaeditArgs {
     /// timestamp for non-discardable commits.
     ///
     /// ```shell
-    /// $ garnet metaedit --author "Foo Bar <foo@bar.com>"
+    /// $ gn metaedit --author "Foo Bar <foo@bar.com>"
     /// ```
     #[arg(
         long,
@@ -126,7 +126,7 @@ pub(crate) struct MetaeditArgs {
     /// You can use it in combination with the `JJ_USER` and `JJ_EMAIL`
     /// environment variables to set a different committer:
     ///
-    /// $ JJ_USER='Foo Bar' JJ_EMAIL=foo@bar.com garnet metaedit --force-rewrite
+    /// $ JJ_USER='Foo Bar' JJ_EMAIL=foo@bar.com gn metaedit --force-rewrite
     #[arg(long)]
     force_rewrite: bool,
 }

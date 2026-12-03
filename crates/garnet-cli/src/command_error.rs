@@ -94,6 +94,7 @@ use crate::ui::Ui;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandErrorKind {
+    Note,
     User,
     Config,
     /// Invalid command line. The inner error type may be `clap::Error`.
@@ -306,7 +307,7 @@ impl From<RunnerError> for CommandError {
                     short_operation_hash(&wc_op_id)
                 ))
                 .hinted(format!(
-                    "Run `garnet op integrate {}` to add the working copy's operation to the \
+                    "Run `gn op integrate {}` to add the working copy's operation to the \
                      operation log.",
                     short_operation_hash(&wc_op_id)
                 )),
@@ -613,12 +614,12 @@ impl From<ConflictResolveError> for CommandError {
             _ => {
                 let hint = match &err {
                     ConflictResolveError::ConflictTooComplicated { .. } => Some(
-                        "Edit the conflict markers to resolve this, e.g. with `garnet resolve --tool \
+                        "Edit the conflict markers to resolve this, e.g. with `gn resolve --tool \
                          :editor`."
                             .to_owned(),
                     ),
                     ConflictResolveError::ExecutableConflict { .. } => {
-                        Some("Use `garnet file chmod` to update the executable bit.".to_owned())
+                        Some("Use `gn file chmod` to update the executable bit.".to_owned())
                     }
                     _ => None,
                 };
@@ -847,14 +848,14 @@ fn find_source_parse_error_hint(err: &dyn error::Error) -> Option<String> {
     }
 }
 
-const REVSET_SYMBOL_HINT: &str = "See https://docs.jj-vcs.dev/latest/revsets/ or use `garnet help -k \
+const REVSET_SYMBOL_HINT: &str = "See https://docs.jj-vcs.dev/latest/revsets/ or use `gn help -k \
                                   revsets` for how to quote symbols.";
 
 fn bookmark_name_parse_error_hint(err: &BookmarkNameParseError) -> Option<String> {
     use revset::ExpressionKind;
     match revset::parse_program(&err.input).map(|node| node.kind) {
         Ok(ExpressionKind::RemoteSymbol(symbol)) => Some(format!(
-            "Looks like remote bookmark. Run `garnet bookmark track {symbol}` to track it."
+            "Looks like remote bookmark. Run `gn bookmark track {symbol}` to track it."
         )),
         _ => Some(REVSET_SYMBOL_HINT.to_owned()),
     }
@@ -872,7 +873,7 @@ fn config_get_error_hint(err: &ConfigGetError) -> Option<String> {
 fn file_pattern_parse_error_hint(err: &FilePatternParseError) -> Option<String> {
     match err {
         FilePatternParseError::InvalidKind(_) => Some(String::from(
-            "See https://docs.jj-vcs.dev/latest/filesets/#file-patterns or `garnet help -k filesets` \
+            "See https://docs.jj-vcs.dev/latest/filesets/#file-patterns or `gn help -k filesets` \
              for valid prefixes.",
         )),
         // Suggest root:"<path>" if input can be parsed as repo-relative path
@@ -889,7 +890,7 @@ fn file_pattern_parse_error_hint(err: &FilePatternParseError) -> Option<String> 
 fn fileset_parse_error_hint(err: &FilesetParseError) -> Option<String> {
     match err.kind() {
         FilesetParseErrorKind::SyntaxError => Some(String::from(
-            "See https://docs.jj-vcs.dev/latest/filesets/ or use `garnet help -k filesets` for \
+            "See https://docs.jj-vcs.dev/latest/filesets/ or use `gn help -k filesets` for \
              filesets syntax and how to match file paths.",
         )),
         FilesetParseErrorKind::NoSuchFunction { name, candidates } => {
@@ -925,7 +926,7 @@ pub(crate) fn revset_parse_error_hint(err: &RevsetParseError) -> Option<String> 
     let bottom_err = iter::successors(Some(err), |e| e.origin()).last().unwrap();
     match bottom_err.kind() {
         RevsetParseErrorKind::SyntaxError => Some(
-            "See https://docs.jj-vcs.dev/latest/revsets/ or use `garnet help -k revsets` for revsets \
+            "See https://docs.jj-vcs.dev/latest/revsets/ or use `gn help -k revsets` for revsets \
              syntax and how to quote symbols."
                 .into(),
         ),
@@ -977,7 +978,7 @@ fn revset_resolution_error_hints(err: &RevsetResolutionError) -> Vec<String> {
                     .join(", ")
             ),
             format!("Use `change_id({symbol})` to select all revisions"),
-            "To abandon unneeded revisions, run `garnet abandon <commit_id>`".to_owned(),
+            "To abandon unneeded revisions, run `gn abandon <commit_id>`".to_owned(),
         ],
         RevsetResolutionError::ConflictedRef {
             kind: "bookmark",
@@ -987,7 +988,7 @@ fn revset_resolution_error_hints(err: &RevsetResolutionError) -> Vec<String> {
             multiple_targets_hint(targets),
             format!("Use `bookmarks({symbol})` to select all revisions"),
             format!(
-                "To set which revision the bookmark points to, run `garnet bookmark set {symbol} -r \
+                "To set which revision the bookmark points to, run `gn bookmark set {symbol} -r \
                  <REVISION>`"
             ),
         ],
@@ -1058,6 +1059,10 @@ fn try_handle_command_result(ui: &mut Ui, result: Result<(), CommandError>) -> i
     let err = &cmd_err.error;
     let hints = &cmd_err.hints;
     match cmd_err.kind {
+        CommandErrorKind::Note => {
+            writeln!(ui.note_default(), "{err}")?;
+            Ok(1)
+        }
         CommandErrorKind::User => {
             print_error(ui, "Error: ", err, hints)?;
             Ok(1)
@@ -1066,7 +1071,7 @@ fn try_handle_command_result(ui: &mut Ui, result: Result<(), CommandError>) -> i
             print_error(ui, "Config error: ", err, hints)?;
             writeln!(
                 ui.stderr_formatter().labeled("hint"),
-                "For help, see https://docs.jj-vcs.dev/latest/config/ or use `garnet help -k config`."
+                "For help, see https://docs.jj-vcs.dev/latest/config/ or use `gn help -k config`."
             )?;
             Ok(1)
         }

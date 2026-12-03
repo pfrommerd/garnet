@@ -5,7 +5,7 @@ Status: in progress. Phases 0 and 1 are implemented; see the checkboxes below.
 ## Goal
 
 A jujutsu (jj) backend whose source of truth is an S3-style object store, with
-CitC-style workspaces: any machine can `jj mount` a workspace by id and get an
+CitC-style workspaces: any machine can `gn mount` a workspace by id and get an
 instant, lazily fetched working copy that is continuously snapshotted back to
 the store. Several clients can mount and edit the same workspace at once. The
 design must scale to millions of commits and files, and must sync to and from
@@ -16,13 +16,13 @@ a git remote for archival and restoration.
 | Topic | Decision |
 |---|---|
 | Storage abstraction | `object_store` crate (`Arc<dyn ObjectStore>`); S3 in production, tempdir or in-memory in tests |
-| Object ids | SHA-256, using git's SHA-256 object format so ids match a SHA-256 git repository; stored in our own format |
+| Object ids | Native SHA-256 commit and tree IDs; external commit IDs are aliases |
 | Operation log | Shared immutable operation graph with one head set per Garnet workspace ID |
 | Sharing between workspaces | Shared bookmarks in the store, exposed as a jj remote named `cloud`, with explicit fetch and push |
 | Same workspace on several clients | Each mount subscribes to changes in that workspace’s heads; no periodic head listings |
 | FUSE layer | jj-fuse callbacks adapted into a library, on `fractal-fuse` only (io_uring; Linux 6.14+, `fuse.enable_uring=Y`); no fallback |
-| Git sync | `garnet git fetch|push` using libgit2 with a custom object database over the store |
-| CLI | Our own binary: `jj-cli` 0.47.1 ported into `garnet-cli` (Apache-2.0), with the `garnet` subcommands and store factories built in |
+| Git sync | `gn git fetch|push` using libgit2 with a native/Git translation layer |
+| CLI | Our own binary: `jj-cli` 0.47.1 ported into `garnet-cli` (Apache-2.0), with the `gn` subcommands and store factories built in |
 | jj version | Upstream `jj-lib` 0.47.x from crates.io; `jj-cli` is forked at 0.47.1; no dependency on the jj-fuse fork |
 | Mount tests | Run inside the development sandbox, which now exposes `/dev/fuse` |
 | Working copy | Always a mount. There is no on-disk working copy and no command that creates one |
@@ -65,11 +65,11 @@ a git remote for archival and restoration.
 | `garnet-repo` | Repository/workspace interfaces and generic jj `RepoLoader` adapter |
 | `garnet-store` | `S3Backend` and `S3OpStore` implement jj’s backend and operation store. Owns object formats, packs and mmap cache; provides ranged file reads to FUSE. |
 | `garnet-acl` | `.owner` file parsing and evaluation, signing keys and commit signatures. No I/O, no enforcement |
-| `garnet-git` | libgit2 object database over the store; fetch/import and push |
+| `garnet-git` | translates between SHA-1 or SHA-256 Git and native objects; fetch/import and push |
 | `garnet-fuse` | Filesystem core plus the `fractal-fuse` io_uring binding. The core is a tree of inodes over the checked-out tree; written contents sit in sparse scratch files until a snapshot uploads them. Reconciling concurrent edits from several mounts is still planned |
 | `garnet-api` | tarpc service, serde wire types, and the client-side jj store and workspace implementations. |
 | `garnet-daemon` | Library: opens the workspace from the store, runs the filesystem through `garnet-fuse`, serves `garnet-api` on the socket |
-| `garnet-cli` | The `garnet` binary (forked `jj-cli`); `garnet mount` runs the daemon library, and other workspace commands connect through `garnet-api` |
+| `garnet-cli` | The `gn` binary (forked `jj-cli`); `gn mount` runs the daemon library, and other workspace commands connect through `garnet-api` |
 
 ### Store layout
 
@@ -85,23 +85,22 @@ a git remote for archival and restoration.
   graph/ops/<op-id>                   per-operation index pointers
   workspaces/<ws-id>/op_heads/<op-id> operation heads for one workspace
   workspaces/<ws-id>/info             rkyv display name and creation time (IDs use jj reverse hex)
-  workspace_names/<name>             name-to-ID lookup for live workspaces
+  workspaces/by-name/<name>             name-to-ID lookup for live workspaces
   trunk/op_heads/<op-id>              trunk log maintained by imports; workspaces fork from it
-  git/remotes/<name>                  git remote URLs, shared by all clients
+  refs/<provider>/<format>/<key>      immutable forward alias → native commit ID
+  refs/<provider>/of/<id>/<format>    lazy reverse alias → provider key
   refs/bookmarks/<name>/<seq>         shared bookmarks (versioned, create-only writes)
 ```
 
 ### Objects and ids
 
-- Commit, tree, file and symlink ids are 32-byte SHA-256 hashes of the
-  object's git serialisation, i.e. git's SHA-256 object format
-  (`git init --object-format=sha256`). No SHA-1 anywhere.
-- jj metadata uses the same conventions as jj's git backend (change-id commit
-  header, conflict trees). An archive is readable by plain git. Stock jj
-  cannot open it unless its git backend supports SHA-256 repositories (to be
-  checked).
-- Storage format is ours: trees, commits, manifests, pack indexes, operations,
-  views and head records use versioned rkyv archives. Tree entries carry file
+- Commit IDs hash the versioned native encoding, including ordered parents, tree
+  merge terms and labels, change ID, identities, message bytes, ordered extension
+  headers and optional signature. A native signature covers the unsigned record.
+- Tree IDs hash sorted entries including modes, native references and file sizes.
+  Files and symlinks continue to use SHA-256 Git blob IDs.
+- Trees, manifests, pack indexes, operations, views and head records use
+  versioned rkyv archives. Tree entries carry file
   sizes (no fetch for `stat`). Small blobs are raw and may be packed by bulk
   imports; oversized payloads use independently addressed fixed-size shards.
 - Content objects, packs, shards and pack index runs are capped at 4 MiB by
@@ -134,7 +133,7 @@ of standalone copies are not implemented.
   when the mount has been idle for two seconds (at the latest 30 seconds
   after a change while writes keep coming), on fsync, and on shutdown.
   Closing a file uploads nothing.
-- A daemon snapshot waits while a `garnet` command is under way (a
+- A daemon snapshot waits while a `gn` command is under way (a
   connection that has taken the working-copy lock and is still open), since
   a command expects the working copy not to move between its snapshot and
   its checkout. An fsync waits with it.
@@ -172,7 +171,7 @@ of standalone copies are not implemented.
 - The trunk log has no working copy and belongs to no one. A new workspace's
   log starts at the trunk's current operation, so it begins with the trunk's
   bookmarks and history and can reuse its commit index.
-- `garnet git fetch` updates the current workspace; `garnet git fetch --trunk`
+- `gn git fetch` updates the current workspace; `gn git fetch --trunk --remote <URL>`
   updates the trunk. Existing workspaces do not pick up trunk changes; that is
   what shared bookmarks (Phase 4) are for.
 
@@ -185,7 +184,7 @@ of standalone copies are not implemented.
 - `jj-lib` hardcodes `.jj` in its default workspace loader and on-disk
   working copy. Garnet uses neither: `garnet-api` has the loader, which looks
   for `.gn/daemon.sock`, so `jj-lib` comes unmodified from crates.io.
-- Headless RPC/CLI integration tests use an ordinary directory. `garnet mount`
+- Headless RPC/CLI integration tests use an ordinary directory. `gn mount`
   requires a kernel mount and never falls back to a headless daemon.
 
 ### Mount daemon
@@ -219,7 +218,7 @@ of standalone copies are not implemented.
   returns counts of changed paths; `wc_reset` changes the recorded base
   without touching files; `wc_finish` records the new operation and releases
   the lock. `shutdown` takes a final snapshot and stops the daemon.
-- The lock belongs to the connection, so a crashed `garnet` process releases
+- The lock belongs to the connection, so a crashed `gn` process releases
   it when its socket closes. Everything but `wc_state` and `wc_lock` requires
   it.
 - A command signs the commits it writes itself: it asks for the bytes to
@@ -230,21 +229,24 @@ of standalone copies are not implemented.
   local state directory in `hello`, and clients on the same machine read and
   extend jj's index files there directly.
 - Current limits: a file's contents travel in one message (1 GiB cap); copy
-  tracking is not carried; `garnet git` commands open the store themselves,
+  tracking is not carried; `gn git` commands open the store themselves,
   using the URL the daemon reports.
 
 ### Git sync
 
-- Push: libgit2 with a custom object database backed by the store; no local
-  clone needed. Requires an unsafe layer over `libgit2-sys` (to be confirmed).
-- The git remote must be a SHA-256 repository. libgit2's SHA-256 support is
-  experimental (`git2` 0.21 feature `unstable-sha256`).
-- Hosts: GitHub (per the project owner, December 2026; not yet confirmed by a
-  test push), GitLab, Forgejo/Codeberg, or a self-hosted bare repository.
-- Existing SHA-1 repositories cannot be imported with ids preserved; importing
-  one re-hashes its history to SHA-256 (one-way conversion, new commit ids).
-- Fetch/restore: libgit2 fetches into a local scratch pack, which is imported
-  into store packs in bulk.
+- The CLI owns fetch/push transactions, including bookmark updates and any commit
+  rewrites. Mounted workspace transactions use the ordinary jj store interfaces;
+  the daemon exposes no Git-sync or commit-rewrite RPC.
+- Fetch translates reachable branch history into native records. Local clones
+  are read directly; network transports use a scratch repository of the
+  advertised object format. Separate caches handle SHA-1 and SHA-256.
+- Pull in a local clone with `gn git fetch --remote /absolute/path/to/repo` from the mounted workspace (or `--trunk` for trunk).
+- Push projects native records back into Git. Imported commits preserve original
+  message bytes and header ordering/spelling. An export adds a Garnet header when
+  Git alone cannot represent native metadata. Commit aliases are published only
+  after their objects, and the reverse index is populated on export.
+- New writes use native records. For Git sync with an old Git-ID-based store,
+  import its Git archive into a fresh store; there is no in-place migration.
 - Authentication goes through libgit2 callbacks (ssh-agent, credential
   helpers); full SSH config is not honoured.
 - An archive holds all commits reachable from bookmarks with ids and change
@@ -301,30 +303,29 @@ of standalone copies are not implemented.
 - [x] `OpStore` implementation, including id prefix resolution by key-prefix listing
 - [x] `OpHeadsStore` implementation namespaced by workspace id
 - [x] Opening a workspace from the store with only a local cache directory (`local::open_workspace`)
-- [x] Tests: ordinary jj commands (new, describe, squash, op log, undo) through the `garnet` binary, against a daemon (`crates/garnet-cli/tests/cli.rs`)
+- [x] Tests: ordinary jj commands (new, describe, squash, op log, undo) through the `gn` binary, against a daemon (`crates/garnet-cli/tests/cli.rs`)
 - [x] Tests: two writers on one store produce divergent operations that jj merges (library level)
 
 ### Phase 2: Git bridge
 
 - [x] Build libgit2 with SHA-256 support (`git2` feature `unstable-sha256`); confirm fetch and push work against a SHA-256 remote
-- [x] Verify whether `git2` exposes custom object databases; otherwise write the `libgit2-sys` layer
-- [x] libgit2 object database backend reading from the store (read, read-header, exists)
-- [x] `garnet git remote add|remove|list`
+- [x] Translate object IDs at the Git boundary; support pluggable external commit aliases
+- [x] Pass the destination directly with `gn git fetch --remote <URL>` or `gn git push --remote <URL>`
 - [x] Fetch into a local scratch pack, then bulk import into the store
-- [x] Import maintains the trunk operation log and remote bookmarks (`garnet git fetch --trunk`)
+- [x] Import maintains the trunk operation log and remote bookmarks (`gn git fetch --trunk --remote <URL>`)
 - [x] Push with the same safety checks as `jj git push` (expected remote positions)
 - [ ] Credential callbacks: ssh-agent and git credential helpers (written behind the `https`/`ssh` features; not yet compiled or run, because the sandbox has no OpenSSL)
 - [x] Tests: round trip against a local bare SHA-256 repository; ids and change ids are identical after restore
 - [x] Tests: the pushed archive opens with stock git (`--object-format=sha256`)
 - [ ] Manual check: push a SHA-256 repository to GitHub
-- [ ] One-way import of an existing SHA-1 repository by re-hashing (needed for the kernel benchmark)
+- [x] Full-history SHA-1 import test against a local ripgrep mirror (set `GARNET_TEST_GIT_REPO` and run `cargo test -p garnet-git --test roundtrip full_history_import -- --ignored`)
 - [x] Check whether stock jj can open a SHA-256 git repository
 
 ### Phase 3: Scale
 
 - [x] Capped pack writer and whole-pack mmap reader
 - [x] Sharded pack index with immutable runs; lazy fetch and local caching
-- [ ] `jj garnet repack`: loose to packs, publish index runs, delete loose; safe under concurrency
+- [ ] `gn repack`: loose to packs, publish index runs, delete loose; safe under concurrency
 - [x] Bulk import writes packs directly
 - [x] Chunked storage: manifest format, bounded reads, and shard reuse
 - [x] Bounded local disk cache and in-memory mapping cache
@@ -332,22 +333,22 @@ of standalone copies are not implemented.
 - [ ] Commit-graph index: upload and download jj index segments and per-operation pointers
 - [ ] New workspaces fork an existing operation so the index is extended incrementally
 - [ ] Synthetic benchmark: 1M commits and 1M files on a tempdir store
-- [ ] Acceptance: import the Linux kernel (about 1.3M commits); measure `jj log`, revsets, and object reads
+- [ ] Acceptance: import the Linux kernel (about 1.3M commits); measure `gn log`, revsets, and object reads
 
 ### Phase 4: Shared bookmarks
 
 - [ ] Versioned ref entries under `refs/bookmarks/` with create-only writes
 - [ ] Confirm create-only puts behave atomically on S3, tempdir and in-memory stores
 - [ ] `cloud` remote in the view; tracking behaviour for local bookmarks
-- [ ] `jj garnet fetch` and `jj garnet push` with stale-position rejection
+- [ ] `gn fetch` and `gn push` with stale-position rejection
 - [ ] Tests: two workspaces on one store exchange work; a racing push is rejected
 
 ### Phase 5: Read-only mount
 
 - [x] Adapt jj-fuse's read-only callbacks to upstream jj 0.47 and `fractal-fuse` 0.6
 - [x] Split the filesystem core from the `fractal-fuse` binding so it is testable without a kernel mount
-- [ ] `jj mount <url> <mountpoint> [--workspace <id>]`; create and print a workspace id when omitted
-- [ ] `jj garnet workspace list` (there is no unmount command: `garnet mount` runs in the foreground and unmounts when interrupted)
+- [x] `gn mount <url> <mountpoint> [--workspace <id>]`; leave the mount empty when omitted
+- [ ] `gn workspace list` (there is no unmount command: `gn mount` runs in the foreground and unmounts when interrupted)
 - [x] Ranged reads through chunk manifests (regular-file sizes come from file IDs)
 - [x] File handles retain only a standalone mapping or a shard manifest
 - [ ] Serve files immediately while the commit-graph index downloads in the background
@@ -380,7 +381,7 @@ of standalone copies are not implemented.
 - [ ] Conflicted trees materialised as conflict markers; resolution by editing the file
 - [x] Kernel sees changed entries without `FuseNotifier`: lookups are revalidated and a changed file gets a new inode
 - [x] Follow a superseding `@` on another mount without running a command there
-- [ ] Tests: two filesystem cores on one in-memory store (disjoint files, disjoint hunks, overlapping lines, concurrent `jj new`)
+- [ ] Tests: two filesystem cores on one in-memory store (disjoint files, disjoint hunks, overlapping lines, concurrent `gn new`)
 - [ ] Tests: two kernel mounts of one workspace in the sandbox
 - [ ] Tests: convergence under sustained concurrent writes
 
@@ -395,12 +396,12 @@ of standalone copies are not implemented.
 - [x] Custom `WorkingCopy` that speaks the protocol: `check_out` swaps the root tree
 - [x] `snapshot` flushes real file changes
 - [ ] Chunked or streamed file contents instead of one message per file
-- [x] `garnet mount` starts the daemon in the foreground and unmounts on Ctrl-C or SIGTERM
-- [x] Switch workspace and checkout without re-mounting; support prepared offline forks
-- [ ] Explicitly publish an offline fork
-- [x] Tests: `new`, `describe`, `squash`, `undo`, `op log` through the `garnet` binary against a daemon
+- [x] `gn mount` starts the daemon in the foreground and unmounts on Ctrl-C or SIGTERM
+- [x] Switch workspace and checkout without re-mounting; route `local/` workspace heads to a secondary provider
+- [x] Fork a secondary workspace back into the primary provider without copying repository objects
+- [x] Tests: `new`, `describe`, `squash`, `undo`, `op log` through the `gn` binary against a daemon
 - [x] Tests: the same inside a kernel mount (`cargo test -p garnet-cli --test cli -- --ignored`)
-- [ ] Tests: `garnet git remote`, `fetch`, `fetch --trunk` and `push` through the binary inside a mount (the library round trips are already tested)
+- [ ] Tests: `gn git fetch`, `fetch --trunk` and `push` through the binary inside a mount (the library round trips are already tested)
 
 ### Phase 9: Housekeeping
 
@@ -413,7 +414,7 @@ of standalone copies are not implemented.
 ### Phase 10: Permissions
 
 - [x] `garnet-acl`: `.owner` parsing with `grant` and `restrict`, evaluation of a path's access, SSH keys and commit signatures
-- [x] `garnet acl show [-r <rev>] [<path>]`, with tests headless and in a kernel mount
+- [x] `gn acl show [-r <rev>] [<path>]`, with tests headless and in a kernel mount
 - [ ] Network server that wraps a store and checks permissions (not started; design under Architecture)
 
 ## Open items

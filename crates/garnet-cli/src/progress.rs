@@ -40,7 +40,7 @@ pub struct ProgressWriter<'a> {
 // Callers call `display` every time they have new progress, and this will
 // intermittently print the message synchronously, discarding too-frequent
 // updates. There is an initial delay to avoid printing anything on fast
-// commands. For example, `garnet status` may be fast or slow depending on
+// commands. For example, `gn status` may be fast or slow depending on
 // repository size, and in slow runs the progress updates help users see that jj
 // is working.
 //

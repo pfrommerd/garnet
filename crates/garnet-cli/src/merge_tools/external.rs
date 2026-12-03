@@ -53,7 +53,7 @@ pub struct ExternalMergeTool {
     /// `$left` and `$right` are replaced with the corresponding directories.
     pub edit_args: Vec<String>,
     /// Whether to execute the tool with a pair of directories or individual
-    /// files when editing diffs (e.g. `garnet diffedit`, `garnet split`).
+    /// files when editing diffs (e.g. `gn diffedit`, `gn split`).
     pub edit_invocation_mode: DiffToolMode,
     /// Arguments to pass to the program when resolving 3-way conflicts.
     /// `$left`, `$right`, `$base`, and `$output` are replaced with
@@ -64,11 +64,11 @@ pub struct ExternalMergeTool {
     /// unresolved, in which case they will be left as conflict markers in the
     /// output file. In that case, the merge tool may exit with a non-zero exit
     /// code to indicate that not all conflicts were resolved. Adding an exit
-    /// code to this array will tell `garnet` to interpret that exit code as
+    /// code to this array will tell `gn` to interpret that exit code as
     /// indicating that the `$output` file should contain conflict markers.
     pub merge_conflict_exit_codes: Vec<i32>,
     /// If false (default), the `$output` file starts out empty and is accepted
-    /// as a full conflict resolution as-is by `garnet` after the merge tool is
+    /// as a full conflict resolution as-is by `gn` after the merge tool is
     /// done with it. If true, the `$output` file starts out with the
     /// contents of the conflict, with the configured conflict markers. After
     /// the merge tool is done, any remaining conflict markers in the
@@ -274,7 +274,7 @@ async fn run_mergetool_external_single_file(
     let new_file_ids = if editor.merge_tool_edits_conflict_markers || exit_status_implies_conflict {
         tracing::info!(
             ?exit_status_implies_conflict,
-            "garnet is reparsing output for conflicts, `merge-tool-edits-conflict-markers = {}` in \
+            "gn is reparsing output for conflicts, `merge-tool-edits-conflict-markers = {}` in \
              TOML config;",
             editor.merge_tool_edits_conflict_markers
         );

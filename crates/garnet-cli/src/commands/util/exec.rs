@@ -18,7 +18,7 @@ use crate::command_error::user_error;
 use crate::command_error::user_error_with_message;
 use crate::ui::Ui;
 
-/// Execute an external command via garnet
+/// Execute an external command via gn
 ///
 /// This command will have access to the environment variable JJ_WORKSPACE_ROOT.
 ///
@@ -28,7 +28,7 @@ use crate::ui::Ui;
 ///
 /// The following technique just provides a convenient syntax for running
 /// arbitrary code on your system. Using it irresponsibly may cause damage
-/// ranging from breaking the behavior of `garnet undo` to wiping your file system.
+/// ranging from breaking the behavior of `gn undo` to wiping your file system.
 /// Exercise the same amount of caution while writing these aliases as you would
 /// when typing commands into the terminal!
 ///
@@ -36,14 +36,14 @@ use crate::ui::Ui;
 /// the future.
 ///
 /// Let's assume you have a script called "my-jj-script" in your $PATH and you
-/// would like to execute it as "garnet my-script". You would add the following line
+/// would like to execute it as "gn my-script". You would add the following line
 /// to your configuration file to achieve that:
 ///
 /// ```toml
 /// [aliases]
 /// my-script = ["util", "exec", "--", "my-jj-script"]
 /// #                            ^^^^
-/// # This makes sure that flags are passed to your script instead of parsed by garnet.
+/// # This makes sure that flags are passed to your script instead of parsed by gn.
 /// ```
 ///
 /// If you don't want to manage your script as a separate file, you can even

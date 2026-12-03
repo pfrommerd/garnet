@@ -27,7 +27,7 @@ use crate::ui::Ui;
 /// Run backend-dependent garbage collection.
 ///
 /// To garbage-collect old operations and the commits/objects referenced by
-/// them, run `garnet op abandon ..<some old operation>` before `garnet util gc`.
+/// them, run `gn op abandon ..<some old operation>` before `gn util gc`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct UtilGcArgs {
     /// Time threshold

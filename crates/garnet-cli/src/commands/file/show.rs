@@ -61,7 +61,7 @@ pub(crate) struct FileShowArgs {
     ///
     /// All 0-argument methods of the [`TreeEntry` type][TreeEntry] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// If not specified, this defaults to the `templates.file_show` setting.
     ///

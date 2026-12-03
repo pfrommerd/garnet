@@ -68,7 +68,7 @@ pub async fn cmd_bookmark_create(
                 "Bookmark already exists: {name}",
                 name = name.as_symbol()
             ))
-            .hinted("Use `garnet bookmark set` to update it."));
+            .hinted("Use `gn bookmark set` to update it."));
         }
         if has_tracked_remote_bookmarks(repo, name) {
             return Err(user_error(format!(
@@ -76,7 +76,7 @@ pub async fn cmd_bookmark_create(
                 name = name.as_symbol()
             ))
             .hinted(format!(
-                "Use `garnet bookmark set` to recreate the local bookmark. Run `garnet bookmark untrack \
+                "Use `gn bookmark set` to recreate the local bookmark. Run `gn bookmark untrack \
                  {name}` to disassociate them.",
                 name = name.as_symbol()
             )));

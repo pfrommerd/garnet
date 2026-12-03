@@ -51,7 +51,7 @@ pub(crate) struct FileAnnotateArgs {
     ///
     /// All 0-argument methods of the [`AnnotationLine` type][AnnotationLine]
     /// are available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// If not specified, this defaults to the `templates.file_annotate`
     /// setting.
@@ -123,7 +123,7 @@ fn render_file_annotation(
     let mut last_id = None;
     // At least in cases where the repository was jj-initialized shallowly,
     // then unshallow'd with git, some changes will not have a commit id
-    // because garnet does not import the unshallow'd commits. So we default
+    // because gn does not import the unshallow'd commits. So we default
     // to the root commit for now.
     let default_line_origin = LineOrigin {
         commit: repo.store().root_commit(),

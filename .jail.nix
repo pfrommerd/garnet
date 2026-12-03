@@ -7,7 +7,7 @@ jail.mkJail {
   sandbox = true;
   packages = with pkgs; [
     uv nodejs rustc cargo rustfmt gnumake cmake clang clang-tools
-    zip tree file jujutsu git-lfs fd less
+    zip tree file jujutsu git-lfs fd less openssl pkg-config
   ];
   network = true;
   fuse = true;

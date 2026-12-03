@@ -72,6 +72,7 @@ fn config(root: &std::path::Path, name: &str) -> DaemonConfig {
     }
     DaemonConfig {
         store_url: format!("file://{}", root.join("store").display()),
+        local_store_url: None,
         workspace_id: Some("demo".to_owned()),
         mount_point: root.join(name),
         state_dir: Some(root.join(format!("{name}-state"))),

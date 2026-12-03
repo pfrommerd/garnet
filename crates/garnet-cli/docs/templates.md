@@ -4,7 +4,7 @@ Garnet supports a functional language to customize output of commands.
 The language consists of literals, keywords, operators, functions, and
 methods.
 
-A couple of `garnet` commands accept a template via `-T`/`--template` option.
+A couple of `gn` commands accept a template via `-T`/`--template` option.
 
 ## Keywords
 
@@ -16,11 +16,11 @@ documented on each command's `--template` help).
 In any template, all 0-argument methods of that top-level `self` type are
 available as keywords. For example:
 
-* In `garnet log`, `self` is [the `Commit` type](#commit-type), so `commit_id` is
+* In `gn log`, `self` is [the `Commit` type](#commit-type), so `commit_id` is
   equivalent to `self.commit_id()`.
-* In `garnet op log`, `self` is [the `Operation` type](#operation-type), so
+* In `gn op log`, `self` is [the `Operation` type](#operation-type), so
   `current_operation` is equivalent to `self.current_operation()`.
-* In `garnet file list`, `self` is [the `TreeEntry` type](#treeentry-type), so
+* In `gn file list`, `self` is [the `TreeEntry` type](#treeentry-type), so
   `path` is equivalent to `self.path()`.
 
 ## Operators
@@ -317,7 +317,7 @@ This type cannot be printed. The following methods are defined.
 * `.predecessors() -> List<Commit>`: Predecessor commits of this entry.
 * `.inter_diff([files: StringLiteral]) -> TreeDiff`: Changes between this commit and its
   predecessor version(s), rebased onto the parents of this commit to avoid unrelated
-  changes (similar to `garnet evolog -p`).
+  changes (similar to `gn evolog -p`).
 
 ### `CommitId` type
 
@@ -578,7 +578,7 @@ An expression that can be serialized in machine-readable format such as JSON.
 !!! note
 
     Field names and value types in the serialized output are usually stable
-    across garnet versions, but the backward compatibility isn't guaranteed. If the
+    across gn versions, but the backward compatibility isn't guaranteed. If the
     underlying data model is updated, the serialized output may change.
 
 ### `ShortestIdPrefix` type
@@ -851,7 +851,7 @@ The following methods are defined.
 
 ## Color labels
 
-You can [customize the output colors][config-colors] by using color labels. `garnet`
+You can [customize the output colors][config-colors] by using color labels. `gn`
 adds some labels automatically; they can also be added manually.
 
 Template fragments are usually **automatically** labeled with the command name,
@@ -859,7 +859,7 @@ the context (or the top-level object), and the method names. For example, the
 following template is labeled as `op_log operation id short` automatically:
 
 ```sh
-garnet op log -T 'self.id().short()'
+gn op log -T 'self.id().short()'
 ```
 
 The exact names of such labels are often straightforward, but are not currently
@@ -867,7 +867,7 @@ documented. You can discover the actual label names used with the
 `--color=debug` option:
 
 ```sh
-garnet op log -T 'self.id().short()' --color=debug
+gn op log -T 'self.id().short()' --color=debug
 ```
 
 This can be useful if you are trying to figure out whether or not a label is
@@ -878,7 +878,7 @@ Additionally, you can **manually** insert arbitrary labels using the
 `label(label, content)` function. For example,
 
 ```sh
-garnet op log -T '"ID: " ++ self.id().short().substr(0, 1) ++ label("id short", "<redacted>")'
+gn op log -T '"ID: " ++ self.id().short().substr(0, 1) ++ label("id short", "<redacted>")'
 ```
 
 will print "ID:" in the default style, and the string `<redacted>` in the same
@@ -893,14 +893,14 @@ To see all the default colors and what customizations apply from your own
 config, run:
 
 ```sh
-garnet config list --include-defaults --include-overridden colors
+gn config list --include-defaults --include-overridden colors
 ```
 
 The default colors can be found in [`colors.toml`][colors.toml], and the default
 explicitly added labels (such as `mutable` or `divergent`) can be found in
 [`templates.toml`][templates.toml]. Labels that appear in `colors.toml` but that
 are not explicitly present in `templates.toml` will have been automatically
-added by `garnet` (such as `author` or `change_id`).
+added by `gn` (such as `author` or `change_id`).
 
 [config-colors]: config.md#custom-colors-and-styles
 [colors.toml]: https://github.com/jj-vcs/jj/blob/main/cli/src/config/colors.toml
@@ -959,29 +959,29 @@ sh.doc = 'Short commit ID'
 Print the object IDs on both sides of a diff:
 
 ```sh
-garnet diff -T 'path ++ " " ++ self.source().normal_value() ++ " -> " ++ self.target().normal_value() ++ "\n"'
+gn diff -T 'path ++ " " ++ self.source().normal_value() ++ " -> " ++ self.target().normal_value() ++ "\n"'
 ```
 
 Get short commit IDs of the working-copy parents:
 
 ```sh
-garnet log -G -r @ -T 'parents.map(|c| c.commit_id().short()).join(",")'
+gn log -G -r @ -T 'parents.map(|c| c.commit_id().short()).join(",")'
 ```
 
 Show machine-readable list of full commit and change IDs:
 
 ```sh
-garnet log -G -T 'commit_id ++ " " ++ change_id ++ "\n"'
+gn log -G -T 'commit_id ++ " " ++ change_id ++ "\n"'
 ```
 
 Print the description of the current commit, defaulting to `(no description set)`:
 
 ```sh
-garnet log -G -r @ -T 'coalesce(description, "(no description set)\n")'
+gn log -G -r @ -T 'coalesce(description, "(no description set)\n")'
 ```
 
 For each revision, print the name of its first bookmark or change ID:
 
 ```sh
-garnet log -T 'try(bookmarks.first().name(), change_id.shortest(8)) ++ "\n"'
+gn log -T 'try(bookmarks.first().name(), change_id.shortest(8)) ++ "\n"'
 ```

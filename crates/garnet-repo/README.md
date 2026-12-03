@@ -3,7 +3,8 @@
 A repository owns its immutable objects and operation graph. Each workspace has a
 16-byte ID written in jj’s reverse-hex ChangeId format (32 digits, `k`–`z`). The
 ID is the key in `workspaces/<id>/op_heads/`; `workspaces/<id>/info` stores the
-display name and UTC creation time in a versioned rkyv record.
+display name and UTC creation time in a versioned rkyv record. New name-to-ID
+reservations are stored at `workspaces/by-name/<name>` in the owning provider.
 jj's internal working-copy name is `default` in each log. An unopened workspace
 does not need a local checkout path. Older name-keyed workspaces are not migrated.
 
@@ -13,18 +14,20 @@ object-store implementation is in `garnet-store` and takes a configured
 provides jj with an optional checkout path but never uses paths to discover or
 open workspaces.
 
-## Switching and offline forks
+## Switching and workspace providers
 
-Run `garnet mount <STORE_URL> <MOUNT_POINT> --workspace live` in one terminal.
-In another terminal, from the mount:
+Run `gn mount <STORE_URL> <MOUNT_POINT>` in one terminal. The mount starts
+empty, with only its control socket. In another terminal, from the mount:
 
 ```sh
-garnet workspace list
-garnet workspace switch another
-garnet workspace switch another --revision <FULL_COMMIT_ID>
-garnet workspace switch live
-garnet workspace fork-local offline
-garnet workspace switch offline
+gn w ls
+gn w create live           # fork trunk and attach here
+gn w fork another          # fork live without switching
+gn w switch ano            # unambiguous name or ID prefix
+gn w fork local/experiment # keep the new workspace head in the secondary provider
+gn w switch local/exp
+gn w abandon               # abandon local/experiment; the mount is empty again
+gn w switch live
 ```
 
 `switch` selects an existing workspace without replacing the mount. The optional
@@ -36,23 +39,29 @@ divergent operation heads, resolve them before switching.
 `workspace list` reports ID, display name, and reachability for both live and
 local workspaces, whichever workspace is mounted. It attempts to list the live
 store on demand; on failure or timeout it shows cached live entries as
-`unreachable`. Use the full ID when multiple entries have the same name.
+`unreachable`. `@` marks the mounted workspace. The highlighted part of a
+short ID is enough to select it; `--full` prints full IDs. Exact names take
+precedence over prefix matches. Use an ID if multiple workspaces share a name.
 
-An offline fork is a workspace in the same repository. Opening it selects its
-local head log and directs jj writes to its local replica. The mount keeps the
-same repository as its `RawBackend`: it can map a blob by content ID from an
-opened replica or from the live store, without a workspace or commit argument.
+`fork NAME` defaults to the mounted workspace; `--from TARGET` selects a
+different source. `abandon [TARGET]` unregisters a workspace without deleting
+its stored history. Abandoning the current workspace leaves the mount empty.
 
-`fork-local` copies the repository's immutable object data and verifies the
-checkout before making the fork available. It copies the whole object namespace
-in this implementation; allow enough time and disk space. A fork's heads and
-new objects are local. Going back to `live` does not publish offline work.
-Tracked FUSE files are still read-only; repository reads, diffs, and command-line
-metadata changes work offline. There is no fork publish command yet.
+Names starting with `local/` route to a secondary workspace provider. For
+example, `foo` and `local/foo` can coexist. Both read and write commits, files,
+trees and operations in the primary repository; only their workspace metadata,
+name indexes and head logs are stored separately. Local workspaces therefore
+still need access to the primary repository.
 
-The fork survives a daemon restart. If you used `--state-dir /path/to/state`,
-you can mount it without connecting to the original store with
-`garnet mount file:///path/to/state/offline/<WORKSPACE_ID>/objects /path/to/mount --workspace <WORKSPACE_ID>`.
+By default the secondary store is private to the running daemon and its heads
+are lost when it stops. For persistent heads use, for example:
+
+```sh
+gn mount s3://team/repo ./mnt --local s3://my-bucket/garnet-heads
+```
+
+Mounts using the same primary URL and secondary URL see the same local workspaces.
+The secondary store keeps a separate namespace for each primary repository URL.
 
 ## Head notifications
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use garnet_repo::{HeadEvent, Repository as _, WorkspaceId};
+use garnet_repo::{CreateMode, HeadEvent, WorkspaceId, WorkspaceProvider as _, WorkspaceRouter};
 use garnet_store::S3OpStore;
 use garnet_store::mmap_store::MmapStore;
 use garnet_store::repository::ObjectStoreRepository;
@@ -19,7 +19,14 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         None,
     ));
     let repo = Arc::new(ObjectStoreRepository::new(objects.clone(), tmp.path()).unwrap());
-    let info = repo.ensure_workspace(Some("demo")).await.unwrap();
+    let info = repo
+        .create_workspace(
+            "demo",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::OpenOrCreate,
+        )
+        .await
+        .unwrap();
     let id: WorkspaceId = info.id.to_string().parse().unwrap();
     assert_eq!(
         jj_lib::backend::ChangeId::from(id).reverse_hex(),
@@ -29,6 +36,31 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         WorkspaceId::try_from(jj_lib::backend::ChangeId::from(id)).unwrap(),
         id
     );
+    let index = "workspaces/by-name/demo".into();
+    let old_index = "workspace_names/demo".into();
+    assert_eq!(
+        objects
+            .get(&index)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        id.to_string().as_bytes()
+    );
+    assert!(objects.get(&old_index).await.is_err());
+    // Simulate a store from before the name-index layout change.
+    objects.rename(&index, &old_index).await.unwrap();
+    assert!(
+        repo.create_workspace(
+            "demo",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::New
+        )
+        .await
+        .is_err()
+    );
     let key = format!("workspaces/{id}/info").into();
     let bytes = objects.get(&key).await.unwrap().bytes().await.unwrap();
     assert_eq!(&bytes[..4], b"GNWI");
@@ -36,13 +68,34 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     assert_eq!(stored.name, "demo");
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
     assert!((1..=now).contains(&(stored.created_at_millis as u128)));
-    assert_eq!(repo.ensure_workspace(Some("demo")).await.unwrap(), info);
+    assert_eq!(
+        repo.create_workspace(
+            "demo",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::OpenOrCreate
+        )
+        .await
+        .unwrap(),
+        info
+    );
     assert_eq!(
         objects.get(&key).await.unwrap().bytes().await.unwrap(),
         bytes
     );
     assert_eq!(repo.list_workspaces().await.unwrap(), [info]);
     assert!(objects.get(&"workspaces/demo/info".into()).await.is_err());
+    repo.abandon_workspace(id).await.unwrap();
+    assert!(objects.get(&old_index).await.is_err());
+    let recreated = repo
+        .create_workspace(
+            "demo",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::New,
+        )
+        .await
+        .unwrap();
+    assert_ne!(recreated.id, id);
+    assert!(objects.get(&index).await.is_ok());
 }
 
 #[tokio::test]
@@ -50,8 +103,22 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
     let tmp = tempfile::tempdir().unwrap();
     let repo =
         Arc::new(ObjectStoreRepository::from_url("memory://head-test/repo", tmp.path()).unwrap());
-    let live = repo.ensure_workspace(Some("live")).await.unwrap();
-    let fork = repo.ensure_workspace(Some("fork")).await.unwrap();
+    let live = repo
+        .create_workspace(
+            "live",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::OpenOrCreate,
+        )
+        .await
+        .unwrap();
+    let fork = repo
+        .create_workspace(
+            "fork",
+            &[S3OpStore::root_operation_id_value()],
+            CreateMode::OpenOrCreate,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         repo.list_workspaces().await.unwrap(),
         [fork.clone(), live.clone()]
@@ -100,40 +167,50 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
 }
 
 #[tokio::test]
-async fn fork_only_blobs_are_visible_through_the_original_repository_handle() {
-    use garnet_repo::{RawBackend, RepositoryHandle};
-    use jj_lib::repo_path::RepoPath;
-
+async fn persistent_secondary_contains_only_heads_and_catalog() {
+    use garnet_store::workspaces::SecondaryWorkspaceStores;
     let tmp = tempfile::tempdir().unwrap();
     let url = common::memory_url();
-    let live = Arc::new(ObjectStoreRepository::from_url(&url, tmp.path()).unwrap());
-    let info = live.ensure_workspace(Some("live")).await.unwrap();
-    let active = common::attach(
-        &url,
-        garnet_store::local::WorkspaceChoice::Existing(info.id.to_string()),
-    )
-    .await;
-    let repository: RepositoryHandle = live;
-    let raw: Arc<dyn RawBackend> = repository.clone();
-    let fork = garnet_store::offline::prepare_local_fork(
-        &common::settings(),
-        &url,
-        info.id,
-        active.repo.op_id(),
-        &tmp.path().join("offline"),
-        "local",
-    )
-    .await
-    .unwrap();
-    let workspace = repository.open_workspace(&fork.id).await.unwrap();
-    let id = workspace
-        .local_stores()
-        .unwrap()
-        .backend
-        .write_file(RepoPath::root(), &mut &b"only local"[..])
+    let repo = Arc::new(ObjectStoreRepository::from_url(&url, tmp.path()).unwrap());
+    let secondary = tempfile::tempdir().unwrap();
+    let backing = url::Url::from_directory_path(secondary.path()).unwrap();
+    let router = || {
+        let stores = SecondaryWorkspaceStores::new(Some(backing.as_str())).unwrap();
+        WorkspaceRouter::new(
+            repo.clone(),
+            stores.for_repository(&url, tmp.path()).unwrap(),
+        )
+    };
+    let first = router();
+    let base = S3OpStore::root_operation_id_value();
+    let local = first
+        .create_workspace("local/demo", std::slice::from_ref(&base), CreateMode::New)
         .await
         .unwrap();
-    let (blob_id, _) = garnet_repo::blob_reference(&id).unwrap();
-    let blob = raw.open_blob(&blob_id).await.unwrap();
-    assert_eq!(blob.map_range(5..10).await.unwrap().concat(), b"local");
+    let shared = first
+        .create_workspace("demo", std::slice::from_ref(&base), CreateMode::New)
+        .await
+        .unwrap();
+    assert_ne!(local.id, shared.id);
+    assert_eq!(repo.list_workspaces().await.unwrap(), [shared.clone()]);
+    drop(first);
+    let reopened = router();
+    assert_eq!(reopened.require_workspace(local.id).await.unwrap(), local);
+    let heads = reopened.open_workspace(&local.id).await.unwrap();
+    assert_eq!(heads.get_op_heads().await.unwrap(), [base]);
+    let scope = std::fs::read_dir(secondary.path().join("repositories"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(scope.join("workspaces/by-name/demo").is_file());
+    let mut dirs: Vec<_> = std::fs::read_dir(scope)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    dirs.sort();
+    assert_eq!(dirs, ["workspaces"]);
+    reopened.abandon_workspace(local.id).await.unwrap();
+    assert_eq!(reopened.list_workspaces().await.unwrap(), [shared]);
 }

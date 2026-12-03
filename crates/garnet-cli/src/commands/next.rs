@@ -56,7 +56,7 @@ pub(crate) struct NextArgs {
     offset: u64,
 
     /// Instead of creating a new working-copy commit on top of the target
-    /// commit (like `garnet new`), edit the target commit directly (like `garnet
+    /// commit (like `gn new`), edit the target commit directly (like `gn
     /// edit`)
     ///
     /// Takes precedence over config in `ui.movement.edit`; i.e.

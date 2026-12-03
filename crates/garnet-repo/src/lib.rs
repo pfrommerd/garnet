@@ -2,8 +2,10 @@
 
 mod jj;
 mod raw;
+mod workspaces;
 pub use jj::blob_reference;
 pub use raw::{BlobId, RawBackend, RawBlob};
+pub use workspaces::{CreateMode, WorkspaceAlreadyExists, WorkspaceProvider, WorkspaceRouter};
 
 use std::sync::Arc;
 
@@ -92,6 +94,30 @@ pub struct WorkspaceInfo {
     pub reachable: bool,
 }
 
+/// Resolve a name or abbreviated ID against a catalog snapshot. Exact names
+/// take precedence over prefixes; duplicate names still require an ID.
+pub fn match_workspace(entries: &[WorkspaceInfo], selector: &str) -> Result<Option<WorkspaceId>> {
+    if selector.is_empty() {
+        return Ok(None);
+    }
+    let exact = entries.iter().any(|e| e.name == selector);
+    let mut matches = entries.iter().filter(|e| {
+        if exact {
+            e.name == selector
+        } else {
+            e.name.starts_with(selector) || e.id.to_string().starts_with(selector)
+        }
+    });
+    let id = matches.next().map(|e| e.id);
+    if matches.next().is_some() {
+        return Err(format!(
+            "Workspace '{selector}' is ambiguous; use an ID from 'gn workspace list'"
+        )
+        .into());
+    }
+    Ok(id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadEvent {
     Changed,
@@ -108,18 +134,12 @@ pub trait WatchableOpHeadsStore: OpHeadsStore {
 
 pub trait Workspace: WatchableOpHeadsStore {
     fn id(&self) -> &WorkspaceId;
-    /// Local replicas keep jj writes in their prepared store until publication.
-    fn local_stores(&self) -> Option<LoaderStores> {
-        None
-    }
 }
 
 #[async_trait]
-pub trait Repository: RawBackend + Backend + OpStore + IndexStore + SubmoduleStore {
-    async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>>;
-    /// Open a workspace head log without changing repository identity.
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle>;
-
+pub trait Repository:
+    RawBackend + Backend + OpStore + IndexStore + SubmoduleStore + WorkspaceProvider
+{
     /// jj requires its backend by Box, unlike its other stores. Preserve the
     /// concrete backend when boxing it.
     fn boxed_backend(&self) -> Box<dyn Backend>;

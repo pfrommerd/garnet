@@ -356,7 +356,7 @@ impl CommandHelper {
 
     /// Unprocessed (or unresolved) configuration data.
     ///
-    /// Use this only if the unmodified config data is needed. For example, `garnet
+    /// Use this only if the unmodified config data is needed. For example, `gn
     /// config set` should use this to write updated data back to file.
     pub fn raw_config(&self) -> &RawConfig {
         &self.data.raw_config
@@ -546,7 +546,7 @@ impl CommandHelper {
             )?;
             writeln!(
                 ui.hint_default(),
-                "Use `garnet config edit --repo` to adjust the `trunk()` alias."
+                "Use `gn config edit --repo` to adjust the `trunk()` alias."
             )?;
             let base_env = Arc::make_mut(&mut env.base);
             base_env
@@ -887,7 +887,7 @@ pub struct AdvanceableBookmark {
 
 /// Parses advance-bookmarks settings into matcher.
 ///
-/// Settings are configured in the garnet config.toml as lists of string matcher
+/// Settings are configured in the gn config.toml as lists of string matcher
 /// expressions for enabled and disabled bookmarks. Example:
 /// ```toml
 /// [experimental-advance-branches]
@@ -1182,13 +1182,13 @@ fn print_runner_event(ui: &Ui, event: &RunnerEvent) -> io::Result<()> {
             if *missing_name {
                 writeln!(
                     ui.hint_no_heading(),
-                    r#"  garnet config set --user user.name "Some One""#
+                    r#"  gn config set --user user.name "Some One""#
                 )?;
             }
             if *missing_email {
                 writeln!(
                     ui.hint_no_heading(),
-                    r#"  garnet config set --user user.email "someone@example.com""#
+                    r#"  gn config set --user user.email "someone@example.com""#
                 )?;
             }
             Ok(())
@@ -1719,7 +1719,7 @@ to the current parents may contain changes from multiple commits.
             .get_or_init(|| self.env.new_id_prefix_context())
     }
 
-    /// Adds hyperlink overrides for `garnet arrange`, since they do not work in the
+    /// Adds hyperlink overrides for `gn arrange`, since they do not work in the
     /// TUI.
     ///
     /// See <https://github.com/ratatui/ansi-to-tui/issues/82> and the comment
@@ -1875,7 +1875,7 @@ to the current parents may contain changes from multiple commits.
             error.add_hint(indoc::indoc! {"
                 For more information, see:
                       - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
-                      - `garnet help -k config`, \"Set of immutable commits\""});
+                      - `gn help -k config`, \"Set of immutable commits\""});
 
             let (lower_bound, upper_bound) = immutable_expr
                 .intersection(&to_rewrite_expr.descendants())
@@ -2165,13 +2165,13 @@ to the current parents may contain changes from multiple commits.
     }
 
     /// Identifies bookmarks which are eligible to be moved automatically
-    /// during `garnet commit` and `garnet new`. Whether a bookmark is eligible is
+    /// during `gn commit` and `gn new`. Whether a bookmark is eligible is
     /// determined by its target and the user and repo config for
     /// "advance-bookmarks".
     ///
     /// Returns a Vec of bookmarks in `repo` that point to any of the `from`
     /// commits and that are eligible to advance. The `from` commits are
-    /// typically the parents of the target commit of `garnet commit` or `garnet new`.
+    /// typically the parents of the target commit of `gn commit` or `gn new`.
     ///
     /// Bookmarks are not moved until
     /// `WorkspaceCommandTransaction::advance_bookmarks()` is called with the
@@ -2309,7 +2309,7 @@ impl WorkspaceReporter<'_> {
             )?;
             writeln!(
                 fmt.labeled("hint").with_heading("Hint: "),
-                "Restore to an operation that contains the workspace (e.g. `garnet undo` or `garnet \
+                "Restore to an operation that contains the workspace (e.g. `gn undo` or `gn \
                  redo`).",
             )?;
         }
@@ -2320,7 +2320,7 @@ impl WorkspaceReporter<'_> {
         // filtering here. That way, we can afford to evaluate the revset even if there
         // are millions of commits added to the repo, assuming the revset engine can
         // efficiently skip non-conflicting commits. Filter out empty commits mostly so
-        // `garnet new <conflicted commit>` doesn't result in a message about new conflicts.
+        // `gn new <conflicted commit>` doesn't result in a message about new conflicts.
         let conflicts = RevsetExpression::filter(RevsetFilterPredicate::HasConflict)
             .filtered(RevsetFilterPredicate::File(FilesetExpression::all()));
         let removed_conflicts_expr = new_heads.range(&old_heads).intersection(&conflicts);
@@ -2382,7 +2382,7 @@ impl WorkspaceReporter<'_> {
             )?;
         }
 
-        // Hint that the user might want to `garnet new` to the first conflict commit to
+        // Hint that the user might want to `gn new` to the first conflict commit to
         // resolve conflicts. Only show the hints if there were any new or resolved
         // conflicts, and only if there are still some conflicts.
         if !(added_conflict_commits.is_empty()
@@ -2464,7 +2464,7 @@ impl WorkspaceReporter<'_> {
         {
             let mut fmt = fmt.labeled("hint");
             for commit in &root_conflict_commits {
-                write!(fmt, "  garnet new ")?;
+                write!(fmt, "  gn new ")?;
                 format_short_change_id.format(commit, *fmt)?;
                 writeln!(fmt)?;
             }
@@ -2472,9 +2472,9 @@ impl WorkspaceReporter<'_> {
         writedoc!(
             fmt.labeled("hint"),
             "
-            Then use `garnet resolve`, or edit the conflict markers in the file directly.
-            Once the conflicts are resolved, you can inspect the result with `garnet diff`.
-            Then run `garnet squash` to move the resolution into the conflicted commit.
+            Then use `gn resolve`, or edit the conflict markers in the file directly.
+            Once the conflicts are resolved, you can inspect the result with `gn diff`.
+            Then run `gn squash` to move the resolution into the conflicted commit.
             ",
         )?;
         Ok(())
@@ -2658,12 +2658,12 @@ fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>)
             // Prefer user-specified path instead of absolute wc_path if any.
             let short_wc_path = user_wc_path.map_or(wc_path.as_ref(), Path::new);
             let message = format!(
-                r#"There is no garnet repo in "{}""#,
+                r#"There is no Garnet repo in "{}""#,
                 short_wc_path.display()
             );
             user_error(message).hinted(
-                "Run `garnet mount <STORE_URL> <MOUNT_POINT>` in a separate terminal to mount \
-                 a workspace, then run `garnet` from the mount point or use `garnet -R <MOUNT_POINT>`.",
+                "Run `gn mount <STORE_URL> <MOUNT_POINT>` in a separate terminal to mount \
+                 a workspace, then run `gn` from the mount point or use `gn -R <MOUNT_POINT>`.",
             )
         }
         WorkspaceLoadError::RepoDoesNotExist(repo_dir) => user_error(format!(
@@ -2672,8 +2672,16 @@ fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>)
         )),
         WorkspaceLoadError::StoreLoadError(err @ StoreLoadError::UnsupportedType { .. }) => {
             internal_error_with_message(
-                "This version of the garnet binary doesn't support this type of repo",
+                "This version of the gn binary doesn't support this type of repo",
                 err,
+            )
+        }
+        WorkspaceLoadError::StoreLoadError(StoreLoadError::Backend(backend))
+            if backend.0.is::<garnet_api::client::NoWorkspaceSelected>() =>
+        {
+            CommandError::new(
+                crate::command_error::CommandErrorKind::Note,
+                garnet_api::client::NoWorkspaceSelected,
             )
         }
         WorkspaceLoadError::StoreLoadError(
@@ -2724,7 +2732,7 @@ fn command_args_to_transaction_attribute(command_args: &[String]) -> Vec<(String
             format!("'{}'", arg.replace('\'', "\\'"))
         }
     };
-    let mut quoted_strings = vec!["garnet".to_string()];
+    let mut quoted_strings = vec!["gn".to_string()];
     quoted_strings.extend(command_args.iter().skip(1).map(shell_escape));
     vec![("args".to_string(), quoted_strings.join(" "))]
 }
@@ -2734,7 +2742,7 @@ async fn rebase_mutable_descendants(
     options: &RunnerOptions,
     tx: &mut Transaction,
 ) -> Result<usize, RunnerError> {
-    // Commands like "garnet git fetch" can update immutable commits to reflect the
+    // Commands like "gn git fetch" can update immutable commits to reflect the
     // remote changes. Their immutable descendants shouldn't be rebased. We use
     // tx.base_repo() here because we're interested in existing immutable
     // commits that are still reachable.
@@ -2878,10 +2886,10 @@ pub fn print_conflicted_paths(
                     "{deletions} deletion{}",
                     if deletions > 1 { "s" } else { "" }
                 ),
-                "normal", // Deletions don't interfere with `garnet resolve` or diff display
+                "normal", // Deletions don't interfere with `gn resolve` or diff display
             );
         }
-        // TODO: We might decide it's OK for `garnet resolve` to ignore special files in the
+        // TODO: We might decide it's OK for `gn resolve` to ignore special files in the
         // `removes` of a conflict (see e.g. https://github.com/jj-vcs/jj/pull/978). In
         // that case, `conflict.removes` should be removed below.
         for term in itertools::chain(conflict.removes(), conflict.adds()).flatten() {
@@ -2955,7 +2963,7 @@ fn build_untracked_reason_message(reason: &UntrackedReason) -> Option<String> {
         }
         // Paths with UntrackedReason::FileNotAutoTracked shouldn't be warned about
         // every time we make a snapshot. These paths will be printed by
-        // "garnet status" instead.
+        // "gn status" instead.
         UntrackedReason::FileNotAutoTracked => None,
     }
 }
@@ -3046,7 +3054,7 @@ pub fn print_large_file_hint(
             let command = format!("file track {files_list}");
             let extra = format!(
                 r"
-  * Run `garnet file track --include-ignored {files_list}`
+  * Run `gn file track --include-ignored {files_list}`
     This will track the file(s) regardless of size."
             );
             (command, extra)
@@ -3058,9 +3066,9 @@ pub fn print_large_file_hint(
         r"
         This is to prevent large files from being added by accident. To fix this:
           * Add the file(s) to `.gitignore`
-          * Run `garnet config set --repo snapshot.max-new-file-size {max_size}`
+          * Run `gn config set --repo snapshot.max-new-file-size {max_size}`
             This will increase the maximum file size allowed for new files, in this repository only.
-          * Run `garnet --config snapshot.max-new-file-size={max_size} {command}`
+          * Run `gn --config snapshot.max-new-file-size={max_size} {command}`
             This will increase the maximum file size allowed for new files, for this command only.{extra}
         "
     )?;
@@ -3090,8 +3098,8 @@ pub fn print_checkout_stats(
         )?;
         writeln!(
             ui.hint_default(),
-            "Inspect the changes compared to the intended target with `garnet diff --from {}`.
-Discard the conflicting changes with `garnet restore --from {}`.",
+            "Inspect the changes compared to the intended target with `gn diff --from {}`.
+Discard the conflicting changes with `gn restore --from {}`.",
             short_commit_hash(new_commit.id()),
             short_commit_hash(new_commit.id())
         )?;
@@ -3554,7 +3562,7 @@ fn handle_shell_completion(
 
     let mut args = vec![];
     // Take the first two arguments as is, they must be passed to clap_complete
-    // without any changes. They are usually "garnet --".
+    // without any changes. They are usually "gn --".
     args.extend(orig_args.by_ref().take(2));
 
     // Make sure aliases are expanded before passing them to clap_complete. We
@@ -3718,7 +3726,7 @@ where
     }
 }
 
-/// garnet's default stores plus the object-store-backed Garnet stores.
+/// gn's default stores plus the object-store-backed Garnet stores.
 fn default_store_factories() -> StoreFactories {
     let mut factories = default_backend_factories();
     factories.merge(garnet_store::local::store_factories());
@@ -3782,7 +3790,7 @@ impl<'a> CliRunner<'a> {
         self
     }
 
-    /// Set the version to be displayed by `garnet version`.
+    /// Set the version to be displayed by `gn version`.
     pub fn version(mut self, version: &str) -> Self {
         self.app = self.app.version(version.to_string());
         self
@@ -4098,21 +4106,21 @@ fn map_clap_cli_error(err: clap::Error, ui: &Ui, config: &StackedConfig) -> Comm
         };
         match cmd.as_str() {
             // git commands that a brand-new user might type during their first
-            // experiments with `garnet`
+            // experiments with `gn`
             "clone" | "init" => {
                 let cmd = cmd.clone();
                 return CommandError::from(remove_useless_error_context(err))
                     .hinted(format!(
-                        "You probably want `garnet git {cmd}`. See also `garnet help git`."
+                        "You probably want `gn git {cmd}`. See also `gn help git`."
                     ))
                     .hinted(format!(
-                        r#"You can configure `aliases.{cmd} = ["git", "{cmd}"]` if you want `garnet {cmd}` to work and always use the Git backend."#
+                        r#"You can configure `aliases.{cmd} = ["git", "{cmd}"]` if you want `gn {cmd}` to work and always use the Git backend."#
                     ));
             }
             "amend" => {
                 return CommandError::from(remove_useless_error_context(err))
                     .hinted(
-                        r#"You probably want `garnet squash`. You can configure `aliases.amend = ["squash"]` if you want `garnet amend` to work."#);
+                        r#"You probably want `gn squash`. You can configure `aliases.amend = ["squash"]` if you want `gn amend` to work."#);
             }
             _ => {}
         }

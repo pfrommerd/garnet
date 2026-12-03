@@ -46,7 +46,7 @@ use crate::ui::Ui;
 
 /// Show the operation log
 ///
-/// Like other commands, `garnet op log` snapshots the current working-copy changes
+/// Like other commands, `gn op log` snapshots the current working-copy changes
 /// and reconciles divergent operations. Use `--at-op=@ --ignore-working-copy`
 /// to inspect the current state without mutation.
 #[derive(clap::Args, Clone, Debug)]
@@ -70,7 +70,7 @@ pub struct OperationLogArgs {
     ///
     /// All 0-argument methods of the [`Operation` type][Operation] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// If not specified, this defaults to the `templates.op_log` setting.
     ///

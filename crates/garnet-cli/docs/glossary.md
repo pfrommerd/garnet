@@ -14,8 +14,8 @@ The author date of a [commit](#commit) records when the commit's changes were
 originally authored. It is set when the commit is first authored and usually
 stays the same when the commit is [rewritten](#rewrite). For a newly-created
 commit, the author date and [committer date](#committer-date) are usually the
-same, but they can differ after history-editing commands such as `garnet rebase`,
-`garnet describe`, or `garnet squash`. When using the Git [backend](#backend), this is
+same, but they can differ after history-editing commands such as `gn rebase`,
+`gn describe`, or `gn squash`. When using the Git [backend](#backend), this is
 stored as Git's native author date field.
 
 ## Backend
@@ -42,14 +42,14 @@ commit if it gets [rewritten](#rewrite).
 
 ## Branch
 
-In the context of `garnet`, the word "branch" usually refers to an [anonymous
+In the context of `gn`, the word "branch" usually refers to an [anonymous
 branch](#anonymous-branch) or, less formally, a branch of the commit "tree"
 (which is itself an informal way to refer to the commit graph, parts of which
 might resemble a tree even when it's not mathematically a tree).
 
 We also sometimes discuss Git's branches and branches on Git remotes. Locally,
 these correspond to [bookmarks](#bookmark). In a colocated workspace, each
-local Git branch corresponds to a `garnet` bookmark.
+local Git branch corresponds to a `gn` bookmark.
 
 ## Change
 
@@ -62,7 +62,7 @@ ID is a property of a commit.
 A change ID is a unique identifier for a [change](#change). They are typically
 16 bytes long and are often randomly generated (but the size is chosen by the
 commit backend implementation, so try not to depend on an exact length). By
-default, `garnet log` presents them as a sequence of 12 letters in the `k-z` range,
+default, `gn log` presents them as a sequence of 12 letters in the `k-z` range,
 at the beginning of a line. These are actually hexadecimal numbers that use
 "digits" `z-k` instead of `0-9a-f`.
 
@@ -88,8 +88,8 @@ the pointers to the parents, the commits form a
 Note that even though commits are stored as snapshots, they are often treated
 as differences between snapshots, namely compared to their parent's snapshot. If
 they have more than one parent, then the difference is computed against the
-result of merging the parents. For example, `garnet diff` will show the differences
-introduced by a commit compared to its parent(s), and `garnet rebase` will apply
+result of merging the parents. For example, `gn diff` will show the differences
+introduced by a commit compared to its parent(s), and `gn rebase` will apply
 those changes onto another base commit.
 
 The word "revision" is used as a synonym for "commit".
@@ -98,13 +98,13 @@ The word "revision" is used as a synonym for "commit".
 
 A commit ID is a unique identifier for a [commit](#commit). They are 20 bytes
 long when using the Git backend. They are presented in regular hexadecimal
-format at the end of the line in `garnet log`, using 12 hexadecimal digits by
+format at the end of the line in `gn log`, using 12 hexadecimal digits by
 default. When using the Git backend, the commit ID is the Git commit ID.
 
 ## Committer date
 
 The committer date of a [commit](#commit) records when that particular commit
-object was created. It is set for a new commit and updated whenever `garnet`
+object was created. It is set for a new commit and updated whenever `gn`
 [rewrites](#rewrite) the commit, such as when rebasing, describing, or squashing
 it. For a newly-created commit, the committer date and
 [author date](#author-date) are usually the same, but they can differ after the
@@ -115,7 +115,7 @@ stored as Git's native committer date field.
 
 When using the Git [backend](#backend) and the backing Git repository's `.git/`
 directory is a sibling of `.gn/`, we call the workspace colocated. Most
-tools designed for Git can be easily used on such workspaces. `garnet` and `git`
+tools designed for Git can be easily used on such workspaces. `gn` and `git`
 commands can be used interchangeably.
 
 See [here](git-compatibility.md#colocated-jujutsugit-workspaces) for details.
@@ -124,7 +124,7 @@ See [here](git-compatibility.md#colocated-jujutsugit-workspaces) for details.
 
 Conflicts can occur in many places. The most common type is conflicts in files.
 Those are the conflicts that users coming from other VCSs are usually familiar
-with. You can see them in `garnet status` and in `garnet log` (the red "conflict"
+with. You can see them in `gn status` and in `gn log` (the red "conflict"
 label at the end of the line). See [here](conflicts.md) for details.
 
 Conflicts can also occur in [bookmarks](#bookmark). For example, if you moved a
@@ -170,7 +170,7 @@ The operation log is the
 [operation](#operation) objects, much in the same way that commits form a DAG,
 which is sometimes called the "commit history". When operations happen in
 sequence, they form a single line in the graph. Operations that happen
-concurrently from garnet's perspective result in forks and merges in the DAG.
+concurrently from gn's perspective result in forks and merges in the DAG.
 
 ## Repository
 
@@ -214,7 +214,7 @@ commit ID consisting of all '0's (`00000000...`) and a change ID consisting of
 all 'z's (`zzzzzzzz...`). It can be referred to in [revsets](#revset) by the
 function `root()`. Note that our definition of "root commit" is different from
 Git's; Git's "root commits" are the first commit(s) in the repository, i.e. the
-commits `garnet log -r 'root()+'` will show.
+commits `gn log -r 'root()+'` will show.
 
 ## Tree
 
@@ -224,7 +224,7 @@ directories contained directly in the directory it represents.
 
 ## Tracked bookmarks and tracking bookmarks
 
-A remote bookmark can be made "tracked" with the `garnet bookmark track` command. This
+A remote bookmark can be made "tracked" with the `gn bookmark track` command. This
 results in a "tracking" local bookmark that tracks the remote bookmark.
 
 See [the bookmarks documentation](bookmarks.md#terminology-summary) for a more
@@ -232,7 +232,7 @@ detailed definition of these terms.
 
 ## Visible commits
 
-Visible commits are the commits you see in `garnet log -r 'all()'`. They are the
+Visible commits are the commits you see in `gn log -r 'all()'`. They are the
 commits that are reachable from an anonymous head in the [view](#view).
 Ancestors of a visible commit are implicitly visible.
 
@@ -266,10 +266,10 @@ This is what Git calls a "worktree".
 ## Working copy
 
 The working copy contains the files you're currently working on. It is
-automatically snapshot at the beginning of almost every `garnet` command, thus
+automatically snapshot at the beginning of almost every `gn` command, thus
 creating a new [working-copy commit](#working-copy-commit) if any changes had
 been made in the working copy. Conversely, the working copy is automatically
-updated to the state of the working-copy commit at the end of almost every `garnet`
+updated to the state of the working-copy commit at the end of almost every `gn`
 command. See [here](working-copy.md) for details.
 
 This is what Git calls a "working tree".

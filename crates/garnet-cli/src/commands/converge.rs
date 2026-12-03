@@ -63,7 +63,7 @@ use crate::ui::Ui;
 /// Converge divergent changes
 ///
 /// Attempts to resolve divergence by replacing two or more visible revisions
-/// for a given change with a single revision. `garnet converge` evaluates the
+/// for a given change with a single revision. `gn converge` evaluates the
 /// revset(s) given by the `--revisions` arg (or the `revsets.converge` setting
 /// if none are specified) and groups the resulting revisions by change ID.
 /// Change IDs with more than one revision are divergent.
@@ -72,7 +72,7 @@ use crate::ui::Ui;
 /// divergent change it prompts the user to choose one. The command then applies
 /// heuristics to try to automatically come up with a good solution (i.e. a new
 /// revision) that replaces the divergent revisions. If the heuristics are
-/// inconclusive `garnet converge` falls back to prompting the user. Use
+/// inconclusive `gn converge` falls back to prompting the user. Use
 /// `--no-interactive` to print a warning instead of prompting the user.
 ///
 /// The user may be prompted for any of the following: to merge revision
@@ -90,9 +90,9 @@ use crate::ui::Ui;
 /// Note that there may be file conflicts in the solution whether or not there
 /// were conflicts to begin with.
 ///
-/// The modifications made by `garnet converge` can be reviewed by `garnet op show -p`.
-/// You can inspect the change evolution with `garnet evolog`. If not satisfied with
-/// the result you can run `garnet undo`.
+/// The modifications made by `gn converge` can be reviewed by `gn op show -p`.
+/// You can inspect the change evolution with `gn evolog`. If not satisfied with
+/// the result you can run `gn undo`.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct ConvergeArgs {
     /// The search space to look for divergent revisions
@@ -186,7 +186,7 @@ pub(crate) async fn cmd_converge(
             writeln!(
                 ui.hint_default(),
                 "Try again by selecting all revisions to converge for some divergent change ID, \
-                 such as: garnet converge -r 'change_id({})'",
+                 such as: gn converge -r 'change_id({})'",
                 short_change_hash(&some_divergent_change_id)
             )?;
         } else {
@@ -532,14 +532,14 @@ fn choose_change<'a>(
     if !interactive {
         return Err(
             user_error("Cannot automatically choose which change to converge").hinted(
-                "Run `garnet converge` in interactive mode, or specify a revset that resolves to only \
+                "Run `gn converge` in interactive mode, or specify a revset that resolves to only \
                  one change ID",
             ),
         );
     }
     writeln!(
         formatter,
-        "Choose which change to converge (garnet converge only converges one change at a time):",
+        "Choose which change to converge (gn converge only converges one change at a time):",
     )?;
 
     let change_ids: Vec<&ChangeId> = divergent_changes.keys().collect();

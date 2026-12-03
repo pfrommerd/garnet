@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 # Most of this crate is ported from jj-cli 0.47.1, which is Apache-2.0 only.
 license = "Apache-2.0"
-default-run = "garnet"
+default-run = "gn"
 
 [lib]
 name = "garnet_cli"
@@ -14,10 +14,15 @@ path = "src/lib.rs"
 test = false
 
 [[bin]]
-name = "garnet"
+name = "gn"
 path = "src/main.rs"
 
+[[bin]]
+name = "garnet"
+path = "src/bin/garnet.rs"
+
 [features]
+default = ["git-ssh"]
 # Network transports for git remotes; they need OpenSSL at build time.
 git-https = ["garnet-git/https"]
 git-ssh = ["garnet-git/ssh"]

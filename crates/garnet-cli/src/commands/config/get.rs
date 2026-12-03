@@ -26,12 +26,12 @@ use crate::ui::Ui;
 
 /// Get the value of a given config option.
 ///
-/// Unlike `garnet config list`, the result of `garnet config get` is printed without
+/// Unlike `gn config list`, the result of `gn config get` is printed without
 /// extra formatting and therefore is usable in scripting. For example:
 ///
-/// $ garnet config list user.name
+/// $ gn config list user.name
 /// user.name="Martin von Zweigbergk"
-/// $ garnet config get user.name
+/// $ gn config get user.name
 /// Martin von Zweigbergk
 #[derive(clap::Args, Clone, Debug)]
 #[command(verbatim_doc_comment)]

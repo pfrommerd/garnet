@@ -33,6 +33,7 @@ track-default-bookmark-on-clone = true
 # A mount accepts only signed commits, whoever wrote the commit being
 # rewritten.
 [signing]
+backend = "ssh"
 behavior = "force"
 
 [ui]

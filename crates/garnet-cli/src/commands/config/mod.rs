@@ -122,7 +122,7 @@ pub(crate) struct ConfigTargetArgs {
     /// The path must point to a valid configuration file location recognized
     /// by Garnet (such as a user/repo/workspace config, a file inside a
     /// `conf.d/` directory, or any file loaded via system configs,
-    /// `$JJ_CONFIG`, or `--config-file`).
+    /// `$GN_CONFIG`, or `--config-file`).
     ///
     /// Unlike the global `--config-file` option (which loads an extra config
     /// file when running commands), this option specifies which file to
@@ -174,11 +174,11 @@ impl ConfigTargetArgs {
 
 /// Manage config options
 ///
-/// Operates on garnet configuration, which comes from the config file and
+/// Operates on gn configuration, which comes from the config file and
 /// environment variables.
 ///
-/// See [`garnet help -k config`][config] to know more about file locations,
-/// supported config options, and other details about `garnet config`.
+/// See [`gn help -k config`][config] to know more about file locations,
+/// supported config options, and other details about `gn config`.
 ///
 /// [config]: https://docs.jj-vcs.dev/latest/config/
 #[derive(clap::Subcommand, Clone, Debug)]

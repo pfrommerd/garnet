@@ -146,7 +146,7 @@ const KEYWORDS: &[Keyword] = &[
     },
     Keyword {
         name: "tutorial",
-        description: "Show a tutorial to get started with garnet",
+        description: "Show a tutorial to get started with gn",
         content: include_str!(concat!("../../docs/", "tutorial.md")),
     },
 ];
@@ -160,8 +160,8 @@ pub fn show_keyword_hint_after_help() -> StyledStr {
     writeln!(
         ret,
         "{} lists available keywords. Use {} to show help for one of these keywords.",
-        "'garnet help --help'".bold(),
-        "'garnet help -k'".bold(),
+        "'gn help --help'".bold(),
+        "'gn help -k'".bold(),
     )
     .unwrap();
     ret

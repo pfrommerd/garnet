@@ -522,6 +522,13 @@ impl Ui {
         self.hint_no_heading().with_heading(heading)
     }
 
+    /// Writer to print a note with the default "Note: " heading.
+    pub fn note_default(&self) -> HeadingLabeledWriter<Box<dyn Formatter + '_>, &'static str> {
+        self.stderr_formatter()
+            .into_labeled("note")
+            .with_heading("Note: ")
+    }
+
     /// Writer to print warning with the default "Warning: " heading.
     pub fn warning_default(&self) -> HeadingLabeledWriter<Box<dyn Formatter + '_>, &'static str> {
         self.warning_with_heading("Warning: ")

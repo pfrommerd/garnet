@@ -51,8 +51,8 @@ use crate::ui::Ui;
 ///
 /// Renders a graphical view of the project's history, ordered with children
 /// before parents. By default, the output only includes mutable revisions,
-/// along with some additional revisions for context. Use `garnet log -r ::` to see
-/// all revisions. See [`garnet help -k revsets`][revsets] for information about the
+/// along with some additional revisions for context. Use `gn log -r ::` to see
+/// all revisions. See [`gn help -k revsets`][revsets] for information about the
 /// syntax.
 ///
 /// [revsets]: https://docs.jj-vcs.dev/latest/revsets/
@@ -101,11 +101,11 @@ pub(crate) struct LogArgs {
 
     /// Render each revision using the given template
     ///
-    /// Run `garnet log -T` to list the built-in templates.
+    /// Run `gn log -T` to list the built-in templates.
     ///
     /// All 0-argument methods of the [`Commit` type][Commit] are available as
     /// keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// If not specified, this defaults to the `templates.log` setting.
     ///

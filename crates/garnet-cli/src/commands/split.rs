@@ -101,7 +101,7 @@ use crate::ui::Ui;
 /// You will be asked to enter change descriptions for the split commits.
 ///
 /// Splitting an empty commit is not supported because the same effect can be
-/// achieved with `garnet new`.
+/// achieved with `gn new`.
 #[derive(clap::Args, Clone, Debug)]
 #[command(verbatim_doc_comment)]
 pub(crate) struct SplitArgs {

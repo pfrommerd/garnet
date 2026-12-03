@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Template environment for `garnet log`, `garnet evolog` and similar.
+//! Template environment for `gn log`, `gn evolog` and similar.
 
 use std::any::Any;
 use std::cmp::Ordering;
@@ -138,7 +138,7 @@ pub trait CommitTemplateLanguageExtension {
     fn build_cache_extensions(&self, extensions: &mut ExtensionsMap);
 }
 
-/// Template environment for `garnet log` and `garnet evolog`.
+/// Template environment for `gn log` and `gn evolog`.
 pub struct CommitTemplateLanguage<'repo> {
     repo: &'repo dyn Repo,
     path_converter: &'repo RepoPathUiConverter,
@@ -1419,7 +1419,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             function.expect_no_arguments()?;
             let repo = language.repo;
             let out_property = self_property.and_then(|commit| {
-                // The given commit could be hidden in e.g. `garnet evolog`.
+                // The given commit could be hidden in e.g. `gn evolog`.
                 let maybe_targets = repo.resolve_change_id(commit.change_id()).block_on()?;
                 let divergent = maybe_targets.is_some_and(|targets| targets.is_divergent());
                 Ok(divergent)
@@ -1446,7 +1446,7 @@ fn builtin_commit_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'repo, Comm
             function.expect_no_arguments()?;
             let repo = language.repo;
             let out_property = self_property.and_then(|commit| {
-                // The given commit could be hidden in e.g. `garnet evolog`.
+                // The given commit could be hidden in e.g. `gn evolog`.
                 let maybe_targets = repo.resolve_change_id(commit.change_id()).block_on()?;
                 let offset = maybe_targets
                     .and_then(|targets| targets.find_offset(commit.id()))
@@ -2036,7 +2036,7 @@ fn builtin_workspace_ref_methods<'repo>() -> CommitTemplateBuildMethodFnMap<'rep
             let workspace_store = language.repo.base_repo().loader().workspace_store();
             // Workspaces created before jj 0.38.0 may not have a recorded path. List
             // templates should also keep rendering if a recorded path is stale or
-            // unavailable. Use `garnet workspace root --name` for strict path diagnostics.
+            // unavailable. Use `gn workspace root --name` for strict path diagnostics.
             let out_property = self_property
                 .and_then(|ws_ref| Ok(workspace_store.get_workspace_path(&ws_ref.name)?));
             Ok(out_property.into_dyn_wrapped())

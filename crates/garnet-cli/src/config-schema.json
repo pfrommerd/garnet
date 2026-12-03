@@ -22,7 +22,7 @@
         },
         "operation": {
             "type": "object",
-            "description": "Metadata to be attached to garnet operations (shown in garnet op log)",
+            "description": "Metadata to be attached to gn operations (shown in gn op log)",
             "properties": {
                 "hostname": {
                     "type": "string",
@@ -161,7 +161,7 @@
                 },
                 "graph": {
                     "type": "object",
-                    "description": "Options for rendering revision graphs from garnet log etc",
+                    "description": "Options for rendering revision graphs from gn log etc",
                     "properties": {
                         "style": {
                             "description": "Style of connectors/markings used to render the graph. See https://docs.jj-vcs.dev/latest/config/#graph-style",
@@ -252,7 +252,7 @@
                 },
                 "bookmark-list-sort-keys": {
                     "type": "array",
-                    "description": "Specifies the sort keys for the bookmarks list. See the `garnet bookmark list --help` for the `--sort` option",
+                    "description": "Specifies the sort keys for the bookmarks list. See the `gn bookmark list --help` for the `--sort` option",
                     "items": {
                         "type": "string",
                         "enum": [
@@ -275,7 +275,7 @@
                 },
                 "tag-list-sort-keys": {
                     "type": "array",
-                    "description": "Specifies the sort keys for the tags list. See the `garnet tag list --help` for the `--sort` option",
+                    "description": "Specifies the sort keys for the tags list. See the `gn tag list --help` for the `--sort` option",
                     "items": {
                         "type": "string",
                         "enum": [
@@ -325,7 +325,7 @@
         },
         "colors": {
             "type": "object",
-            "description": "Mapping from garnet formatter labels to colors",
+            "description": "Mapping from gn formatter labels to colors",
             "definitions": {
                 "colorNames": {
                     "type": "string",
@@ -497,43 +497,13 @@
             "properties": {
                 "abandon-unreachable-commits": {
                     "type": "boolean",
-                    "description": "Whether garnet should abandon commits that became unreachable in Git.",
+                    "description": "Whether gn should abandon commits that became unreachable in Git.",
                     "default": true
-                },
-                "fetch": {
-                    "description": "The remote(s) from which commits are fetched",
-                    "default": "origin",
-                    "oneOf": [
-                        {
-                            "type": "string"
-                        },
-                        {
-                            "type": "array",
-                            "items": {
-                                "type": "string"
-                            }
-                        }
-                    ]
                 },
                 "private-commits": {
                     "type": "string",
                     "description": "Revset of commits to refuse to push to remotes",
                     "default": "none()"
-                },
-                "push": {
-                    "description": "The remote(s) to which commits are pushed",
-                    "default": "origin",
-                    "oneOf": [
-                        {
-                            "type": "string"
-                        },
-                        {
-                            "type": "array",
-                            "items": {
-                              "type": "string"
-                            }
-                        }
-                    ]
                 },
                 "record-synthetic-predecessors": {
                     "type": "boolean",
@@ -542,7 +512,7 @@
                 },
                 "track-default-bookmark-on-clone": {
                     "type": "boolean",
-                    "description": "Whether `garnet git clone` creates a local bookmark tracking the default remote bookmark",
+                    "description": "Whether `gn git clone` creates a local bookmark tracking the default remote bookmark",
                     "default": true
                 },
                 "write-change-id-header": {
@@ -580,7 +550,7 @@
                     },
                     "auto-track-created-bookmarks": {
                         "type": "string",
-                        "description": "A string pattern describing the locally-created bookmarks which should track this remote automatically. It will be applied to new bookmarks created with `jj bookmark create` or `jj bookmark set`. See https://docs.jj-vcs.dev/latest/config/#automatic-tracking-of-bookmarks",
+                        "description": "A string pattern describing the locally-created bookmarks which should track this remote automatically. It will be applied to new bookmarks created with `gn bookmark create` or `gn bookmark set`. See https://docs.jj-vcs.dev/latest/config/#automatic-tracking-of-bookmarks",
                         "default": "~*"
                     },
                     "fetch-bookmarks": {
@@ -608,7 +578,7 @@
                 },
                 "review-url": {
                     "type": "string",
-                    "description": "Generate Link trailers with this URL instead of Change-Id trailers in `garnet gerrit upload`"
+                    "description": "Generate Link trailers with this URL instead of Change-Id trailers in `gn gerrit upload`"
                 }
             }
         },
@@ -681,7 +651,7 @@
                         }
                     },
                     "edit-invocation-mode": {
-                        "description": "Invoke the tool with directories or individual files when editing diffs (e.g. garnet diffedit, garnet split).",
+                        "description": "Invoke the tool with directories or individual files when editing diffs (e.g. gn diffedit, gn split).",
                         "enum": [
                             "dir",
                             "file-by-file"
@@ -719,12 +689,12 @@
             "properties": {
                 "arrange": {
                     "type": "string",
-                    "description": "Default set of revisions to open in the TUI when no explicit revset is given for garnet arrange",
+                    "description": "Default set of revisions to open in the TUI when no explicit revset is given for gn arrange",
                     "default": "reachable(@, mutable())"
                 },
                 "fix": {
                     "type": "string",
-                    "description": "Default set of revisions to fix when no explicit revset is given for garnet fix",
+                    "description": "Default set of revisions to fix when no explicit revset is given for gn fix",
                     "default": "reachable(@, mutable())"
                 },
                 "git-push": {
@@ -734,12 +704,12 @@
                 },
                 "git-sign-on-push": {
                     "type": "string",
-                    "description": "Set of revisions to sign before pushing with garnet git push",
+                    "description": "Set of revisions to sign before pushing with gn git push",
                     "default": "none()"
                 },
                 "log": {
                     "type": "string",
-                    "description": "Default set of revisions to show when no explicit revset is given for garnet log and similar commands",
+                    "description": "Default set of revisions to show when no explicit revset is given for gn log and similar commands",
                     "default": "builtin_log()"
                 },
                 "short-prefixes": {
@@ -749,32 +719,32 @@
                 },
                 "run": {
                     "type": "string",
-                    "description": "Default set of revisions to run a command on when no explicit revset is given for garnet run",
+                    "description": "Default set of revisions to run a command on when no explicit revset is given for gn run",
                     "default": "reachable(@, mutable())"
                 },
                 "simplify-parents": {
                     "type": "string",
-                    "description": "Default set of revisions to simplify when no explicit revset is given for garnet simplify-parents",
+                    "description": "Default set of revisions to simplify when no explicit revset is given for gn simplify-parents",
                     "default": "reachable(@, mutable())"
                 },
                 "sign": {
                     "type": "string",
-                    "description": "Default set of revisions to sign when no explicit revset is given for garnet sign",
+                    "description": "Default set of revisions to sign when no explicit revset is given for gn sign",
                     "default": "reachable(@, mutable())"
                 },
                 "log-graph-prioritize": {
                     "type": "string",
-                    "description": "Set of revisions to prioritize when rendering the graph for garnet log",
+                    "description": "Set of revisions to prioritize when rendering the graph for gn log",
                     "default": "present(@)"
                 },
                 "bookmark-advance-to": {
                     "type": "string",
-                    "description": "Default revision to advance bookmarks to when no explicit revision is given to garnet advance `--to`",
+                    "description": "Default revision to advance bookmarks to when no explicit revision is given to gn advance `--to`",
                     "default": "@"
                 },
                 "bookmark-advance-from": {
                     "type": "string",
-                    "description": "Default set of revisions to advance bookmarks from for garnet advance (has access to `to`, the advance destination)",
+                    "description": "Default set of revisions to advance bookmarks from for gn advance (has access to `to`, the advance destination)",
                     "default": "heads(::to & bookmarks())"
                 }
             },
@@ -841,7 +811,7 @@
         },
         "aliases": {
             "type": "object",
-            "description": "Custom subcommand aliases to be supported by the garnet command",
+            "description": "Custom subcommand aliases to be supported by the gn command",
             "additionalProperties": {
                 "oneOf": [
                     {
@@ -874,12 +844,12 @@
         },
         "run": {
             "type": "object",
-            "description": "Settings for the `garnet run` command, which runs a shell command across a set of revisions.",
+            "description": "Settings for the `gn run` command, which runs a shell command across a set of revisions.",
             "properties": {
                 "jobs": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum number of working copies (and parallel jobs) `garnet run` uses. Defaults to 1. Overridden by `--jobs`."
+                    "description": "Maximum number of working copies (and parallel jobs) `gn run` uses. Defaults to 1. Overridden by `--jobs`."
                 }
             }
         },
@@ -935,11 +905,11 @@
                         "ssh"
                     ],
                     "description": "The backend to use for signing commits. The string `none` disables signing.",
-                    "default": "none"
+                    "default": "ssh"
                 },
                 "key": {
                     "type": "string",
-                    "description": "The key the configured signing backend will use to to sign commits. Overridden by `garnet sign` parameter or by the global `--sign-with` option"
+                    "description": "The key the configured signing backend will use to to sign commits. Overridden by `gn sign` parameter or by the global `--sign-with` option"
                 },
                 "behavior": {
                     "type": "string",
@@ -1010,7 +980,7 @@
         },
         "fix": {
             "type": "object",
-            "description": "Settings for garnet fix",
+            "description": "Settings for gn fix",
             "properties": {
                 "tools": {
                     "type": "object",
@@ -1055,13 +1025,13 @@
                             }
                         }
                     },
-                    "description": "Settings for tools run by garnet fix"
+                    "description": "Settings for tools run by gn fix"
                 }
             }
         },
         "split": {
             "type": "object",
-            "description": "Settings for garnet split",
+            "description": "Settings for gn split",
             "properties": {
                 "legacy-bookmark-behavior": {
                     "type": "boolean",
@@ -1072,22 +1042,22 @@
         },
         "hints": {
             "type": "object",
-            "description": "Various hints in garnet's UI that can be disabled",
+            "description": "Various hints in gn's UI that can be disabled",
             "additionalProperties": {
                 "type": "boolean"
             }
         },
         "templates": {
             "type": "object",
-            "description": "Definitions for the templates that various garnet commands use",
+            "description": "Definitions for the templates that various gn commands use",
             "properties": {
                 "arrange": {
                     "type": "string",
-                    "description": "`garnet arrange``'s template for commits in the main view"
+                    "description": "`gn arrange``'s template for commits in the main view"
                 },
                 "bookmark_list": {
                     "type": "string",
-                    "description": "`garnet bookmark list`'s output"
+                    "description": "`gn bookmark list`'s output"
                 },
                 "commit_summary": {
                     "type": "string",
@@ -1099,11 +1069,11 @@
                 },
                 "file_annotate": {
                     "type": "string",
-                    "description": "`garnet file annotate`'s output"
+                    "description": "`gn file annotate`'s output"
                 },
                 "config_list": {
                     "type": "string",
-                    "description": "`garnet config list`'s output"
+                    "description": "`gn config list`'s output"
                 },
                 "draft_commit_description": {
                     "type": "string",
@@ -1111,15 +1081,15 @@
                 },
                 "evolog": {
                     "type": "string",
-                    "description": "`garnet evolog`'s output"
+                    "description": "`gn evolog`'s output"
                 },
                 "file_list": {
                     "type": "string",
-                    "description": "`garnet file list`'s output"
+                    "description": "`gn file list`'s output"
                 },
                 "file_show": {
                     "type": "string",
-                    "description": "`garnet file show`'s output"
+                    "description": "`gn file show`'s output"
                 },
                 "git_push_bookmark": {
                     "type": "string",
@@ -1127,15 +1097,15 @@
                 },
                 "log": {
                     "type": "string",
-                    "description": "`garnet log`'s output"
+                    "description": "`gn log`'s output"
                 },
                 "op_log": {
                     "type": "string",
-                    "description": "`garnet op log`'s output"
+                    "description": "`gn op log`'s output"
                 },
                 "op_show": {
                     "type": "string",
-                    "description": "`garnet op show`'s output"
+                    "description": "`gn op show`'s output"
                 },
                 "op_summary": {
                     "type": "string",
@@ -1143,19 +1113,19 @@
                 },
                 "show": {
                     "type": "string",
-                    "description": "`garnet show`'s output"
+                    "description": "`gn show`'s output"
                 },
                 "revert_description": {
                     "type": "string",
-                    "description": "The description of commits reverted by `garnet revert`"
+                    "description": "The description of commits reverted by `gn revert`"
                 },
                 "tag_list": {
                     "type": "string",
-                    "description": "`garnet tag list`'s output"
+                    "description": "`gn tag list`'s output"
                 },
                 "workspace_list": {
                     "type": "string",
-                    "description": "`garnet workspace list`'s output"
+                    "description": "`gn workspace list`'s output"
                 }
             },
             "additionalProperties": {

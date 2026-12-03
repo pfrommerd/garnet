@@ -43,6 +43,29 @@ impl MappedTree {
 }
 
 impl TreeRecord {
+    /// Hash the logical entries, independently of archive offsets or Git's tree format.
+    pub fn id(&self) -> Oid {
+        use sha2::{Digest as _, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"garnet:tree\0\x01");
+        for entry in &self.entries {
+            hash.update((entry.name.len() as u64).to_le_bytes());
+            hash.update(&entry.name);
+            hash.update(entry.mode.to_le_bytes());
+            hash.update(entry.oid);
+            if let Some(size) = entry.size {
+                hash.update(size.to_le_bytes());
+            }
+        }
+        hash.finalize().into()
+    }
+    pub fn from_entries(mut entries: Vec<TreeEntry>) -> Self {
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Self {
+            entries,
+            original: None,
+        }
+    }
     pub fn empty() -> Self {
         Self {
             entries: Vec::new(),
@@ -167,6 +190,8 @@ impl ArchivedTreeEntry {
             TreeValue::Tree(TreeId::from_bytes(&entry.oid))
         } else if entry.mode == MODE_SYMLINK {
             TreeValue::Symlink(SymlinkId::from_bytes(&entry.oid))
+        } else if entry.mode == crate::gitfmt::MODE_SHA1_SUBMODULE {
+            TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid[..20]))
         } else if entry.mode == MODE_SUBMODULE {
             TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid))
         } else if entry.is_regular_file() {

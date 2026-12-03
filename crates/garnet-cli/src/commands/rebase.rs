@@ -78,7 +78,7 @@ use crate::ui::Ui;
 /// ### Specifying which revisions to rebase
 ///
 /// With `--source/-s`, the command rebases the specified revision and its
-/// descendants to the destination. For example, `garnet rebase -s M -o O` would
+/// descendants to the destination. For example, `gn rebase -s M -o O` would
 /// transform your history like this (letters followed by an apostrophe are
 /// post-rebase versions):
 ///
@@ -97,7 +97,7 @@ use crate::ui::Ui;
 /// ```
 ///
 /// Each revision passed to `-s` will become a direct child of the destination,
-/// so if you instead run `garnet rebase -s M -s N -o O` (or `garnet rebase -s 'M|N' -o
+/// so if you instead run `gn rebase -s M -s N -o O` (or `gn rebase -s 'M|N' -o
 /// O`) in the example above, then N' would instead be a direct child of O.
 ///
 /// With `--branch/-b`, the command rebases the whole "branch" containing the
@@ -107,9 +107,9 @@ use crate::ui::Ui;
 ///   destination
 /// * all descendants of those revisions
 ///
-/// In other words, `garnet rebase -b X -o Y` rebases revisions in the revset
-/// `(Y..X)::` (which is equivalent to `garnet rebase -s 'roots(Y..X)' -o Y` for a
-/// single root). For example, either `garnet rebase -b L -o O` or `garnet rebase -b M
+/// In other words, `gn rebase -b X -o Y` rebases revisions in the revset
+/// `(Y..X)::` (which is equivalent to `gn rebase -s 'roots(Y..X)' -o Y` for a
+/// single root). For example, either `gn rebase -b L -o O` or `gn rebase -b M
 /// -o O` would transform your history like this (because `L` and `M` are on the
 /// same "branch", relative to the destination):
 ///
@@ -130,7 +130,7 @@ use crate::ui::Ui;
 /// With `--revisions/-r`, the command rebases only the specified revisions to
 /// the destination. Any "hole" left behind will be filled by rebasing
 /// descendants onto the specified revisions' parent(s). For example,
-/// `garnet rebase -r K -o M` would transform your history like this:
+/// `gn rebase -r K -o M` would transform your history like this:
 ///
 /// ```text
 /// M          K'
@@ -143,7 +143,7 @@ use crate::ui::Ui;
 /// ```
 ///
 /// Multiple revisions can be specified, and any dependencies (graph edges)
-/// within the set will be preserved. For example, `garnet rebase -r 'K|N' -o O`
+/// within the set will be preserved. For example, `gn rebase -r 'K|N' -o O`
 /// would transform your history like this:
 ///
 /// ```text
@@ -160,15 +160,15 @@ use crate::ui::Ui;
 /// J           J
 /// ```
 ///
-/// `garnet rebase -s X` is similar to `garnet rebase -r X::` and will behave the same
+/// `gn rebase -s X` is similar to `gn rebase -r X::` and will behave the same
 /// if X is a single revision. However, if X is a set of multiple revisions,
-/// or if you passed multiple `-s` arguments, then `garnet rebase -s` will make each
+/// or if you passed multiple `-s` arguments, then `gn rebase -s` will make each
 /// of the specified revisions an immediate child of the destination, while
-/// `garnet rebase -r` will preserve dependencies within the set.
+/// `gn rebase -r` will preserve dependencies within the set.
 ///
 /// Note that you can create a merge revision by repeating the `-o` argument.
 /// For example, if you realize that revision L actually depends on revision M
-/// in order to work (in addition to its current parent K), you can run `garnet
+/// in order to work (in addition to its current parent K), you can run `gn
 /// rebase -s L -o K -o M`:
 ///
 /// ```text
@@ -191,7 +191,7 @@ use crate::ui::Ui;
 /// targets. This is similar to `-o`, but if the targets have any existing
 /// descendants, then those will be rebased onto the rebased selected revisions.
 ///
-/// For example, `garnet rebase -r K -A L` will rewrite history like this:
+/// For example, `gn rebase -r K -A L` will rewrite history like this:
 /// ```text
 /// N           N'
 /// |           |
@@ -205,7 +205,7 @@ use crate::ui::Ui;
 /// ```
 ///
 /// The `-A` (and `-B`) argument can also be used for reordering revisions. For
-/// example, `garnet rebase -r M -A J` will rewrite history like this:
+/// example, `gn rebase -r M -A J` will rewrite history like this:
 /// ```text
 /// M          L'
 /// |          |
@@ -221,7 +221,7 @@ use crate::ui::Ui;
 /// target revisions' parents, and then rebasing the target revisions and their
 /// descendants onto the rebased revisions.
 ///
-/// For example, `garnet rebase -r K -B L` will rewrite history like this:
+/// For example, `gn rebase -r K -B L` will rewrite history like this:
 /// ```text
 /// N           N'
 /// |           |
@@ -235,8 +235,8 @@ use crate::ui::Ui;
 /// ```
 ///
 /// The `-A` and `-B` arguments can also be combined, which can be useful around
-/// merges. For example, you can use `garnet rebase -r K -A J -B M` to create a new
-/// merge (but `garnet rebase -r M -o L -o K` might be simpler in this particular
+/// merges. For example, you can use `gn rebase -r K -A J -B M` to create a new
+/// merge (but `gn rebase -r M -o L -o K` might be simpler in this particular
 /// case):
 /// ```text
 /// M           M'
@@ -248,7 +248,7 @@ use crate::ui::Ui;
 /// J           J
 /// ```
 ///
-/// To insert a commit inside an existing merge with `garnet rebase -r O -A K -B M`:
+/// To insert a commit inside an existing merge with `gn rebase -r O -A K -B M`:
 /// ```text
 /// O           N'
 /// |           |\
@@ -269,7 +269,7 @@ pub(crate) struct RebaseArgs {
     /// Rebase the whole branch relative to destination's ancestors (can be
     /// repeated)
     ///
-    /// `garnet rebase -b=br -o=dst` is equivalent to `garnet rebase '-s=roots(dst..br)'
+    /// `gn rebase -b=br -o=dst` is equivalent to `gn rebase '-s=roots(dst..br)'
     /// -o=dst`.
     ///
     /// If none of `-b`, `-s`, or `-r` is provided, then the default is `-b @`.
@@ -292,7 +292,7 @@ pub(crate) struct RebaseArgs {
     /// Rebase the given revisions, rebasing descendants onto this revision's
     /// parent(s)
     ///
-    /// Unlike `-s` or `-b`, you may `garnet rebase -r` a revision `A` onto a
+    /// Unlike `-s` or `-b`, you may `gn rebase -r` a revision `A` onto a
     /// descendant of `A`.
     ///
     /// If none of `-b`, `-s`, or `-r` is provided, then the default is `-b @`.
@@ -318,7 +318,7 @@ pub(crate) struct RebaseArgs {
     #[arg(long)]
     keep_divergent: bool,
 
-    /// Simplify parents of rebased commits, like `garnet simplify-parents`, while
+    /// Simplify parents of rebased commits, like `gn simplify-parents`, while
     /// rebasing them. Any parents that are ancestors of other parents will be
     /// removed.
     #[arg(long)]

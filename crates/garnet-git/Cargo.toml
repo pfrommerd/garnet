@@ -10,13 +10,12 @@ https = ["git2/https"]
 ssh = ["git2/ssh"]
 
 [dependencies]
-bytes.workspace = true
+sha2.workspace = true
+url.workspace = true
 futures.workspace = true
 garnet-store.workspace = true
 git2 = { version = "0.21", default-features = false, features = ["unstable-sha256", "vendored-libgit2"] }
 jj-lib.workspace = true
-libc = "0.2"
-libgit2-sys = { version = "0.18", default-features = false }
 pollster.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

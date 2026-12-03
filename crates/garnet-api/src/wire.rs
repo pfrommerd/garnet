@@ -176,7 +176,7 @@ impl Id {
 pub struct DaemonInfo {
     pub protocol_version: u32,
     pub daemon_version: String,
-    pub workspace_id: garnet_repo::WorkspaceId,
+    pub workspace_id: Option<garnet_repo::WorkspaceId>,
     pub workspace_name: String,
     pub detached: bool,
     pub store_url: String,

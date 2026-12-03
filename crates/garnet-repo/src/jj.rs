@@ -53,8 +53,7 @@ fn read_only() -> WorkspaceStoreError {
     )))
 }
 
-/// The jj stores used together for an attachment. A prepared offline replica
-/// uses its local copies without replacing the repository or raw blob reader.
+/// Repository object stores shared by every workspace attachment.
 pub struct LoaderStores {
     pub backend: Box<dyn jj_lib::backend::Backend>,
     pub ops: Arc<dyn jj_lib::op_store::OpStore>,
@@ -69,12 +68,12 @@ pub fn repo_loader(
     workspace: WorkspaceHandle,
     checkout: Option<(&WorkspaceName, &Path)>,
 ) -> Result<RepoLoader> {
-    let stores = workspace.local_stores().unwrap_or_else(|| LoaderStores {
+    let stores = LoaderStores {
         backend: repository.boxed_backend(),
         ops: repository.clone(),
         index: repository.clone(),
         submodules: repository,
-    });
+    };
     stores.loader(settings, workspace, checkout)
 }
 

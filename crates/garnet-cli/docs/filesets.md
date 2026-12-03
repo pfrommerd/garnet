@@ -7,19 +7,19 @@ consists of file patterns, operators, and functions.
 
 ## Quoting file names
 
-Many `garnet` commands accept fileset expressions as positional arguments. File
+Many `gn` commands accept fileset expressions as positional arguments. File
 names passed to these commands [must be quoted][string-literals] if they contain
 whitespace or meta characters. However, as a special case, quotes can be omitted
 if the expression has no operators nor function calls. For example:
 
-* `garnet diff 'Foo Bar'` (shell quotes are required, but inner quotes are optional)
-* `garnet diff '~"Foo Bar"'` (both shell and inner quotes are required)
-* `garnet diff '"Foo(1)"'` (both shell and inner quotes are required)
+* `gn diff 'Foo Bar'` (shell quotes are required, but inner quotes are optional)
+* `gn diff '~"Foo Bar"'` (both shell and inner quotes are required)
+* `gn diff '"Foo(1)"'` (both shell and inner quotes are required)
 
 Glob characters aren't considered meta characters, but shell quotes are still
 required:
 
-* `garnet diff '~glob:**/*.rs'`
+* `gn diff '~glob:**/*.rs'`
 
 [string-literals]: templates.md#stringliteral-type
 
@@ -129,17 +129,17 @@ LOCK.doc = 'Lockfiles'
 Show diff excluding `Cargo.lock`.
 
 ```shell
-garnet diff '~Cargo.lock'
+gn diff '~Cargo.lock'
 ```
 
 List files in `src` excluding Rust sources.
 
 ```shell
-garnet file list 'src ~ glob:"**/*.rs"'
+gn file list 'src ~ glob:"**/*.rs"'
 ```
 
 Split a revision in two, putting `foo` into the second commit.
 
 ```shell
-garnet split '~foo'
+gn split '~foo'
 ```

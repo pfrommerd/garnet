@@ -1,4 +1,4 @@
-//! End-to-end tests that run the `garnet` binary against a mount daemon the
+//! End-to-end tests that run the `gn` binary against a mount daemon the
 //! way a user would.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -50,7 +50,7 @@ impl Env {
         }
     }
 
-    /// The settings of the user who runs `garnet mount`.
+    /// The settings of the user who runs `gn mount`.
     fn settings(&self) -> UserSettings {
         let text = std::fs::read_to_string(self.root.path().join("config.toml")).unwrap();
         let mut config = StackedConfig::with_defaults();
@@ -68,7 +68,8 @@ impl Env {
         std::fs::create_dir(&mount_point).unwrap();
         let config = DaemonConfig {
             store_url: format!("file://{}", self.root.path().join("store").display()),
-            workspace_id: Some(workspace.to_owned()),
+            local_store_url: None,
+            workspace_id: (!workspace.is_empty()).then(|| workspace.to_owned()),
             mount_point: mount_point.clone(),
             state_dir: Some(self.root.path().join(format!("{name}-state"))),
             snapshot_idle: Some(Duration::from_millis(100)),
@@ -93,21 +94,21 @@ impl Env {
     }
 
     fn cli(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_garnet"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gn"));
         command
             .current_dir(cwd)
             .args(args)
-            .env("JJ_CONFIG", self.root.path().join("config.toml"))
+            .env("GN_CONFIG", self.root.path().join("config.toml"))
             .env("HOME", self.root.path());
         command
     }
 
-    /// Runs `garnet` in `cwd` and returns stdout, panicking on failure.
+    /// Runs `gn` in `cwd` and returns stdout, panicking on failure.
     fn run(&self, cwd: &Path, args: &[&str]) -> String {
         let output = self.command(cwd, args);
         assert!(
             output.status.success(),
-            "garnet {args:?} failed:\n{}\n{}",
+            "gn {args:?} failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -365,19 +366,63 @@ fn files_written_in_a_kernel_mount_are_seen_by_commands() {
 }
 
 #[test]
+fn user_config_path_uses_garnet_namespace() {
+    let env = Env::new();
+    let root = env.root.path();
+    let xdg = root.join("xdg");
+    let output = env
+        .cli(root, &["config", "path", "--user"])
+        .env_remove("GN_CONFIG")
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("JJ_CONFIG", root.join("jj.toml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+        xdg.join("gn/config.toml")
+    );
+}
+
+#[test]
+fn default_signing_key_is_ssh_specific() {
+    let env = Env::new();
+    let get = |args: &[&str]| {
+        env.cli(env.root.path(), args)
+            .env("GN_CONFIG", "")
+            .output()
+            .unwrap()
+    };
+    let key = get(&["config", "get", "signing.key"]);
+    assert!(key.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&key.stdout).trim(),
+        "~/.ssh/id_ed25519.pub"
+    );
+    let gpg = get(&[
+        "--config",
+        "signing.backend='gpg'",
+        "config",
+        "get",
+        "signing.key",
+    ]);
+    assert!(!gpg.status.success());
+}
+
+#[test]
 fn mount_needs_a_signing_key() {
     let env = Env::new();
     let root = env.root.path();
     let config = root.join("unsigned.toml");
     std::fs::write(
         &config,
-        "[user]\nname = \"Test\"\nemail = \"test@example.com\"\n",
+        "[user]\nname = \"Test\"\nemail = \"test@example.com\"\n[signing]\nbackend = \"none\"\n",
     )
     .unwrap();
     let url = format!("file://{}", root.join("store").display());
     let output = env
         .cli(root, &["mount", &url, "mounted"])
-        .env("JJ_CONFIG", &config)
+        .env("GN_CONFIG", &config)
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -392,12 +437,12 @@ fn commands_refuse_to_write_unsigned_commits() {
     let config = env.root.path().join("unsigned.toml");
     std::fs::write(
         &config,
-        "[user]\nname = \"Test\"\nemail = \"test@example.com\"\n",
+        "[user]\nname = \"Test\"\nemail = \"test@example.com\"\n[signing]\nbackend = \"none\"\n",
     )
     .unwrap();
     let output = env
         .cli(&mount, &["describe", "-m", "unsigned"])
-        .env("JJ_CONFIG", &config)
+        .env("GN_CONFIG", &config)
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -418,13 +463,14 @@ fn two_mounts_of_one_workspace_share_history() {
 }
 
 #[test]
-fn workspace_commands_switch_and_prepare_offline_forks() {
+fn workspace_commands_route_heads_by_name() {
     let mut env = Env::new();
     let a = env.mount("a", "first");
     let b = env.mount("b", "second");
     env.run(&a, &["describe", "-m", "first workspace"]);
     env.run(&b, &["describe", "-m", "second workspace"]);
     let list = env.run(&a, &["workspace", "list"]);
+    assert_eq!(env.run(&a, &["w", "ls"]), list);
     let entries: Vec<_> = list
         .lines()
         .map(|row| row.split_once('\t').unwrap())
@@ -433,20 +479,77 @@ fn workspace_commands_switch_and_prepare_offline_forks() {
         entries.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
         ["first\treachable", "second\treachable"]
     );
+    let colored = env.run(&a, &["--color", "always", "w", "ls"]);
+    assert!(colored.contains("\x1b["));
+    assert!(entries[0].0.starts_with("@ "));
+    assert_eq!(entries[1].0.trim().len(), 8);
+    env.run(&a, &["workspace", "switch", entries[1].0.trim()]);
+    assert_eq!(env.run(&a, DESCRIPTIONS), "second workspace\n");
+    env.run(&a, &["w", "fork", "duplicate"]);
+    env.run(&a, &["w", "fork", "local/duplicate"]);
+    let duplicate = env.command(&a, &["w", "create", "local/duplicate"]);
+    assert!(!duplicate.status.success());
     assert!(
-        entries
-            .iter()
-            .all(|(id, _)| id.parse::<garnet_repo::WorkspaceId>().is_ok())
+        String::from_utf8_lossy(&duplicate.stderr)
+            .contains("Workspace 'local/duplicate' already exists")
     );
-    env.run(&a, &["workspace", "switch", "second"]);
-    assert_eq!(env.run(&a, DESCRIPTIONS), "second workspace\n");
-    env.run(&a, &["workspace", "fork-local", "offline"]);
-    env.run(&a, &["workspace", "switch", "offline"]);
-    env.run(&a, &["describe", "-m", "offline change"]);
-    assert_eq!(env.run(&a, DESCRIPTIONS), "offline change\n");
+    env.run(&a, &["w", "abandon", "duplicate"]);
+    assert!(env.run(&a, &["w", "ls"]).contains("local/duplicate"));
+    assert!(!env.run(&b, &["w", "ls"]).contains("local/duplicate"));
+    env.run(&a, &["workspace", "fork", "local/scratch"]);
+    let switched = env.command(&a, &["workspace", "switch", "local/sc"]);
+    assert!(switched.status.success());
+    assert!(
+        String::from_utf8_lossy(&switched.stderr).contains("Switch to workspace local/scratch (")
+    );
+    env.run(&a, &["describe", "-m", "local change"]);
+    assert_eq!(env.run(&a, DESCRIPTIONS), "local change\n");
     env.run(&a, &["diff"]);
+    env.run(&a, &["w", "fork", "published"]);
+    env.run(&b, &["w", "switch", "pub"]);
+    assert_eq!(env.run(&b, DESCRIPTIONS), "local change\n");
+    env.run(&a, &["w", "fork", "--from", "fir", "from-first"]);
+    env.run(&a, &["w", "abandon", "local/sc"]);
+    assert!(!env.run(&a, &["w", "ls"]).contains("local/scratch"));
+    env.run(&b, &["w", "switch", "from-f"]);
+    assert_eq!(env.run(&b, DESCRIPTIONS), "first workspace\n");
     env.run(&a, &["workspace", "switch", "second"]);
     assert_eq!(env.run(&a, DESCRIPTIONS), "second workspace\n");
+}
+
+#[test]
+fn empty_mount_create_fork_and_abandon() {
+    let mut env = Env::new();
+    let mount = env.mount("m", "");
+    assert_eq!(env.run(&mount, &["w", "ls"]), "");
+    assert!(
+        !env.command(&mount, &["describe", "-m", "no workspace"])
+            .status
+            .success()
+    );
+    env.run(&mount, &["w", "create", "feature"]);
+    env.run(&mount, &["describe", "-m", "original"]);
+    env.run(&mount, &["w", "fork", "feature-copy"]);
+    assert!(
+        !env.command(&mount, &["w", "switch", "feat"])
+            .status
+            .success()
+    );
+    env.run(&mount, &["w", "switch", "feature-c"]);
+    assert_eq!(env.run(&mount, DESCRIPTIONS), "original\n");
+    env.run(&mount, &["describe", "-m", "independent"]);
+    env.run(&mount, &["w", "abandon"]);
+    let log = env.command(&mount, &["log"]);
+    assert_eq!(
+        String::from_utf8_lossy(&log.stderr).trim(),
+        "Note: no workspace selected."
+    );
+    assert_eq!(log.status.code(), Some(1));
+    assert!(!env.run(&mount, &["w", "ls"]).contains("feature-copy"));
+    env.run(&mount, &["w", "switch", "feat"]);
+    assert_eq!(env.run(&mount, DESCRIPTIONS), "original\n");
+    env.run(&mount, &["w", "create", "from-trunk"]);
+    assert_eq!(env.run(&mount, DESCRIPTIONS), "");
 }
 
 #[test]
@@ -457,7 +560,7 @@ fn a_directory_without_a_daemon_is_not_a_repo() {
     let output = env.command(&dir, &["status"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("There is no garnet repo"), "{stderr}");
+    assert!(stderr.contains("There is no Garnet repo"), "{stderr}");
 }
 
 #[test]
@@ -468,10 +571,10 @@ fn web_in_a_git_directory_suggests_mounting_a_workspace() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("garnet mount <STORE_URL> <MOUNT_POINT>"),
+        stderr.contains("gn mount <STORE_URL> <MOUNT_POINT>"),
         "{stderr}"
     );
-    assert!(!stderr.contains("garnet git init"), "{stderr}");
+    assert!(!stderr.contains("gn git init"), "{stderr}");
 }
 
 #[test]
@@ -496,20 +599,9 @@ fn mount_command_serves_until_interrupted() {
     let root = env.root.path();
     let url = format!("file://{}", root.join("store").display());
     let mut process = ChildProcess(
-        env.cli(
-            root,
-            &[
-                "mount",
-                &url,
-                "mounted",
-                "--workspace",
-                "test-mount",
-                "--state-dir",
-                "state",
-            ],
-        )
-        .spawn()
-        .unwrap(),
+        env.cli(root, &["mount", &url, "mounted", "--state-dir", "state"])
+            .spawn()
+            .unwrap(),
     );
     let mount = root.join("mounted");
     let socket = garnet_api::socket_path(&mount);
@@ -526,7 +618,13 @@ fn mount_command_serves_until_interrupted() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    env.run(&mount, &["status"]);
+    assert_eq!(env.run(&mount, &["w", "ls"]), "");
+    assert!(std::fs::write(mount.join("file"), "no workspace").is_err());
+    env.run(&mount, &["w", "create", "test-mount"]);
+    std::fs::write(mount.join("file"), "attached").unwrap();
+    env.run(&mount, &["w", "abandon"]);
+    assert!(!mount.join("file").exists());
+    assert!(std::fs::write(mount.join("file"), "unattached").is_err());
     kill(
         Pid::from_raw(process.0.id().try_into().unwrap()),
         Signal::SIGINT,
@@ -548,17 +646,77 @@ fn mount_command_serves_until_interrupted() {
 }
 
 #[test]
-fn git_remotes_are_managed_inside_a_mount() {
+fn git_sync_uses_direct_urls_and_independent_tracking() {
     let mut env = Env::new();
     let mount = env.mount("a", "demo");
+    let git = |dir: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["one", "two"] {
+        let path = env.root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-q", "-b", name]);
+        git(&path, &["commit", "-qm", name, "--allow-empty"]);
+        env.run(
+            &mount,
+            &[
+                "git",
+                "fetch",
+                "--remote",
+                url::Url::from_directory_path(&path).unwrap().as_str(),
+            ],
+        );
+    }
+    let bookmarks = env.run(&mount, &["bookmark", "list"]);
+    assert!(
+        bookmarks.contains("one:") && bookmarks.contains("two:"),
+        "{bookmarks}"
+    );
+    let dest = env.root.path().join("destination.git");
+    git(
+        env.root.path(),
+        &["init", "--bare", "-q", dest.to_str().unwrap()],
+    );
     env.run(
         &mount,
-        &["git", "remote", "add", "origin", "/somewhere/repo.git"],
+        &[
+            "git",
+            "push",
+            "--remote",
+            dest.to_str().unwrap(),
+            "--bookmark",
+            "one",
+        ],
     );
     assert_eq!(
-        env.run(&mount, &["git", "remote", "list"]),
-        "origin /somewhere/repo.git\n"
+        git(&dest, &["rev-parse", "one"]),
+        git(&env.root.path().join("one"), &["rev-parse", "HEAD"])
     );
+    assert!(!env.command(&mount, &["git", "fetch"]).status.success());
+    assert!(
+        !env.command(&mount, &["git", "remote", "list"])
+            .status
+            .success()
+    );
+    assert!(!env.root.path().join("store/git/remotes").exists());
 }
 
 #[test]
@@ -625,5 +783,8 @@ fn acl_show_applies_owner_files_from_the_root_down() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Invalid 'src/.owner'"), "{stderr}");
-    assert!(stderr.contains("Unknown permission 'everything'"), "{stderr}");
+    assert!(
+        stderr.contains("Unknown permission 'everything'"),
+        "{stderr}"
+    );
 }

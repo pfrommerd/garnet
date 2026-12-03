@@ -41,10 +41,10 @@ pub struct ConfigSetArgs {
     /// notation), quotes can be omitted. Note that the value may also need
     /// shell quoting. TOML multi-line strings can be useful if the value
     /// contains apostrophes. For example, to set `foo.bar` to the string
-    /// "{don't}" use `garnet config set --user foo.bar "'''{don't}'''"`. This is
+    /// "{don't}" use `gn config set --user foo.bar "'''{don't}'''"`. This is
     /// valid in both Bash and Fish.
     ///
-    /// Alternative, e.g. to avoid dealing with shell quoting, use `garnet config
+    /// Alternative, e.g. to avoid dealing with shell quoting, use `gn config
     /// edit` to edit the TOML file directly.
     #[arg(required = true, value_parser = parse_value_or_bare_string)]
     value: ConfigValue,
@@ -90,7 +90,7 @@ async fn check_wc_author(
     author_change: AuthorChange,
 ) -> io::Result<()> {
     let Ok(helper) = command.workspace_helper(ui).await else {
-        // config set should work even if cwd isn't a garnet repo
+        // config set should work even if cwd isn't a gn repo
         return Ok(());
     };
     if let Some(wc_commit) = helper.get_wc_commit().await.ok().flatten() {
@@ -111,7 +111,7 @@ fn warn_wc_author(ui: &Ui, user_name: &str, user_email: &str) -> io::Result<()> 
     Ok(writeln!(
         ui.warning_default(),
         "This setting will only impact future commits.\nThe author of the working copy will stay \
-         \"{user_name} <{user_email}>\".\nTo change the working copy author, use \"garnet metaedit \
+         \"{user_name} <{user_email}>\".\nTo change the working copy author, use \"gn metaedit \
          --update-author\"."
     )?)
 }

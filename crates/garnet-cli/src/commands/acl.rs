@@ -1,4 +1,4 @@
-//! `garnet acl`: the permissions `.owner` files describe.
+//! `gn acl`: the permissions `.owner` files describe.
 
 use std::io::Write as _;
 

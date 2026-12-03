@@ -89,6 +89,7 @@ impl TestDaemon {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let config = DaemonConfig {
             store_url: format!("file://{}", root.path().join("store").display()),
+            local_store_url: None,
             workspace_id: Some("demo".to_owned()),
             mount_point: root.path().join("mount"),
             state_dir: Some(root.path().join("state")),
@@ -237,6 +238,7 @@ fn mounts_follow_shared_heads_without_running_a_command_on_the_follower() {
         .block_on(RunningDaemon::start_headless(
             DaemonConfig {
                 store_url: first.connect().info().store_url.clone(),
+                local_store_url: None,
                 workspace_id: Some("demo".to_owned()),
                 mount_point: mount.clone(),
                 state_dir: Some(first.root.path().join("follower-state")),
@@ -269,86 +271,59 @@ fn mounts_follow_shared_heads_without_running_a_command_on_the_follower() {
 }
 
 #[test]
-fn switches_to_a_prepared_fork_without_the_source_store() {
-    switch_to_offline(false);
+fn switches_to_secondary_heads_using_the_primary_objects() {
+    switch_to_secondary(false);
 }
 
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
-fn kernel_mount_switches_to_a_prepared_fork_in_place() {
-    switch_to_offline(true);
+fn kernel_mount_switches_to_secondary_heads_in_place() {
+    switch_to_secondary(true);
 }
 
-fn switch_to_offline(kernel: bool) {
+fn switch_to_secondary(kernel: bool) {
     use jj_lib::object_id::ObjectId as _;
     let daemon = TestDaemon::start_with_mount(kernel);
     let original = daemon.connect();
-    let live_id = original.info().workspace_id;
+    let live_id = original.info().workspace_id.unwrap();
     let repo = write_file_in_wc(&mut daemon.workspace(), "file.txt", "forked\n").block_on();
     let original_head = repo.op_id().clone();
     let fork = original
-        .call_blocking(|rpc, ctx| async move { rpc.fork_local(ctx, "demo".to_owned()).await })
-        .unwrap();
-    let fork_id = fork.id;
-    assert_ne!(live_id, fork_id);
-    let fork_dir = daemon
-        .root
-        .path()
-        .join("state/offline")
-        .join(fork_id.to_string());
-    let info = std::fs::read(fork_dir.join(format!("objects/workspaces/{fork_id}/info"))).unwrap();
-    let stored =
-        garnet_store::workspace_archive::StoredWorkspaceInfo::decode_record(info.into()).unwrap();
-    assert_eq!(stored.name, "demo");
-    assert!(stored.created_at_millis > 0);
-    assert!(!fork_dir.join("name").exists());
-    let ids = original
-        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx).await })
-        .unwrap();
-    assert_eq!(ids.len(), 2);
-    assert!(
-        ids.iter()
-            .all(|entry| entry.name == "demo" && entry.reachable)
-    );
-    assert!(
-        original
-            .call_blocking(|rpc, ctx| async move {
-                rpc.switch_workspace(ctx, "demo".into(), None, None).await
-            })
-            .unwrap_err()
-            .to_string()
-            .contains("ambiguous")
-    );
-    let original_store = daemon.root.path().join("store");
-    let unavailable = daemon.root.path().join("unavailable");
-    std::fs::rename(&original_store, &unavailable).unwrap();
-
-    original
         .call_blocking(move |rpc, ctx| async move {
-            rpc.switch_workspace(ctx, fork_id.to_string(), None, None)
+            rpc.fork_workspace(ctx, "local/demo".to_owned(), live_id)
                 .await
         })
         .unwrap();
+    let fork_id = fork.id;
+    assert_ne!(live_id, fork_id);
+    assert_eq!(fork.name, "local/demo");
+    assert!(
+        !daemon
+            .root
+            .path()
+            .join(format!("store/workspaces/{fork_id}/info"))
+            .exists()
+    );
+    let ids = original
+        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|entry| entry.reachable));
+    assert!(ids.iter().any(|entry| entry.name == "demo"));
+    assert!(ids.contains(&fork));
+
+    original
+        .call_blocking(move |rpc, ctx| async move {
+            rpc.switch_workspace(ctx, fork_id, None, None).await
+        })
+        .unwrap();
     let now = daemon.connect();
-    assert_eq!(now.info().workspace_id, fork_id);
+    assert_eq!(now.info().workspace_id, Some(fork_id));
     let entries = now
-        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx).await })
+        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
         .unwrap();
     assert_eq!(entries.len(), 2);
-    assert!(
-        !entries
-            .iter()
-            .find(|entry| entry.id == live_id)
-            .unwrap()
-            .reachable
-    );
-    assert!(
-        entries
-            .iter()
-            .find(|entry| entry.id == fork_id)
-            .unwrap()
-            .reachable
-    );
+    assert!(entries.iter().all(|entry| entry.reachable));
     assert_eq!(
         original
             .call_blocking(|rpc, ctx| async move { rpc.wc_lock(ctx).await })
@@ -408,8 +383,7 @@ fn switch_to_offline(kernel: bool) {
     assert_ne!(edited.op_id(), &original_head);
     let pinned = commit.id().hex();
     now.call_blocking(move |rpc, ctx| async move {
-        rpc.switch_workspace(ctx, fork_id.to_string(), None, Some(pinned))
-            .await
+        rpc.switch_workspace(ctx, fork_id, None, Some(pinned)).await
     })
     .unwrap();
     let detached = daemon.connect();
@@ -424,14 +398,12 @@ fn switch_to_offline(kernel: bool) {
             "forked\n"
         );
     }
-    std::fs::rename(unavailable, original_store).unwrap();
     detached
         .call_blocking(move |rpc, ctx| async move {
-            rpc.switch_workspace(ctx, live_id.to_string(), None, None)
-                .await
+            rpc.switch_workspace(ctx, live_id, None, None).await
         })
         .unwrap();
-    assert_eq!(daemon.connect().info().workspace_id, live_id);
+    assert_eq!(daemon.connect().info().workspace_id, Some(live_id));
     assert_eq!(
         daemon
             .workspace()

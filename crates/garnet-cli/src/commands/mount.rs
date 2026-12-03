@@ -25,9 +25,12 @@ use crate::ui::Ui;
 pub(crate) struct MountArgs {
     /// Store location, e.g. s3://bucket/repo or file:///path/to/store
     store_url: String,
+    /// Store for local/ workspace heads and metadata (e.g. s3://bucket/prefix; defaults to memory)
+    #[arg(long, value_name = "STORE_URL")]
+    local: Option<String>,
     /// Directory the workspace appears in (created if missing)
     mount_point: PathBuf,
-    /// Workspace name or full ID (creates a workspace for a new name)
+    /// Workspace ID or name prefix (a new name creates one; omit to start empty)
     #[arg(short, long)]
     workspace: Option<String>,
     /// Directory for local state (defaults to a per-workspace cache directory)
@@ -44,6 +47,7 @@ pub(crate) fn cmd_mount(
     let config = DaemonConfig {
         store_url: args.store_url.clone(),
         workspace_id: args.workspace.clone(),
+        local_store_url: args.local.clone(),
         mount_point: mount_point.clone(),
         state_dir: args.state_dir.as_ref().map(|dir| command.cwd().join(dir)),
         snapshot_idle: None,
@@ -64,12 +68,11 @@ pub(crate) fn cmd_mount(
         let daemon = RunningDaemon::start(config, &settings)
             .await
             .map_err(user_error)?;
-        let status = writeln!(
-            ui.status(),
-            "Serving workspace {} at {}",
-            daemon.info().workspace_name,
-            mount_point.display(),
-        );
+        let status = if daemon.info().workspace_id.is_some() {
+            writeln!(ui.status(), "Serving workspace {} at {}", daemon.info().workspace_name, mount_point.display())
+        } else {
+            writeln!(ui.status(), "Mounted {} with no workspace selected. Use `gn workspace create` or `gn workspace switch`.", mount_point.display())
+        };
         if status.is_ok() {
             tokio::select! {
                 _ = interrupt.recv() => daemon.shutdown(),

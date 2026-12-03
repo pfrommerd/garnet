@@ -2,15 +2,15 @@
 
 ```sh
 # In a separate terminal, if a workspace isn't already mounted:
-garnet mount s3://bucket/repo /path/to/mount
+gn mount s3://bucket/repo /path/to/mount
 
-# From inside a mounted workspace (or use garnet -R /path/to/mount web)
-garnet web
+# From inside a mounted workspace (or use gn -R /path/to/mount web)
+gn web
 
 # Browse the trunk without mounting a workspace
-garnet web --store s3://bucket/repo
+gn web --store s3://bucket/repo
 # Or a directory-based store:
-garnet web --store file:///path/to/store
+gn web --store file:///path/to/store
 ```
 
 Open the printed loopback URL. By default the OS chooses a free port; pass

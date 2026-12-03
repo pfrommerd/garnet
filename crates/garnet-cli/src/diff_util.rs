@@ -131,7 +131,7 @@ pub struct DiffFormatArgs {
     /// For each path, show only its path
     ///
     /// Typically useful for shell commands like:
-    ///    `garnet diff -r @- --name-only | xargs perl -pi -e's/OLD/NEW/g`
+    ///    `gn diff -r @- --name-only | xargs perl -pi -e's/OLD/NEW/g`
     #[arg(long)]
     pub name_only: bool,
 

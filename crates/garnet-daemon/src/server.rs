@@ -34,6 +34,7 @@ use crate::working_copy::WorkingCopy;
 
 /// State shared by every connection.
 pub struct Shared {
+    pub(crate) workspaces: Arc<crate::attachment::Workspaces>,
     pub info: DaemonInfo,
     pub store: Arc<Store>,
     pub op_store: Arc<dyn OpStore>,
@@ -329,22 +330,43 @@ impl Daemon for Session {
         Ok(self.working_copy_state())
     }
 
-    async fn list_workspaces(self, _: Context) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>> {
-        self.mount.list(&self.shared).await
+    async fn list_workspaces(
+        self,
+        _: Context,
+        store: Option<String>,
+    ) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>> {
+        self.mount.list(&self.shared, store).await
     }
 
     async fn switch_workspace(
         self,
         _: Context,
-        id: String,
+        id: garnet_repo::WorkspaceId,
         store: Option<String>,
         revision: Option<String>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
         self.mount.switch(&self.shared, id, store, revision).await
     }
 
-    async fn fork_local(self, _: Context, id: String) -> ApiResult<garnet_repo::WorkspaceInfo> {
-        self.mount.fork_local(&self.shared, id).await
+    async fn fork_workspace(
+        self,
+        _: Context,
+        name: String,
+        from: garnet_repo::WorkspaceId,
+    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
+        self.mount.fork(&self.shared, name, from).await
+    }
+
+    async fn create_workspace(self, _: Context, name: String) -> ApiResult<()> {
+        self.mount.create(&self.shared, name).await
+    }
+
+    async fn abandon_workspace(
+        self,
+        _: Context,
+        target: garnet_repo::WorkspaceId,
+    ) -> ApiResult<()> {
+        self.mount.abandon(&self.shared, target).await
     }
 
     async fn wc_snapshot(self, _: Context) -> ApiResult<TreeState> {

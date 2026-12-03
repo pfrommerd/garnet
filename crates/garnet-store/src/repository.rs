@@ -1,13 +1,15 @@
 //! Object-store repository and per-workspace head handles.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::{AsyncRead, stream::BoxStream};
-use garnet_repo::{Repository, Result, WorkspaceHandle, WorkspaceId, WorkspaceInfo};
+use garnet_repo::{
+    CreateMode, Repository, Result, WorkspaceHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
+};
 use jj_lib::backend::{
     Backend, BackendResult, ChangeId, Commit, CommitId, CopyHistory, CopyId, CopyRecord, FileId,
     RelatedCopy, SigningFn, SymlinkId, Tree, TreeId,
@@ -22,59 +24,38 @@ use jj_lib::operation::Operation;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::submodule_store::SubmoduleStore;
 
-use crate::catalog::{Catalog, info_key, name_key, new_id};
-use crate::local::{self, WorkspaceChoice};
-use crate::mmap_store::{MappableObjectStore, MmapStore};
-use crate::op_heads::{GarnetOpHeadsStore, HeadLog, TRUNK_LOG, workspace_log};
+use crate::mmap_store::MappableObjectStore;
+use crate::op_heads::TRUNK_LOG;
 use crate::remote::open_object_store;
 use crate::watch::HeadFeed;
-use crate::workspace_archive::StoredWorkspaceInfo;
+use crate::workspaces::ObjectWorkspaceProvider;
 use crate::{Remote, S3Backend, S3OpStore};
 
-pub use crate::catalog::WorkspaceLocation;
-
 #[derive(Debug)]
-pub struct ObjectStoreRepository<S: MappableObjectStore = MmapStore> {
-    objects: Arc<S>,
-    // Existing jj backends consume the runtime-aware object I/O adapter. The
-    // repository itself accepts an already scoped mapped store.
+pub struct ObjectStoreRepository {
     io: Arc<Remote>,
     backend: Arc<S3Backend>,
     ops: S3OpStore,
     index: DefaultIndexStore,
     submodules: DefaultSubmoduleStore,
-    feed: Option<Arc<dyn HeadFeed>>,
-    catalog: Catalog,
-    replicas: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<LocalReplica>>>,
+    workspaces: ObjectWorkspaceProvider,
+    state: PathBuf,
 }
-
-impl ObjectStoreRepository<MmapStore> {
+impl ObjectStoreRepository {
     pub fn from_url(url: &str, state: &Path) -> Result<Self> {
-        let objects = open_object_store(url)?;
-        let mut repo = Self::new_with_location(objects, state, url)?;
-        if let Ok(url) = url::Url::parse(url)
-            && url.scheme() == "s3"
-            && let Some(bucket) = url.host_str()
-            && let Some(socket) = std::env::var_os("GARNET_HEAD_FEED_SOCKET")
-        {
-            repo.feed = Some(Arc::new(crate::watch::UnixHeadFeed {
-                socket: socket.into(),
-                repository: format!("s3://{bucket}{}", url.path()),
-            }));
-        }
-        Ok(repo)
+        Self::new_with_location(open_object_store(url)?, state, url)
     }
-}
-
-impl<S: MappableObjectStore + 'static> ObjectStoreRepository<S> {
-    pub fn new(objects: Arc<S>, state: &Path) -> Result<Self> {
+    pub fn new<S: MappableObjectStore + 'static>(objects: Arc<S>, state: &Path) -> Result<Self> {
         Self::new_with_location(objects, state, "")
     }
-
-    fn new_with_location(objects: Arc<S>, state: &Path, location: &str) -> Result<Self> {
+    fn new_with_location<S: MappableObjectStore + 'static>(
+        objects: Arc<S>,
+        state: &Path,
+        location: &str,
+    ) -> Result<Self> {
         let index_path = state.join("index");
         std::fs::create_dir_all(&index_path)?;
-        let io = Remote::for_objects(location, objects.clone());
+        let io = Remote::for_objects(location, objects);
         let backend = Arc::new(S3Backend::new(io.clone()));
         let ops = S3OpStore::new(
             io.clone(),
@@ -83,198 +64,63 @@ impl<S: MappableObjectStore + 'static> ObjectStoreRepository<S> {
             },
         );
         Ok(Self {
-            objects,
+            workspaces: ObjectWorkspaceProvider::new(io.clone(), Some(state)),
+            state: state.to_owned(),
             io,
             backend,
             ops,
             index: DefaultIndexStore::load(&index_path),
             submodules: DefaultSubmoduleStore::load(&state.join("submodule_store")),
-            feed: None,
-            replicas: Default::default(),
-            catalog: Catalog::new(state, location),
         })
     }
 
     pub fn with_head_feed(mut self, feed: Arc<dyn HeadFeed>) -> Self {
-        self.feed = Some(feed);
+        self.workspaces.feed = Some(feed);
         self
     }
 
-    pub fn with_local_forks(mut self, path: std::path::PathBuf) -> Self {
-        self.catalog.forks = path;
-        self
+    pub fn live_url(&self) -> &str {
+        self.io.url()
     }
-
+    pub fn state_dir(&self) -> &Path {
+        &self.state
+    }
     pub fn trunk(&self) -> WorkspaceHandle {
-        // Trunk is not a workspace catalog entry.
-        self.bind([0; 16].into(), TRUNK_LOG)
-    }
-
-    fn bind(&self, id: WorkspaceId, log: impl Into<String>) -> WorkspaceHandle {
-        Arc::new(HeadLog::new(
-            id,
-            GarnetOpHeadsStore::new(self.io.clone(), log),
-            self.feed.clone(),
-        ))
-    }
-
-    async fn live_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
-        self.io
-            .get(&info_key(id))
-            .await?
-            .map(|bytes| {
-                Ok(WorkspaceInfo {
-                    id,
-                    name: StoredWorkspaceInfo::decode_record(bytes)?.name,
-                    reachable: true,
-                })
-            })
-            .transpose()
-    }
-
-    async fn live_id_by_name(&self, name: &str) -> Result<Option<WorkspaceId>> {
-        local::validate_workspace_id(name)?;
-        self.io
-            .get(&name_key(name))
-            .await?
-            .map(|id| Ok(std::str::from_utf8(&id)?.parse()?))
-            .transpose()
-    }
-
-    /// Resolve a CLI selector. An exact local ID never needs a live request.
-    pub async fn locate_workspace(&self, selector: &str) -> Result<WorkspaceLocation> {
-        let local = self.catalog.local()?;
-        if let Ok(id) = selector.parse::<WorkspaceId>() {
-            if let Some(entry) = local.into_iter().find(|entry| entry.info().id == id) {
-                return Ok(entry);
-            }
-            return self
-                .live_info(id)
-                .await?
-                .map(WorkspaceLocation::Live)
-                .ok_or_else(|| format!("No workspace with ID {id}").into());
-        }
-        let mut matches = local
-            .into_iter()
-            .filter(|entry| entry.info().name == selector);
-        if let Some(entry) = matches.next() {
-            if matches.next().is_some()
-                || self
-                    .catalog
-                    .cached()?
-                    .iter()
-                    .any(|live| live.name == selector)
-            {
-                return Err(format!("Workspace name '{selector}' is ambiguous; use an ID from 'garnet workspace list'").into());
-            }
-            return Ok(entry);
-        }
-        let id = self
-            .live_id_by_name(selector)
-            .await?
-            .ok_or_else(|| format!("No workspace named '{selector}'"))?;
-        self.live_info(id)
-            .await?
-            .map(WorkspaceLocation::Live)
-            .ok_or_else(|| format!("Workspace '{selector}' is not ready").into())
-    }
-
-    /// Create a named workspace if needed. The create-only name index ensures
-    /// simultaneous mounts by name agree on the same ID before creating heads.
-    pub async fn ensure_workspace(&self, selector: Option<&str>) -> Result<WorkspaceInfo> {
-        if let Some(id) = selector.and_then(|s| s.parse::<WorkspaceId>().ok()) {
-            let info = self
-                .live_info(id)
-                .await?
-                .ok_or_else(|| format!("No workspace with ID {id}"))?;
-            self.catalog.remember(info.clone()).await?;
-            return Ok(info);
-        }
-        let candidate = new_id();
-        let name = selector
-            .map(str::to_owned)
-            .unwrap_or_else(|| candidate.to_string());
-        local::validate_workspace_id(&name)?;
-        let key = name_key(&name);
-        let id = if let Some(id) = self.live_id_by_name(&name).await? {
-            id
-        } else if self
-            .io
-            .put_if_absent(&key, bytes::Bytes::from(candidate.to_string()))
-            .await?
-        {
-            candidate
-        } else {
-            self.live_id_by_name(&name)
-                .await?
-                .ok_or("Workspace name index disappeared")?
-        };
-        if let Some(info) = self.live_info(id).await? {
-            self.catalog.remember(info.clone()).await?;
-            return Ok(info);
-        }
-        local::ensure_workspace_log(&self.io, &WorkspaceChoice::Named(id.to_string())).await?;
-        let record = StoredWorkspaceInfo::new(name.clone())?.encode_record()?;
-        self.io.put_if_absent(&info_key(id), record).await?;
-        let info = WorkspaceInfo {
-            id,
-            name,
-            reachable: true,
-        };
-        self.catalog.remember(info.clone()).await?;
-        Ok(info)
+        self.workspaces.bind([0; 16].into(), TRUNK_LOG)
     }
 }
-
 #[async_trait]
-impl<S: MappableObjectStore + 'static> Repository for ObjectStoreRepository<S> {
+impl WorkspaceProvider for ObjectStoreRepository {
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.catalog
-            .list(self.objects.clone(), self.io.local_path(""))
-            .await
+        self.workspaces.list_workspaces().await
     }
-
+    async fn workspace_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
+        self.workspaces.workspace_info(id).await
+    }
     async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHandle> {
-        if let Some(WorkspaceLocation::Local { info, objects }) = self
-            .catalog
-            .local()?
-            .into_iter()
-            .find(|entry| entry.info().id == *id)
-        {
-            if !info.reachable {
-                return Err(format!("Local fork {id} is not reachable").into());
-            }
-            let url = url::Url::from_directory_path(&objects)
-                .map_err(|_| "Cannot form local fork store URL")?;
-            let mut replicas = self.replicas.lock().unwrap();
-            let replica = match replicas.entry(objects.clone()) {
-                std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
-                std::collections::btree_map::Entry::Vacant(e) => e
-                    .insert(Arc::new(LocalReplica::new(
-                        Remote::open(url.as_str())?,
-                        &objects.with_file_name("verify"),
-                    )?))
-                    .clone(),
-            };
-            let heads = GarnetOpHeadsStore::new(replica.io.clone(), workspace_log(&id.to_string()));
-            return Ok(Arc::new(
-                HeadLog::new(*id, heads, None).with_replica(replica),
-            ));
-        }
-        if self.live_info(*id).await?.is_none() {
-            return Err(format!("No workspace with ID {id}").into());
-        }
-        let heads = self.bind(*id, workspace_log(&id.to_string()));
-        Ok(heads)
+        self.workspaces.open_workspace(id).await
     }
-
+    async fn create_workspace(
+        &self,
+        name: &str,
+        bases: &[OperationId],
+        mode: CreateMode,
+    ) -> Result<WorkspaceInfo> {
+        self.workspaces.create_workspace(name, bases, mode).await
+    }
+    async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
+        self.workspaces.abandon_workspace(id).await
+    }
+}
+#[async_trait]
+impl Repository for ObjectStoreRepository {
     fn boxed_backend(&self) -> Box<dyn Backend> {
         Box::new(self.backend.as_ref().clone())
     }
 }
 
 #[async_trait]
-impl<S: MappableObjectStore + 'static> Backend for ObjectStoreRepository<S> {
+impl Backend for ObjectStoreRepository {
     fn name(&self) -> &str {
         self.backend.name()
     }
@@ -355,7 +201,7 @@ impl<S: MappableObjectStore + 'static> Backend for ObjectStoreRepository<S> {
 }
 
 #[async_trait]
-impl<S: MappableObjectStore + 'static> OpStore for ObjectStoreRepository<S> {
+impl OpStore for ObjectStoreRepository {
     fn name(&self) -> &str {
         self.ops.name()
     }
@@ -386,7 +232,7 @@ impl<S: MappableObjectStore + 'static> OpStore for ObjectStoreRepository<S> {
 }
 
 #[async_trait(?Send)]
-impl<S: MappableObjectStore + 'static> IndexStore for ObjectStoreRepository<S> {
+impl IndexStore for ObjectStoreRepository {
     fn name(&self) -> &str {
         self.index.name()
     }
@@ -406,65 +252,18 @@ impl<S: MappableObjectStore + 'static> IndexStore for ObjectStoreRepository<S> {
     }
 }
 
-impl<S: MappableObjectStore + 'static> SubmoduleStore for ObjectStoreRepository<S> {
+impl SubmoduleStore for ObjectStoreRepository {
     fn name(&self) -> &str {
         self.submodules.name()
     }
 }
 
-/// A local copy of immutable data and indexes, not a workspace catalog or repository.
-#[derive(Debug)]
-pub(crate) struct LocalReplica {
-    io: Arc<Remote>,
-    backend: S3Backend,
-    ops: Arc<S3OpStore>,
-    index: Arc<DefaultIndexStore>,
-    submodules: Arc<DefaultSubmoduleStore>,
-}
-impl LocalReplica {
-    pub(crate) fn new(io: Arc<Remote>, state: &Path) -> Result<Self> {
-        let backend = S3Backend::new(io.clone());
-        let ops = Arc::new(S3OpStore::new(
-            io.clone(),
-            op_store::RootOperationData {
-                root_commit_id: backend.root_commit_id().clone(),
-            },
-        ));
-        let path = state.join("index");
-        std::fs::create_dir_all(&path)?;
-        Ok(Self {
-            io,
-            backend,
-            ops,
-            index: Arc::new(DefaultIndexStore::load(&path)),
-            submodules: Arc::new(DefaultSubmoduleStore::load(&state.join("submodule_store"))),
-        })
-    }
-    pub(crate) fn stores(&self) -> garnet_repo::LoaderStores {
-        garnet_repo::LoaderStores {
-            backend: Box::new(self.backend.clone()),
-            ops: self.ops.clone(),
-            index: self.index.clone(),
-            submodules: self.submodules.clone(),
-        }
-    }
-}
 #[async_trait]
-impl<S: MappableObjectStore + 'static> garnet_repo::RawBackend for ObjectStoreRepository<S> {
+impl garnet_repo::RawBackend for ObjectStoreRepository {
     async fn open_blob(
         &self,
         id: &garnet_repo::BlobId,
     ) -> std::io::Result<Arc<dyn garnet_repo::RawBlob>> {
-        // Blob IDs identify the same contents in every replica. Try local storage first
-        // so reads of prepared files do not depend on the live store's availability.
-        let replicas: Vec<_> = self.replicas.lock().unwrap().values().cloned().collect();
-        for replica in replicas {
-            match replica.backend.open_blob(id).await {
-                Ok(blob) => return Ok(blob),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-        }
         self.backend.open_blob(id).await
     }
 }

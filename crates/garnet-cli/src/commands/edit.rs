@@ -26,7 +26,7 @@ use crate::ui::Ui;
 
 /// Sets the specified revision as the working-copy revision
 ///
-/// Note: it is [generally recommended] to instead use `garnet new` and `garnet
+/// Note: it is [generally recommended] to instead use `gn new` and `gn
 /// squash`.
 ///
 /// [generally recommended]:

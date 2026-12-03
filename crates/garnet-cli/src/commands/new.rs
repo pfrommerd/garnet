@@ -39,11 +39,11 @@ use crate::ui::Ui;
 
 /// Create a new, empty change and (by default) edit it in the working copy
 ///
-/// By default, `garnet` will edit the new change, making the [working copy]
+/// By default, `gn` will edit the new change, making the [working copy]
 /// represent the new commit. This can be avoided with `--no-edit`.
 ///
 /// Note that you can create a merge commit by specifying multiple revisions as
-/// argument. For example, `garnet new @ main` will create a new commit with the
+/// argument. For example, `gn new @ main` will create a new commit with the
 /// working copy and the `main` bookmark as parents.
 ///
 /// [working copy]:
@@ -81,7 +81,7 @@ pub(crate) struct NewArgs {
 
     /// Insert the new change after the given commit(s)
     ///
-    /// Example: `garnet new --insert-after A` creates a new change between `A` and
+    /// Example: `gn new --insert-after A` creates a new change between `A` and
     /// its children:
     ///
     /// ```text
@@ -95,7 +95,7 @@ pub(crate) struct NewArgs {
     /// Specifying `--insert-after` multiple times will relocate all children of
     /// the given commits.
     ///
-    /// Example: `garnet new --insert-after A --insert-after X` creates a change
+    /// Example: `gn new --insert-after A --insert-after X` creates a change
     /// with `A` and `X` as parents, and rebases all children on top of the new
     /// change:
     ///
@@ -119,7 +119,7 @@ pub(crate) struct NewArgs {
 
     /// Insert the new change before the given commit(s)
     ///
-    /// Example: `garnet new --insert-before C` creates a new change between `C` and
+    /// Example: `gn new --insert-before C` creates a new change between `C` and
     /// its parents:
     ///
     /// ```text
@@ -132,7 +132,7 @@ pub(crate) struct NewArgs {
     ///
     /// `--insert-after` and `--insert-before` can be combined.
     ///
-    /// Example: `garnet new --insert-after A --insert-before D`:
+    /// Example: `gn new --insert-after A --insert-before D`:
     ///
     /// ```text
     ///     D            D

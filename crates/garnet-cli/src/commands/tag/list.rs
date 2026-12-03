@@ -45,10 +45,10 @@ use crate::ui::Ui;
 /// The `-r` flag combined with revset expressions can be used for filtering.
 /// For example:
 ///
-/// * `garnet tag list -r 'REV::'` shows tags whose targets are descendants of REV
+/// * `gn tag list -r 'REV::'` shows tags whose targets are descendants of REV
 ///   (similar to `git tag --contains REV`).
 ///
-/// * `garnet tag list -r '::REV'` shows tags whose targets are ancestors of REV
+/// * `gn tag list -r '::REV'` shows tags whose targets are ancestors of REV
 ///   (similar to `git tag --merged REV`).
 #[derive(clap::Args, Clone, Debug)]
 pub struct TagListArgs {
@@ -102,7 +102,7 @@ pub struct TagListArgs {
     ///
     /// All 0-argument methods of the [`CommitRef` type][CommitRef] are
     /// available as keywords in the template expression. See
-    /// [`garnet help -k templates`][templates] for more information.
+    /// [`gn help -k templates`][templates] for more information.
     ///
     /// The default template can be set by the `templates.tag_list` setting.
     ///
@@ -141,7 +141,7 @@ pub async fn cmd_tag_list(
         (None, None) => StringExpression::all(),
     };
     let matched_local_targets: HashSet<_> = if let Some(revisions) = &args.revisions {
-        // Match against local targets only, which is consistent with "garnet git push".
+        // Match against local targets only, which is consistent with "gn git push".
         let mut expression = workspace_command.parse_union_revsets(ui, revisions)?;
         // Intersects with the set of local tag targets to minimize the lookup
         // space.

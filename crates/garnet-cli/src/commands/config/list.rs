@@ -65,7 +65,7 @@ pub struct ConfigListArgs {
     /// see a detailed config list, use the `builtin_config_list_detailed`
     /// template.
     ///
-    /// See [`garnet help -k templates`][templates] for more information.
+    /// See [`gn help -k templates`][templates] for more information.
     ///
     /// [TOML's "dotted key" format]: https://toml.io/en/v1.0.0#keys
     ///

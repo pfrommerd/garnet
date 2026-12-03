@@ -200,6 +200,9 @@ impl WorkspaceProvider for ObjectStoreRepository {
         bases: &[OperationId],
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
+        if name.starts_with("local/") {
+            return Err("The local/ workspace prefix requires a mount with a secondary workspace provider".into());
+        }
         self.workspaces.create_workspace(name, bases, mode).await
     }
     async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {

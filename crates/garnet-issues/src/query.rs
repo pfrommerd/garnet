@@ -18,7 +18,7 @@ impl Query {
                 break;
             }
             let mut consumed = false;
-            if let Some((key, tail)) = rest.split_once(':')
+            if let Some((key, tail)) = rest.strip_prefix(':').unwrap_or(rest).split_once(':')
                 && [
                     "type", "status", "author", "tag", "path", "-path", "language", "id", "change",
                 ]
@@ -83,7 +83,7 @@ impl Query {
             .iter()
             .map(|(k, v)| {
                 format!(
-                    "{k}:{}",
+                    ":{k}: {}",
                     if v.contains(char::is_whitespace) {
                         format!("\"{v}\"")
                     } else {
@@ -100,10 +100,10 @@ impl Query {
     pub fn files(&self, mut q: FileQuery, issues: bool) -> FileQuery {
         q.context = true;
         if self.get("type") == "file" {
-            q.exclude_subtree = Some(".issues".into());
+            q.exclude_subtree = Some("issues".into());
         }
         if issues {
-            q.subtree = Some(".issues".into());
+            q.subtree = Some("issues".into());
         }
         for (k, v) in &self.filters {
             match k.as_str() {
@@ -147,6 +147,25 @@ fn token_len(s: &str) -> usize {
     }
     s.find(char::is_whitespace).unwrap_or(s.len())
 }
+#[cfg(test)]
+mod tests {
+    use super::Query;
+
+    #[test]
+    fn qualifier_spacing_preserves_values_and_surrounding_text() {
+        let canonical = Query::parse("bug :status: open :author: closed");
+        assert_eq!(canonical.text, "bug");
+        assert_eq!(canonical.render(), ":status: open :author: closed bug");
+        for gap in ["", " ", "  "] {
+            let q = Query::parse(&format!("bug status:{gap}open author:{gap}\"Ada Lovelace\" tag:{gap}\"needs review\""));
+            assert_eq!(q.text, "bug");
+            assert_eq!(q.get("status"), "open");
+            assert_eq!(q.get("author"), "Ada Lovelace");
+            assert_eq!(q.get("tag"), "needs review");
+        }
+    }
+}
+
 fn unquote(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))

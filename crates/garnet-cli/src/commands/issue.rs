@@ -212,7 +212,7 @@ pub(crate) async fn run(
                     .await
                     .map_err(user_error)?,
             );
-            let history = garnet_issues::history::attribution(&commit, &id, d.clone())
+            let history = garnet_issues::history::attribution(wc.repo(), &commit, &id, d.clone())
                 .await
                 .map_err(user_error)?;
             let mut out = ui.stdout();

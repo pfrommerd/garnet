@@ -160,7 +160,12 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         assert!(entries.contains(&other));
         let fork_heads = workspace.op_heads_store().get_op_heads().await.unwrap();
         let before = trunk.load_at_head(None).await.unwrap();
-        let base = before.store().root_commit().id().clone();
+        let base = other
+            .id
+            .default_commit(before.view().store_view())
+            .unwrap()
+            .clone();
+        let original = before.store().get_commit_async(&base).await.unwrap();
         let mut tx = before.start_transaction();
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(base.clone()));
@@ -179,7 +184,7 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             )
             .await
             .unwrap();
-        assert!(saved.checkout.is_none());
+        assert_eq!(saved.checkout.as_ref(), Some(&saved.commit));
         let after = trunk.load_at_head(None).await.unwrap();
         let tip = after
             .view()
@@ -188,7 +193,13 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .unwrap();
         assert_eq!(tip.hex(), saved.commit);
         let file_commit = after.store().get_commit_async(tip).await.unwrap();
-        assert_eq!(file_commit.parent_ids(), &[base]);
+        assert_eq!(file_commit.parent_ids(), original.parent_ids());
+        assert_eq!(file_commit.change_id(), original.change_id());
+        assert_eq!(file_commit.description(), original.description());
+        assert_eq!(
+            other.id.default_commit(after.view().store_view()).unwrap(),
+            tip
+        );
         assert!(
             !file_commit
                 .tree()
@@ -272,6 +283,37 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             )
             .await
             .unwrap();
+        assert_eq!(saved.checkout.as_ref(), Some(&saved.commit));
+        let original = current
+            .store()
+            .get_commit_async(
+                current
+                    .view()
+                    .get_wc_commit_id(WorkspaceName::DEFAULT)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after = loader
+            .load_at_head(Some(WorkspaceName::DEFAULT))
+            .await
+            .unwrap();
+        let amended = after
+            .store()
+            .get_commit_async(
+                after
+                    .view()
+                    .get_wc_commit_id(WorkspaceName::DEFAULT)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(amended.change_id(), original.change_id());
+        assert_eq!(amended.parent_ids(), original.parent_ids());
+        assert_eq!(
+            loader.op_heads_store().get_op_heads().await.unwrap().len(),
+            1
+        );
         let fork = repository.fork("offline".into(), selected).await.unwrap();
         repository
             .edit_file(

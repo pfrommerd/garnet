@@ -26,6 +26,10 @@ pub trait Daemon {
     /// Keep hello first so clients and daemons can negotiate the protocol
     /// before exchanging any version-specific message.
     async fn hello(protocol_version: u32) -> ApiResult<DaemonInfo>;
+    async fn edit_checkout(
+        workspace: garnet_repo::WorkspaceId,
+        edit: garnet_repo::checkout_edit::Edit,
+    ) -> ApiResult<garnet_repo::checkout_edit::Updated>;
     async fn edit_file(
         workspace: garnet_repo::WorkspaceId,
         edit: garnet_repo::file_edit::FileEdit,
@@ -93,7 +97,7 @@ pub trait Daemon {
         name: String,
         from: garnet_repo::WorkspaceId,
     ) -> ApiResult<garnet_repo::WorkspaceInfo>;
-    async fn create_workspace(name: String) -> ApiResult<()>;
+    async fn create_workspace(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
     async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
 
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;

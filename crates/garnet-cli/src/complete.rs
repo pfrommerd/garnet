@@ -833,7 +833,7 @@ pub fn leaf_config_key_value(current: &std::ffi::OsStr) -> Vec<CompletionCandida
 
 pub fn config_keys_to_unset() -> Vec<CompletionCandidate> {
     let Ok(config_level_flag) = std::env::args()
-        .filter(|arg| matches!(arg.as_str(), "--user" | "--repo" | "--workspace"))
+        .filter(|arg| matches!(arg.as_str(), "--user" | "--repo" | "--workspace-config"))
         .at_most_one()
     else {
         return Vec::new();
@@ -1267,6 +1267,10 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
     if let Some(store) = args.store {
         cmd_args.push("--store".into());
         cmd_args.push(store);
+    }
+    if let Some(workspace) = args.workspace {
+        cmd_args.push("--workspace".into());
+        cmd_args.push(workspace);
     }
     if let Some(at_operation) = args.at_operation {
         // We cannot assume that the value of at_operation is valid, because

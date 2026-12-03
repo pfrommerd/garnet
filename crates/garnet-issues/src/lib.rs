@@ -19,7 +19,18 @@ pub fn format_tags(tags: &[String]) -> String {
         .join(" ")
 }
 
+#[derive(Default)]
+struct Issue;
+impl type_safe_id::StaticType for Issue {
+    const TYPE: &'static str = "issue";
+}
+type IssueId = type_safe_id::TypeSafeId<Issue>;
+
 pub fn new_id() -> String {
+    IssueId::new().to_string()
+}
+
+fn new_comment_id() -> String {
     rand::random::<[u8; 16]>()
         .into_iter()
         .flat_map(|b| [b >> 4, b & 15])
@@ -27,11 +38,11 @@ pub fn new_id() -> String {
         .collect()
 }
 pub fn path(id: &str) -> Option<String> {
-    (id.len() == 32 && id.bytes().all(|b| (b'k'..=b'z').contains(&b)))
-        .then(|| format!(".issues/{id}.md"))
+    id.parse::<IssueId>().ok()?;
+    Some(format!("issues/{id}.md"))
 }
 pub fn id_from_path(p: &str) -> Option<&str> {
-    let id = p.strip_prefix(".issues/")?.strip_suffix(".md")?;
+    let id = p.strip_prefix("issues/")?.strip_suffix(".md")?;
     path(id)?;
     Some(id)
 }
@@ -275,7 +286,7 @@ impl IssueDocument {
             return Err("Enter a comment");
         }
         self.comment_ids.resize(self.comments.len(), None);
-        self.comment_ids.push(Some(new_id()));
+        self.comment_ids.push(Some(new_comment_id()));
         self.comments.push((author, date, body));
         Ok(())
     }
@@ -364,6 +375,22 @@ impl IssueDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn issue_paths_require_issue_typeids() {
+        let id = new_id();
+        assert!(id.starts_with("issue_"));
+        assert_eq!(id.parse::<IssueId>().unwrap().uuid().get_version_num(), 7);
+        assert_eq!(id_from_path(&path(&id).unwrap()), Some(id.as_str()));
+        for invalid in [
+            "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+            "user_01h5fskfskefp8qwnsyz5hj55t",
+            "issue_01H5FSKFSKEFP8QWNSYZ5HJ55T",
+            "issue_81h5fskfskefp8qwnsyz5hj55t",
+        ] {
+            assert!(id_from_path(&format!("issues/{invalid}.md")).is_none());
+        }
+    }
+
     #[test]
     fn editing_preserves_custom_fields_and_arbitrary_comment_markdown() {
         let mut doc = IssueDocument::parse(

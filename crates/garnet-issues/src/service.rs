@@ -47,7 +47,7 @@ pub async fn find_document(commit: &Commit, id: &str) -> Result<Option<IssueDocu
     read_blob(commit, &path, id).await.map(Some)
 }
 pub async fn ids(commit: &Commit) -> Result<BTreeSet<String>> {
-    let path = RepoPath::from_internal_string(".issues")?;
+    let path = RepoPath::from_internal_string("issues")?;
     let mut ids = BTreeSet::new();
     if let Some(dir) = commit
         .tree()

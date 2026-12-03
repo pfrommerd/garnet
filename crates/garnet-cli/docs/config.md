@@ -17,8 +17,8 @@ These are the config settings available to `gn`.
   with `gn config path --repo`. For security reasons, they are not located
   inside the repo.
 
-- The workspace settings. These can be edited with `gn config edit --workspace`,
-  or found with `gn config path --workspace`. For security reasons, they are not
+- The workspace settings. These can be edited with `gn config edit --workspace-config`,
+  or found with `gn config path --workspace-config`. For security reasons, they are not
   located inside the workspace.
 
 - Settings from [environment variable overrides](#environment-variable-overrides)

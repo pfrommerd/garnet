@@ -6,7 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arborium = { version = "2.18.2", default-features = false, features = ["lang-markdown", "lang-rust", "lang-toml", "lang-javascript", "lang-css", "lang-json", "lang-bash", "lang-sql", "lang-python", "lang-html", "lang-yaml", "lang-typescript"] }
+arborium-highlight = "2.18.2"
 serde.workspace = true
+serde_yaml_ng = "0.10"
 garnet-issues.workspace = true
 futures.workspace = true
 garnet-repo.workspace = true

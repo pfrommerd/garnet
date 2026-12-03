@@ -160,13 +160,17 @@ impl Session {
 #[error("signing data captured")]
 struct SigningDataCaptured;
 
-impl Daemon for Session {
-    async fn edit_file(
+impl Session {
+    async fn mutate_workspace<T, F, Fut>(
         self,
-        _: Context,
         workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> ApiResult<garnet_repo::file_edit::Saved> {
+        apply: F,
+    ) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(jj_lib::repo::RepoLoader) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = garnet_repo::Result<(T, Option<String>, String)>>,
+    {
         // Finish the commit and mount update even if the HTTP client goes away.
         tokio::spawn(async move {
             let active = Some(workspace) == self.shared.info.workspace_id;
@@ -195,9 +199,9 @@ impl Daemon for Session {
             let shared = self.shared.clone();
             tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
-                    let saved = garnet_repo::file_edit::save(&loader, workspace, edit).await?;
+                    let (saved, checkout, operation) = apply(loader).await?;
                     if active {
-                        if let Some(checkout) = &saved.checkout {
+                        if let Some(checkout) = &checkout {
                             let commit = shared
                                 .store
                                 .get_commit_async(
@@ -208,7 +212,7 @@ impl Daemon for Session {
                             shared.filesystem.check_out(commit.tree()).await?;
                         }
                         shared.working_copy.set_operation_id(
-                            jj_lib::op_store::OperationId::try_from_hex(&saved.operation)
+                            jj_lib::op_store::OperationId::try_from_hex(&operation)
                                 .ok_or("invalid saved operation")?,
                         );
                     }
@@ -221,6 +225,36 @@ impl Daemon for Session {
         })
         .await
         .map_err(ApiError::other)?
+    }
+}
+impl Daemon for Session {
+    async fn edit_file(
+        self,
+        _: Context,
+        workspace: garnet_repo::WorkspaceId,
+        edit: garnet_repo::file_edit::FileEdit,
+    ) -> ApiResult<garnet_repo::file_edit::Saved> {
+        self.mutate_workspace(workspace, move |loader| async move {
+            let saved = garnet_repo::file_edit::save(&loader, workspace, edit).await?;
+            let checkout = saved.checkout.clone();
+            let operation = saved.operation.clone();
+            Ok((saved, checkout, operation))
+        })
+        .await
+    }
+    async fn edit_checkout(
+        self,
+        _: Context,
+        workspace: garnet_repo::WorkspaceId,
+        edit: garnet_repo::checkout_edit::Edit,
+    ) -> ApiResult<garnet_repo::checkout_edit::Updated> {
+        self.mutate_workspace(workspace, move |loader| async move {
+            let updated = garnet_repo::checkout_edit::apply(&loader, workspace, edit).await?;
+            let checkout = Some(updated.checkout.clone());
+            let operation = updated.operation.clone();
+            Ok((updated, checkout, operation))
+        })
+        .await
     }
     async fn search_files(
         self,
@@ -584,7 +618,11 @@ impl Daemon for Session {
         self.mount.fork(&self.shared, name, from).await
     }
 
-    async fn create_workspace(self, _: Context, name: String) -> ApiResult<()> {
+    async fn create_workspace(
+        self,
+        _: Context,
+        name: String,
+    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
         self.mount.create(&self.shared, name).await
     }
 

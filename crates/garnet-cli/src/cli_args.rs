@@ -71,6 +71,10 @@ pub struct GlobalArgs {
     #[arg(long, short = 'S', global = true, value_name = "URL", conflicts_with = "repository")]
     pub store: Option<String>,
 
+    /// Select a workspace by name or ID without switching the mount
+    #[arg(long, short = 'W', global = true, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
+
     /// Don't snapshot the working copy, and don't update it
     ///
     /// By default, Garnet snapshots the working copy at the beginning of every

@@ -46,6 +46,75 @@ async fn request(app: &Router, path: &str, status: StatusCode) -> String {
 }
 
 #[tokio::test]
+async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings =
+        UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, mut repo) =
+        Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
+            .await
+            .unwrap();
+    let root = repo.store().root_commit();
+    let mut tx = repo.start_transaction();
+    let original = tx
+        .repo_mut()
+        .new_commit(vec![root.id().clone()], root.tree())
+        .set_description("Original version")
+        .write()
+        .await
+        .unwrap();
+    repo = tx.commit("create change").await.unwrap();
+    let original_op = repo.op_id().hex();
+    let mut versions = vec![original];
+    for description in ["First amendment", "Second amendment"] {
+        let mut tx = repo.start_transaction();
+        let amended = tx
+            .repo_mut()
+            .rewrite_commit(versions.last().unwrap())
+            .set_description(description)
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut().rebase_descendants().await.unwrap();
+        repo = tx.commit(description).await.unwrap();
+        versions.push(amended);
+    }
+    let change = versions[0].change_id();
+    let path = format!("/revisions/{}", change.reverse_hex());
+    let app = super::router(
+        HOST.to_owned(),
+        super::Sources::Single(workspace.repo_loader().clone(), [1; 16].into()),
+    );
+    let page = request(&app, &path, StatusCode::OK).await;
+    let mut remaining = page.as_str();
+    for version in versions.iter().rev() {
+        remaining = remaining.split_once(version.description()).unwrap().1;
+        let commit_path = format!("/commit/{}", version.id().hex());
+        assert!(remaining.contains(&commit_path));
+        let detail = request(&app, &commit_path, StatusCode::OK).await;
+        assert!(detail.contains(&path) && detail.contains(version.description()));
+    }
+    assert_eq!(page.matches(">Current<").count(), 1);
+    assert!(!page.contains(&format!("/commit/{}", root.id().hex())));
+    let old = request(&app, &format!("{path}?op={original_op}"), StatusCode::OK).await;
+    assert!(old.contains("Original version") && !old.contains("amendment"));
+    let mut tx = repo.start_transaction();
+    tx.repo_mut()
+        .new_commit(vec![root.id().clone()], root.tree())
+        .set_change_id(change.clone())
+        .set_description("Divergent version")
+        .write()
+        .await
+        .unwrap();
+    tx.commit("diverge").await.unwrap();
+    let divergent = request(&app, &path, StatusCode::OK).await;
+    assert_eq!(divergent.matches(">Current<").count(), 2);
+    assert!(divergent.contains("Divergent version"));
+    request(&app, "/revisions/not-a-change", StatusCode::NOT_FOUND).await;
+    request(&app, &format!("/change/{}", change.reverse_hex()), StatusCode::NOT_FOUND).await;
+}
+
+#[tokio::test]
 async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = StackedConfig::with_defaults();
@@ -60,10 +129,12 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let parent = repo.store().root_commit();
     let mut tree = MergedTreeBuilder::new(parent.tree());
     for (name, mut contents) in [
-        ("README.md", &b"# Welcome\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
+        ("README.md", &b"# Welcome\n\n- [x] done\n\n```rs,no_run\nfn main() {}\n```\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
+        ("src/README.md", &b"# Source layout\n"[..]),
         ("src/a + &?.txt", &b"<example>\n"[..]),
+        ("src/demo.rs", &b"/* multiline\r\n<continued> */\r\nfn main() {}"[..]),
         ("image.bin", &b"\0not text\n"[..]),
-        (".issues/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        ("issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();
@@ -91,7 +162,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         super::Sources::Single(loader.clone(), [1; 16].into()),
     );
 
-    request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
+    let bookmark = request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
+    assert!(!bookmark.contains("Go to working copy"));
+    let historical = request(&app, &format!("/issues?ref={}", parent.id().hex()), StatusCode::OK).await;
+    assert!(historical.contains("Go to working copy"));
     let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
     assert!(
         editor.contains("Create issue")
@@ -109,12 +183,12 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         StatusCode::OK,
     )
     .await;
-    assert!(tagged.contains("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"));
+    assert!(tagged.contains("issue_01h5fskfskefp8qwnsyz5hj55t"));
     let closed = request(&app, "/issues?state=closed&fragment=1", StatusCode::OK).await;
-    assert!(closed.contains("id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk") && !closed.contains("<header"));
+    assert!(closed.contains("id=issue_01h5fskfskefp8qwnsyz5hj55t") && !closed.contains("<header"));
     let detail = request(
         &app,
-        "/issues?id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "/issues?id=issue_01h5fskfskefp8qwnsyz5hj55t",
         StatusCode::OK,
     )
     .await;
@@ -122,9 +196,9 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(detail.contains("Add a comment"));
     assert!(detail.contains("committed by Author") && !detail.contains("(edited)"));
     // A later manual Markdown edit is attributed to its actual committer, too.
-    let issue_id = "k".repeat(32);
+    let issue_id = "issue_01h5fskfskefp8qwnsyz5hj55t";
     let issue_path =
-        RepoPathBuf::from_internal_string(garnet_issues::path(&issue_id).unwrap()).unwrap();
+        RepoPathBuf::from_internal_string(garnet_issues::path(issue_id).unwrap()).unwrap();
     let mut changed = MergedTreeBuilder::new(commit.tree());
     let mut updated=&b"---\ntitle: 'Readme isn''t indexed'\nstatus: open\nauthor: Ada Lovelace\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
     let blob = repo
@@ -151,9 +225,17 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
             changed.write_tree().await.unwrap(),
         )
         .set_committer(sig)
+        .set_description("Update issue thread")
         .write()
         .await
         .unwrap();
+    let listing = request(&app, &format!("/tree/{}", edited.id().hex()), StatusCode::OK).await;
+    let rows = listing.split_once("class=\"file-list directory-list\"").unwrap().1.split("</li>").collect::<Vec<_>>();
+    let issue_dir = rows.iter().find(|row| row.contains("path=issues\"")).unwrap();
+    assert!(issue_dir.contains("Update issue thread") && issue_dir.contains(&edited.change_id().reverse_hex()));
+    let readme = rows.iter().find(|row| row.contains("path=README.md\"")).unwrap();
+    assert!(readme.contains("Add first files") && readme.contains(&commit.change_id().reverse_hex()));
+    assert!(!listing.contains("href=\"/revisions/"));
     let thread = request(
         &app,
         &format!("/issues?ref={}&id={issue_id}", edited.id().hex()),
@@ -164,7 +246,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(thread.contains("committed by Author") && thread.contains("edited by Reviewer"));
     let edit = request(
         &app,
-        "/issues?id=kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk&edit=1",
+        "/issues?id=issue_01h5fskfskefp8qwnsyz5hj55t&edit=1",
         StatusCode::OK,
     )
     .await;
@@ -177,7 +259,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(format!(
             "workspace={}&id=&base={id}&markdown=draft",
-            "k".repeat(32)
+            "K".repeat(32)
         )))
         .unwrap();
     assert_eq!(app.handle(post).await.status(), StatusCode::FORBIDDEN);
@@ -195,6 +277,13 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     }
     let home = request(&app, "/", StatusCode::OK).await;
     assert!(home.contains("<h1>Welcome</h1>"), "{home}");
+    assert!(home.contains("type=\"checkbox\"") && home.contains("<a-k>fn</a-k>"));
+    let source = request(&app, &format!("/tree/{id}?path=src/demo.rs"), StatusCode::OK).await;
+    let patch = request(&app, &format!("/commit/{id}?path=src/demo.rs"), StatusCode::OK).await;
+    let continued = "<a-c>&lt;continued&gt; */</a-c>";
+    assert!(source.contains("id=\"L2\"") && source.contains(continued));
+    assert!(patch.contains(&format!("class=\"addition\">+{continued}")));
+    assert!(patch.contains("\\ No newline at end of file"));
     assert!(home.contains("&lt;script&gt;"), "{home}");
     assert!(
         !home.split_once("<main>").unwrap().1.contains("<script")
@@ -229,6 +318,16 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         dir_page.contains("path=src%2Fa+%2B+%26%3F.txt"),
         "{dir_page}"
     );
+    assert!(dir_page.contains("<h1>Source layout</h1>") && !dir_page.contains("<h1>Welcome</h1>"));
+    let preview = request(&app, &format!("/tree/{id}?path=src/README.md"), StatusCode::OK).await;
+    assert!(preview.contains("<h1>Source layout</h1>") && preview.contains("Edit file"));
+    let md_code = request(&app, &format!("/tree/{id}?path=src/README.md&view=code"), StatusCode::OK).await;
+    let md_patch = request(&app, &format!("/commit/{id}?path=src/README.md"), StatusCode::OK).await;
+    for page in [&md_code, &md_patch] {
+        assert!(page.contains("<a-tt>Source layout</a-tt>"), "{page}");
+    }
+    let edit = request(&app, &format!("/tree/{id}?path=src/README.md&view=edit"), StatusCode::OK).await;
+    assert!(edit.contains("Rendered preview") && edit.contains("/files/save"));
     let file = request(
         &app,
         &format!("/tree/{id}?op={op}&path=src%2Fa+%2B+%26%3F.txt"),
@@ -243,11 +342,19 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(binary.contains("Binary file"), "{binary}");
     let history = request(&app, &format!("/history/{id}?op={op}"), StatusCode::OK).await;
     assert!(
-        history.contains("Commit history")
+        history.contains("Change history")
             && history.contains("Add first files")
+            && history.contains("Beginning of history")
+            && !history.contains("1970-01-01")
             && history.contains("change "),
         "{history}"
     );
+    let root_id = parent.id().hex();
+    let inspected = request(&app, &format!("/commit/{root_id}?viewed={id}&ref=local%3Amain&op={op}"), StatusCode::OK).await;
+    let nav = inspected.split_once("<nav aria-label=\"Repository\">").unwrap().1.split_once("</nav>").unwrap().0;
+    assert!(nav.contains(&format!("/tree/{id}?")) && nav.contains("ref=local%3Amain") && nav.contains(&format!("/history/{id}?")));
+    assert!(inspected.contains(&format!("/tree/{root_id}?workspace=test&amp;ref={root_id}")));
+    assert!(inspected.contains("Beginning of history") && !inspected.contains("(No description)") && !inspected.contains("1970-01-01"));
     let diff = request(
         &app,
         &format!("/commit/{id}?op={op}&path=src%2Fa+%2B+%26%3F.txt"),

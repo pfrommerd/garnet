@@ -162,8 +162,10 @@ impl RunningDaemon {
         let settings = &settings::daemon_settings(settings)?;
         let workspace_id = match &config.workspace_id {
             Some(id) => {
-                local::validate_workspace_id(id.strip_prefix("local/").unwrap_or(id))?;
-                id.replace('/', ".")
+                let (prefix, name) = id.strip_prefix("local/").map_or(("", id.as_str()), |name| ("local.", name));
+                local::validate_workspace_name(name)?;
+                // Preserve the old local.NAME state directory for existing mounts.
+                format!("{prefix}{}", name.replace('/', "%2F"))
             }
             None => {
                 let digest =

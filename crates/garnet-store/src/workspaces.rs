@@ -131,7 +131,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         bases: &[OperationId],
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
-        crate::local::validate_workspace_id(name)?;
+        crate::local::validate_workspace_name(name)?;
         if name.parse::<WorkspaceId>().is_ok() {
             return Err("A workspace name cannot be a full workspace ID".into());
         }
@@ -147,7 +147,8 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         // those reservations too; all new reservations use workspaces/by-name/.
         let existing = match self.io.get(&key).await? {
             Some(bytes) => Some(bytes),
-            None => self.io.get(&legacy_name_key(name)).await?,
+            None if !name.contains('/') => self.io.get(&legacy_name_key(name)).await?,
+            None => None,
         };
         let id = if let Some(bytes) = existing {
             if mode == CreateMode::New {
@@ -202,7 +203,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         let key = name_key(&info.name);
         if self.io.get(&key).await?.is_some() {
             self.io.delete(&key).await?;
-        } else {
+        } else if !info.name.contains('/') {
             self.io.delete(&legacy_name_key(&info.name)).await?;
         }
         self.io.delete(&info_key(id)).await?;

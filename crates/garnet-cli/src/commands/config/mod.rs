@@ -59,7 +59,7 @@ pub(crate) struct ConfigLevelArgs {
     repo: bool,
 
     /// Target the workspace-level config
-    #[arg(long)]
+    #[arg(long = "workspace-config", id = "workspace_config")]
     workspace: bool,
 }
 
@@ -114,7 +114,7 @@ pub(crate) struct ConfigTargetArgs {
     repo: bool,
 
     /// Target the workspace-level config
-    #[arg(long)]
+    #[arg(long = "workspace-config", id = "workspace_config")]
     workspace: bool,
 
     /// Target the config file specified by the given path

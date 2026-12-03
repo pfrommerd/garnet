@@ -27,7 +27,7 @@ use crate::ui::Ui;
 ///
 /// A config file at that path may or may not exist.
 ///
-/// If `--repo` or `--workspace` is specified and the config file does not
+/// If `--repo` or `--workspace-config` is specified and the config file does not
 /// exist, gn will generate a new config directory for this repo/workspace and
 /// print the path to the config file in that directory.
 ///

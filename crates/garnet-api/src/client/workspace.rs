@@ -97,9 +97,6 @@ impl SessionLoader for Loader {
     fn repository(&self) -> Arc<dyn CommandRepository> {
         Arc::new(self.clone())
     }
-    fn selected(&self) -> Option<WorkspaceId> {
-        self.conn.info().workspace_id
-    }
     fn detached(&self) -> bool {
         self.conn.info().detached
     }
@@ -139,6 +136,19 @@ impl WorkspaceLoader for Loader {
 }
 #[async_trait(?Send)]
 impl CommandRepository for Loader {
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        self.conn.info().workspace_id
+    }
+    async fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: garnet_repo::checkout_edit::Edit,
+    ) -> Result<garnet_repo::checkout_edit::Updated> {
+        Ok(self
+            .conn
+            .call(move |c, x| async move { c.edit_checkout(x, workspace, edit).await })
+            .await?)
+    }
     async fn edit_file(
         &self,
         workspace: WorkspaceId,
@@ -217,7 +227,7 @@ impl CommandRepository for Loader {
             .call(move |c, x| async move { c.abandon_workspace(x, id).await })
             .await?)
     }
-    async fn create_workspace(&self, name: String) -> Result<()> {
+    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
         Ok(self
             .conn
             .call(move |c, x| async move { c.create_workspace(x, name).await })

@@ -1,4 +1,4 @@
-//! Commit a single file edit at a selected revision without including unrelated checkout changes.
+//! Amend the selected change with a single file edit.
 use crate::Result;
 use jj_lib::{
     backend::{CommitId, CopyId, TreeValue},
@@ -66,12 +66,27 @@ pub async fn save(
         &base_id
     };
     let current = store.get_commit_async(current_id).await?;
-    let shown = store
-        .get_commit_async(&base_id)
-        .await?
-        .tree()
-        .path_value(&path)
-        .await?;
+    if current.id() == store.root_commit_id() {
+        return Err("cannot amend the root commit".into());
+    }
+    let base = store.get_commit_async(&base_id).await?;
+    if current.change_id() != base.change_id() {
+        return Err("selected change moved; reload before saving".into());
+    }
+    if !working
+        && bookmark.is_none()
+        && !repo
+            .resolve_change_id(current.change_id())
+            .await?
+            .is_some_and(|targets| {
+                targets
+                    .visible_with_offsets()
+                    .any(|(_, id)| id == current.id())
+            })
+    {
+        return Err("selected revision is no longer visible; reload before saving".into());
+    }
+    let shown = base.tree().path_value(&path).await?;
     let old = current.tree().path_value(&path).await?;
     if old != shown
         || (creating && !old.is_absent())
@@ -80,16 +95,8 @@ pub async fn save(
         return Err("file changed since this editor was opened; reload before saving".into());
     }
     let folder = path.parent().ok_or("cannot edit repository root")?;
-    let base = if !working {
-        current.tree()
-    } else {
-        current.parent_tree(repo.index()).await?
-    };
-    for tree in [&base, &current.tree()] {
-        if folder.is_root() {
-            continue;
-        }
-        let v = tree.path_value(folder).await?;
+    if !folder.is_root() {
+        let v = current.tree().path_value(folder).await?;
         if !matches!(v.as_resolved(), Some(None | Some(TreeValue::Tree(_)))) {
             return Err("parent is not a resolved directory".into());
         }
@@ -114,17 +121,10 @@ pub async fn save(
             },
         })
     };
-    let mut parent = MergedTreeBuilder::new(base);
-    parent.set_or_remove(path.clone(), value.clone());
+    let mut tree = MergedTreeBuilder::new(current.tree());
+    tree.set_or_remove(path, value);
     let mut tx = repo.start_transaction();
-    if working {
-        tx.set_workspace_name(name);
-    }
-    let parents = if !working {
-        vec![current.id().clone()]
-    } else {
-        current.parent_ids().to_vec()
-    };
+    tx.set_workspace_name(name);
     let message = format!(
         "{} {}",
         if edit.delete {
@@ -136,33 +136,19 @@ pub async fn save(
         },
         edit.path
     );
-    let generated = tx
+    let amended = tx
         .repo_mut()
-        .new_commit(parents, parent.write_tree().await?)
-        .set_description(&message)
+        .rewrite_commit(&current)
+        .set_tree(tree.write_tree().await?)
         .write()
         .await?;
-    let checkout = if !working {
-        if let Some(name) = bookmark {
-            tx.repo_mut().set_local_bookmark_target(
-                jj_lib::ref_name::RefName::new(name),
-                jj_lib::op_store::RefTarget::normal(generated.id().clone()),
-            );
-        }
-        None
-    } else {
-        let mut checkout = MergedTreeBuilder::new(current.tree());
-        checkout.set_or_remove(path, value);
-        let rewritten = tx
-            .repo_mut()
-            .rewrite_commit(&current)
-            .set_parents(vec![generated.id().clone()])
-            .set_tree(checkout.write_tree().await?)
-            .write()
-            .await?;
-        tx.repo_mut().rebase_descendants().await?;
-        Some(rewritten.id().hex())
-    };
+    tx.repo_mut().rebase_descendants().await?;
+    let checkout = tx
+        .repo()
+        .view()
+        .get_wc_commit_id(name)
+        .filter(|id| Some(*id) != repo.view().get_wc_commit_id(name))
+        .map(|id| id.hex());
     // Publish under the lock already held since reading the head; publish() would acquire it again.
     let repo = tx.write(message).await?.leave_unpublished();
     loader
@@ -171,7 +157,7 @@ pub async fn save(
         .await?;
     Ok(Saved {
         path: edit.path,
-        commit: generated.id().hex(),
+        commit: amended.id().hex(),
         checkout,
         operation: repo.op_id().hex(),
     })

@@ -28,10 +28,9 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         .await
         .unwrap();
     let id: WorkspaceId = info.id.to_string().parse().unwrap();
-    assert_eq!(
-        jj_lib::backend::ChangeId::from(id).reverse_hex(),
-        id.to_string()
-    );
+    let change = jj_lib::backend::ChangeId::from(id).reverse_hex();
+    assert_eq!(id.to_string(), change.to_ascii_uppercase());
+    assert!(change.parse::<WorkspaceId>().is_err());
     assert_eq!(
         WorkspaceId::try_from(jj_lib::backend::ChangeId::from(id)).unwrap(),
         id

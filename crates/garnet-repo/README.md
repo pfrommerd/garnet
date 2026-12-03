@@ -1,10 +1,10 @@
 # Garnet repository and workspace access
 
 A repository owns its immutable objects and operation graph. Each workspace has a
-16-byte ID written in jj’s reverse-hex ChangeId format (32 digits, `k`–`z`). The
+16-byte ID written in uppercase reverse hex (32 digits, `K`–`Z`). The
 ID is the key in `workspaces/<id>/op_heads/`; `workspaces/<id>/info` stores the
 display name and UTC creation time in a versioned rkyv record. New name-to-ID
-reservations are stored at `workspaces/by-name/<name>` in the owning provider.
+reservations are stored under `workspaces/by-name/` in the owning provider. Names can contain slash-separated segments (for example, `team/api`). Each name is encoded as one key component, so `team` and `team/api` can coexist. Use the original name with `-W`, including its slashes.
 jj's internal working-copy name is `default` in each log. An unopened workspace
 does not need a local checkout path. Older name-keyed workspaces are not migrated.
 

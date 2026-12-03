@@ -29,6 +29,15 @@ impl Heads {
 
 #[async_trait(?Send)]
 pub trait CommandRepository: Send + Sync {
+    /// Workspace supplied by this repository connection, if any.
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        None
+    }
+    async fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: crate::checkout_edit::Edit,
+    ) -> Result<crate::checkout_edit::Updated>;
     async fn edit_file(
         &self,
         workspace: WorkspaceId,
@@ -44,7 +53,7 @@ pub trait CommandRepository: Send + Sync {
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>>;
     fn aliases(&self) -> Arc<dyn CommitAliases>;
     async fn list(&self) -> Result<Vec<WorkspaceInfo>>;
-    async fn create_workspace(&self, name: String) -> Result<()>;
+    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo>;
     async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo>;
     async fn abandon(&self, id: WorkspaceId) -> Result<()>;
 }
@@ -62,7 +71,9 @@ pub trait MountControl: Send + Sync {
 }
 pub trait SessionLoader: WorkspaceLoader {
     fn repository(&self) -> Arc<dyn CommandRepository>;
-    fn selected(&self) -> Option<WorkspaceId>;
+    fn selected(&self) -> Option<WorkspaceId> {
+        self.repository().current_workspace()
+    }
     fn detached(&self) -> bool;
     fn mount_control(&self) -> Option<&dyn MountControl> {
         None

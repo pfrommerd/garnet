@@ -1,8 +1,10 @@
 //! Attribute each rendered section to the commits that introduced and last edited it.
 //! At a merge prefer a parent containing the unchanged section over the first parent.
 use crate::IssueDocument;
+use futures::{StreamExt as _, TryStreamExt as _};
 use garnet_repo::Result;
 use jj_lib::backend::{CommitId, FileId, Signature, TreeValue};
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::{
     commit::Commit,
     repo_path::{RepoPath, RepoPathBuf},
@@ -40,6 +42,8 @@ fn identity(sig: &Signature, claimed: &str) -> String {
     }
 }
 struct History<'a> {
+    repo: &'a ReadonlyRepo,
+    versions: HashMap<CommitId, Vec<Commit>>,
     path: &'a RepoPath,
     documents: HashMap<FileId, Arc<IssueDocument>>,
     parents: HashMap<CommitId, Vec<(Commit, Arc<IssueDocument>)>>,
@@ -48,7 +52,28 @@ impl History<'_> {
     async fn parents(&mut self, commit: &Commit) -> Result<&[(Commit, Arc<IssueDocument>)]> {
         if !self.parents.contains_key(commit.id()) {
             let mut result = vec![];
-            for parent in commit.parents().await? {
+            // Attribute edits within a change before crossing into its parent changes.
+            if !self.versions.contains_key(commit.id()) {
+                let mut entries = jj_lib::evolution::walk_predecessors(
+                    self.repo,
+                    std::slice::from_ref(commit.id()),
+                )
+                .boxed_local();
+                while let Some(entry) = entries.try_next().await? {
+                    let prior = entry
+                        .predecessors()
+                        .await?
+                        .into_iter()
+                        .filter(|c| c.change_id() == entry.commit.change_id())
+                        .collect();
+                    self.versions.insert(entry.commit.id().clone(), prior);
+                }
+            }
+            let parents = match self.versions.get(commit.id()) {
+                Some(prior) if !prior.is_empty() => prior.clone(),
+                _ => commit.parents().await?,
+            };
+            for parent in parents {
                 let value = parent.tree().path_value(self.path).await?;
                 if let Some(Some(TreeValue::File { id, .. })) = value.as_resolved() {
                     if !self.documents.contains_key(id) {
@@ -66,12 +91,15 @@ impl History<'_> {
     }
 }
 pub async fn attribution(
+    repo: &ReadonlyRepo,
     commit: &Commit,
     id: &str,
     doc: Arc<IssueDocument>,
 ) -> Result<Vec<Attribution>> {
     let path = RepoPathBuf::from_internal_string(crate::path(id).ok_or("Invalid issue ID")?)?;
     let mut history = History {
+        repo,
+        versions: HashMap::new(),
         path: &path,
         documents: HashMap::new(),
         parents: HashMap::new(),

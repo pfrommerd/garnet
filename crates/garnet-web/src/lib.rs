@@ -10,7 +10,7 @@ mod tests;
 
 use std::io;
 
-use garnet_repo::{WorkspaceId, session::CommandRepository};
+use garnet_repo::session::CommandRepository;
 use jj_lib::settings::UserSettings;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -28,7 +28,6 @@ pub async fn serve(
     authority: String,
     repository: Arc<dyn CommandRepository>,
     settings: UserSettings,
-    selected: Option<WorkspaceId>,
 ) -> io::Result<()> {
     topcoat::serve(
         listener,
@@ -37,7 +36,6 @@ pub async fn serve(
             Sources::Catalog {
                 repository,
                 settings,
-                selected,
             },
         ),
     )
@@ -48,11 +46,17 @@ fn router(authority: String, sources: Sources) -> Router {
         .app_context(sources)
         .layer(LocalBrowser { authority })
         .page(pages::home)
+        .page(pages::workspace_revisions)
         .page(pages::search)
         .page(pages::issues)
         .route(pages::save_issue)
+        .route(pages::editor::preview)
+        .route(pages::editor::save)
+        .route(pages::save_selector)
+        .route(pages::update_checkout)
         .page(pages::tree)
         .page(pages::history)
+        .page(pages::change_page)
         .page(pages::commit_page)
         .route(stylesheet)
         .route(navigation)
@@ -129,7 +133,7 @@ async fn theme() -> topcoat::Result<Response> {
 async fn navigation() -> topcoat::Result<Response> {
     Ok(Response::builder()
         .header("content-type", "text/javascript; charset=utf-8")
-        .body(Body::from(include_str!("../navigation.js")))?)
+        .body(Body::from(concat!(include_str!("../search-query.js"), "\n", include_str!("../navigation.js"), "\n", include_str!("../editor.js"))))?)
 }
 
 #[route(GET "/styles.css")]

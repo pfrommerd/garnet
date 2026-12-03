@@ -352,7 +352,11 @@ impl MountState {
         Ok(())
     }
 
-    pub async fn create(self: &Arc<Self>, old: &Arc<Shared>, name: String) -> ApiResult<()> {
+    pub async fn create(
+        self: &Arc<Self>,
+        old: &Arc<Shared>,
+        name: String,
+    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
         let _serial = self.serial.lock().await;
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
@@ -371,8 +375,7 @@ impl MountState {
         old.workspaces
             .create_workspace(&name, &[base], CreateMode::New)
             .await
-            .map_err(other)?;
-        Ok(())
+            .map_err(other)
     }
 
     pub async fn abandon(

@@ -16,7 +16,9 @@ pub(crate) fn info_key(id: WorkspaceId) -> String {
 }
 
 pub(crate) fn name_key(name: &str) -> String {
-    format!("workspaces/by-name/{name}")
+    // '%' is not a valid name character, making this collision-free while
+    // leaving all pre-existing (slash-free) reservations unchanged.
+    format!("workspaces/by-name/{}", name.replace('/', "%2F"))
 }
 
 pub(crate) fn new_id() -> WorkspaceId {

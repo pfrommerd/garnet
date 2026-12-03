@@ -38,6 +38,8 @@ const LOG_FILE: &str = "garnet_log";
 pub enum LocalError {
     #[error("Invalid workspace id '{0}': use letters, digits, '-' and '_'")]
     InvalidWorkspaceId(String),
+    #[error("Invalid workspace name '{0}': use up to 64 letters, digits, '-', '_' or '/', with no empty slash-separated segments")]
+    InvalidWorkspaceName(String),
     #[error("Workspace '{0}' does not exist in the store")]
     NoSuchWorkspace(String),
     #[error("I/O error at {path}")]
@@ -109,6 +111,15 @@ pub fn all_store_factories() -> StoreFactories {
 pub fn new_workspace_id() -> String {
     let bytes: [u8; 8] = rand::rng().random();
     crate::gitfmt::hex(&bytes)
+}
+
+/// Validate a display name independently of filesystem IDs and operation logs.
+pub fn validate_workspace_name(name: &str) -> Result<(), LocalError> {
+    if name.len() <= 64 && name.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))) {
+        Ok(())
+    } else {
+        Err(LocalError::InvalidWorkspaceName(name.to_owned()))
+    }
 }
 
 pub fn validate_workspace_id(id: &str) -> Result<(), LocalError> {

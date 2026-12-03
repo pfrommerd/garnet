@@ -66,7 +66,6 @@ pub(crate) fn cmd_web(
     }
     let session = command.workspace_loader()?;
     let repository = session.repository();
-    let selected = session.selected();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -98,7 +97,6 @@ pub(crate) fn cmd_web(
             authority,
             repository,
             command.settings().clone(),
-            selected,
         )
         .await
         .map_err(user_error)

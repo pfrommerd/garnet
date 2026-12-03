@@ -38,10 +38,13 @@ pub(crate) enum Sources {
     Catalog {
         repository: Arc<dyn garnet_repo::session::CommandRepository>,
         settings: jj_lib::settings::UserSettings,
-        selected: Option<garnet_repo::WorkspaceId>,
     },
     #[cfg(test)]
     Single(RepoLoader, WorkspaceId),
+}
+pub(crate) enum BrowserSelection {
+    Selected(Selection),
+    Empty(Vec<(String, String)>),
 }
 pub(crate) struct Selection {
     pub source: Repository,
@@ -49,6 +52,38 @@ pub(crate) struct Selection {
     pub choices: Vec<(String, String)>,
 }
 impl Sources {
+    pub async fn create_workspace(
+        &self,
+        name: String,
+        from: Option<WorkspaceId>,
+    ) -> Result<WorkspaceId> {
+        match self {
+            Self::Catalog { repository, .. } => {
+                let repository = repository.clone();
+                local_query(move || async move {
+                    let created = match from {
+                        Some(id) => repository.fork(name, id).await,
+                        None => repository.create_workspace(name).await,
+                    }
+                    .map_err(|e| bad_request(e.to_string()))?;
+                    Ok(created.id)
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Single(..) => Err(not_found().into()),
+        }
+    }
+
+    pub async fn edit_checkout(&self, workspace: WorkspaceId, edit: garnet_repo::checkout_edit::Edit) -> Result<garnet_repo::checkout_edit::Updated> {
+        match self {
+            Self::Catalog { repository, .. } => {
+                let repository = repository.clone();
+                local_query(move || async move { repository.edit_checkout(workspace, edit).await.map_err(|e| bad_request(e.to_string()).into()) }).await
+            }
+            #[cfg(test)] Self::Single(..) => Err(not_found().into()),
+        }
+    }
     pub async fn edit_file(
         &self,
         workspace: garnet_repo::WorkspaceId,
@@ -87,24 +122,29 @@ impl Sources {
         }
     }
     pub async fn select(&self, key: Option<String>) -> Result<Selection> {
+        match self.browse(key).await? {
+            BrowserSelection::Selected(scope) => Ok(scope),
+            BrowserSelection::Empty(_) => Err(not_found().into()),
+        }
+    }
+    pub async fn browse(&self, key: Option<String>) -> Result<BrowserSelection> {
         match self {
             #[cfg(test)]
-            Self::Single(loader, workspace) => Ok(Selection {
+            Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
                 source: Repository {
                     loader: loader.clone(),
                     workspace: *workspace,
                 },
                 key: "test".into(),
                 choices: vec![("test".into(), "Test".into())],
-            }),
+            })),
             Self::Catalog {
                 repository,
                 settings,
-                selected,
             } => {
                 let repo = repository.clone();
                 let settings = settings.clone();
-                let selected = *selected;
+                let selected = repo.current_workspace();
                 local_query(move || async move {
                     let entries = repo
                         .list()
@@ -115,13 +155,11 @@ impl Sources {
                         .filter(|e| e.reachable)
                         .map(|e| (workspace_key(e.id), e.name.clone()))
                         .collect();
-                    let workspace = key
-                        .as_deref()
-                        .map(workspace_id)
-                        .transpose()?
-                        .or(selected)
-                        .or_else(|| entries.iter().find(|e| e.reachable).map(|e| e.id))
-                        .ok_or_else(not_found)?;
+                    let Some(workspace) =
+                        key.as_deref().map(workspace_id).transpose()?.or(selected)
+                    else {
+                        return Ok(BrowserSelection::Empty(choices));
+                    };
                     if !entries.iter().any(|e| e.reachable && e.id == workspace) {
                         return Err(not_found().into());
                     }
@@ -129,11 +167,11 @@ impl Sources {
                     let loader = repo
                         .loader(&settings, workspace.into())
                         .map_err(|e| read_error(std::io::Error::other(e)))?;
-                    Ok(Selection {
+                    Ok(BrowserSelection::Selected(Selection {
                         source: Repository { loader, workspace },
                         key,
                         choices,
-                    })
+                    }))
                 })
                 .await
             }
@@ -185,14 +223,55 @@ impl Repository {
         })
     }
 
+    pub async fn create_bookmark(&self, input: &str, target: &str) -> Result<String> {
+        let name = jj_lib::revset::parse_symbol(input)
+            .map_err(|_| bad_request("Invalid bookmark name"))?;
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(bad_request("Invalid bookmark name").into());
+        }
+        let target = self.commit(target).await?.id().clone();
+        let loader = self.loader.clone();
+        local_query(move || async move {
+            let heads = loader.op_heads_store();
+            let _lock = heads.lock().await.map_err(read_error)?;
+            let ids = heads.get_op_heads().await.map_err(read_error)?;
+            let [head] = ids.as_slice() else {
+                return Err(bad_request(
+                    "Resolve divergent workspace heads before creating a bookmark",
+                )
+                .into());
+            };
+            let op = loader.load_operation(head).await.map_err(read_error)?;
+            let repo = loader.load_at(&op).await.map_err(read_error)?;
+            let bookmark = jj_lib::ref_name::RefName::new(&name);
+            if repo.view().get_local_bookmark(bookmark).is_present() {
+                return Err(bad_request("Bookmark already exists").into());
+            }
+            let mut tx = repo.start_transaction();
+            tx.repo_mut()
+                .set_local_bookmark_target(bookmark, RefTarget::normal(target));
+            let new = tx
+                .write(format!("create bookmark {name}"))
+                .await
+                .map_err(read_error)?
+                .leave_unpublished();
+            heads
+                .update_op_heads(new.operation().parent_ids(), new.op_id())
+                .await
+                .map_err(read_error)?;
+            Ok(format!("local:{name}"))
+        })
+        .await
+    }
+
     pub fn default_ref(&self) -> &'static str {
         "@"
     }
 
-    pub fn revisions(&self, repo: &ReadonlyRepo) -> Vec<Revision> {
+    pub async fn revisions(&self, repo: &ReadonlyRepo) -> Result<Vec<Revision>> {
         let mut revisions = Vec::new();
         if let Some(id) = self.workspace.working_copy_commit(repo.view().store_view()) {
-            revisions.push(Revision::new("@", "@ · Working copy", id, 0));
+            revisions.push(Revision::new("@", "Working copy", id, 0));
         }
         for (name, targets) in repo.view().bookmarks() {
             let name = name.as_str();
@@ -234,14 +313,23 @@ impl Repository {
         heads.sort_unstable();
         for id in heads {
             let label = if id == repo.store().root_commit_id() {
-                "Empty repository".to_owned()
+                "Beginning of history".to_owned()
             } else {
                 format!("Head {}", short(&id.hex()))
             };
             revisions.push(Revision::new(&format!("head:{}", id.hex()), &label, id, 6));
         }
+        // Local and remote bookmarks often share a target. Read each target once.
+        let changes: std::collections::BTreeMap<_, _> = futures::stream::iter(known)
+            .map(|id| async move {
+                let commit = repo.store().get_commit_async(&id).await.map_err(read_error)?;
+                Ok::<_, topcoat::Error>((id, commit.change_id().reverse_hex()))
+            }).buffer_unordered(8).try_collect().await?;
+        for rev in &mut revisions {
+            if rev.key != "@" { rev.change = changes.get(&rev.id).cloned(); }
+        }
         revisions.sort_by_key(|rev| rev.priority);
-        revisions
+        Ok(revisions)
     }
 }
 
@@ -249,6 +337,7 @@ pub(crate) struct Revision {
     pub key: String,
     pub label: String,
     pub id: CommitId,
+    pub change: Option<String>,
     priority: u8,
 }
 
@@ -258,6 +347,7 @@ impl Revision {
             key: key.to_owned(),
             label: label.to_owned(),
             id: id.clone(),
+            change: None,
             priority,
         }
     }
@@ -291,6 +381,33 @@ pub(crate) struct Entry {
     pub name: String,
     pub kind: &'static str,
     pub directory: bool,
+    value: MergedTreeValue,
+}
+
+/// Trace all visible directory entries together. At a merge, follow a parent
+/// that supplied the exact entry; attribute a new merge result to the merge.
+/// Tree values include file mode and subtree IDs, so directory rows also pick
+/// up edits below them without reading file contents.
+pub(crate) async fn last_changes(commit: &Commit, path: &RepoPath, entries: &[Entry]) -> Result<Vec<Commit>> {
+    let mut changes = vec![commit.clone(); entries.len()];
+    let mut pending = vec![(commit.clone(), (0..entries.len()).collect::<Vec<_>>() )];
+    while let Some((current, mut remaining)) = pending.pop() {
+        if remaining.is_empty() { continue; }
+        for parent in current.parents().await.map_err(read_error)? {
+            let tree = parent.tree();
+            let trees = tree.trees().await.map_err(read_error)?;
+            let Some(dir) = trees.sub_tree_recursive(path).await.map_err(read_error)? else { continue; };
+            let (unchanged, changed): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|&i| {
+                let name = jj_lib::repo_path::RepoPathComponent::new(&entries[i].name).expect("directory child");
+                dir.value(name).iter().copied().eq(entries[i].value.iter().map(Option::as_ref))
+            });
+            if !unchanged.is_empty() { pending.push((parent, unchanged)); }
+            remaining = changed;
+            if remaining.is_empty() { break; }
+        }
+        for i in remaining { changes[i] = current.clone(); }
+    }
+    Ok(changes)
 }
 
 pub(crate) enum Content {
@@ -331,6 +448,7 @@ pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content>
                     name: name.as_internal_str().to_owned(),
                     kind,
                     directory,
+                    value: value.map(|term| term.cloned()),
                 })
             })
             .collect::<Vec<_>>();
@@ -397,11 +515,47 @@ async fn preview(
     }
 }
 
+pub(crate) async fn change_versions(
+    repo: Arc<ReadonlyRepo>,
+    hex: &str,
+) -> Result<Vec<(Commit, bool)>> {
+    let change = jj_lib::backend::ChangeId::try_from_reverse_hex(hex)
+        .filter(|id| id.as_bytes().len() == repo.store().change_id_length())
+        .ok_or_else(not_found)?;
+    local_query(move || async move {
+        let targets = repo
+            .resolve_change_id(&change)
+            .await
+            .map_err(read_error)?
+            .ok_or_else(not_found)?;
+        let visible: BTreeSet<_> = targets.visible_with_offsets().map(|(_, id)| id).collect();
+        let starts = targets
+            .targets
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let mut entries = jj_lib::evolution::walk_predecessors(&repo, &starts).boxed_local();
+        let mut seen = BTreeSet::new();
+        let mut versions = Vec::new();
+        while let Some(entry) = entries.try_next().await.map_err(read_error)? {
+            let commit = entry.commit;
+            if commit.change_id() == &change && seen.insert(commit.id().clone()) {
+                let current = visible.contains(commit.id());
+                versions.push((commit, current));
+            }
+        }
+        versions.sort_by_key(|(_, current)| !current);
+        Ok(versions)
+    })
+    .await
+}
+
 pub(crate) const HISTORY_LENGTH: usize = 50;
 
 pub(crate) async fn history(
     repo: &Arc<ReadonlyRepo>,
     from: &CommitId,
+    include_working_copy: bool,
     offset: usize,
 ) -> Result<Vec<Commit>> {
     let repo_for_query = repo.clone();
@@ -415,8 +569,9 @@ pub(crate) async fn history(
         {
             return Err(not_found().into());
         }
-        let revset = ResolvedRevsetExpression::commit(from)
-            .ancestors()
+        let start = ResolvedRevsetExpression::commit(from);
+        let roots = if include_working_copy { start } else { start.parents() };
+        let revset = roots.ancestors()
             .evaluate(repo_for_query.as_ref())
             .map_err(read_error)?;
         revset
@@ -445,10 +600,24 @@ pub(crate) struct Change {
     pub status: &'static str,
 }
 
+pub(crate) enum PatchRow {
+    Hunk(String),
+    Addition(usize),
+    Deletion(usize),
+    Context(usize),
+    MissingNewline,
+}
+
+pub(crate) struct Patch {
+    pub before: String,
+    pub after: String,
+    pub rows: Vec<PatchRow>,
+}
+
 pub(crate) struct Changes {
     pub files: Vec<Change>,
     pub truncated: bool,
-    pub patch: Option<(RepoPathBuf, std::result::Result<String, &'static str>)>,
+    pub patch: Option<(RepoPathBuf, std::result::Result<Patch, &'static str>)>,
 }
 
 pub(crate) async fn changes(
@@ -506,7 +675,7 @@ async fn unified_diff(
     path: &RepoPath,
     before: &MergedTreeValue,
     after: &MergedTreeValue,
-) -> Result<std::result::Result<String, &'static str>> {
+) -> Result<std::result::Result<Patch, &'static str>> {
     let before = preview(store, path, before, 64 * 1024).await?;
     let after = preview(store, path, after, 64 * 1024).await?;
     match (before, after) {
@@ -517,12 +686,29 @@ async fn unified_diff(
             let diff = TextDiff::configure()
                 .deadline(Instant::now() + Duration::from_millis(75))
                 .diff_lines(&before, &after);
-            let patch = diff.unified_diff().to_string();
-            if patch.lines().count() > 4000 {
-                Ok(Err("Patch exceeds the preview size limit."))
-            } else {
-                Ok(Ok(patch))
+            let mut rows = Vec::new();
+            for hunk in diff.unified_diff().iter_hunks() {
+                rows.push(PatchRow::Hunk(hunk.header().to_string()));
+                for change in hunk.iter_changes() {
+                    use similar::ChangeTag::*;
+                    rows.push(match change.tag() {
+                        Equal => PatchRow::Context(change.new_index().unwrap()),
+                        Insert => PatchRow::Addition(change.new_index().unwrap()),
+                        Delete => PatchRow::Deletion(change.old_index().unwrap()),
+                    });
+                    if change.missing_newline() {
+                        rows.push(PatchRow::MissingNewline);
+                    }
+                    if rows.len() > 4000 {
+                        return Ok(Err("Patch exceeds the preview size limit."));
+                    }
+                }
             }
+            Ok(Ok(Patch {
+                before,
+                after,
+                rows,
+            }))
         }
         (Err(message), _) | (_, Err(message)) => Ok(Err(message)),
     }
@@ -558,7 +744,7 @@ fn read_error(error: impl std::error::Error + Send + Sync + 'static) -> topcoat:
 
 // jj's index load and revset stream are !Send. Construct and drive each on the
 // same worker thread while Topcoat's request task awaits the result.
-async fn local_query<T: Send + 'static, F: Future<Output = Result<T>>>(
+pub(crate) async fn local_query<T: Send + 'static, F: Future<Output = Result<T>>>(
     query: impl FnOnce() -> F + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(query()))

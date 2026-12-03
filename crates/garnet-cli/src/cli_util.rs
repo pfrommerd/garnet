@@ -4072,6 +4072,14 @@ impl<'a> CliRunner<'a> {
             }
             _ => maybe_workspace_loader.ok_or_else(|| user_error("No workspace selected"))?,
         };
+        let maybe_workspace_loader = if let Some(selector) = &args.global_args.workspace {
+            let loader = maybe_workspace_loader?;
+            let entries = pollster::block_on(loader.repository().list()).map_err(user_error)?;
+            let id = garnet_repo::match_workspace(&entries, selector).map_err(user_error)?
+                .filter(|id| entries.iter().any(|entry| entry.id == *id && entry.reachable))
+                .ok_or_else(|| user_error(format!("No reachable workspace matching '{selector}'")))?;
+            Ok(garnet_store::session::with_workspace(loader, id))
+        } else { maybe_workspace_loader };
         let command_helper_data = CommandHelperData {
             app: self.app,
             cwd,

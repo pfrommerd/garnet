@@ -1,5 +1,6 @@
 //! Repository objects and independently advancing workspace head logs.
 
+pub mod checkout_edit;
 pub mod file_edit;
 pub mod index;
 mod jj;
@@ -45,7 +46,7 @@ pub trait Workspace: WorkspaceHeads + search::Search {
 }
 pub type HeadSubscription = BoxStream<'static, HeadEvent>;
 
-/// A distinct workspace identity with jj's 16-byte ChangeId text format.
+/// A 16-byte workspace identity displayed in uppercase jj reverse hex.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -94,19 +95,22 @@ impl TryFrom<jj_lib::backend::ChangeId> for WorkspaceId {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Expected a full workspace ID (32 reverse-hex digits, k–z)")]
+#[error("Expected a full workspace ID (32 uppercase reverse-hex digits, K–Z)")]
 pub struct InvalidWorkspaceId;
 
 impl std::fmt::Display for WorkspaceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&jj_lib::backend::ChangeId::from(*self).reverse_hex())
+        f.write_str(&jj_lib::backend::ChangeId::from(*self).reverse_hex().to_ascii_uppercase())
     }
 }
 
 impl std::str::FromStr for WorkspaceId {
     type Err = InvalidWorkspaceId;
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        jj_lib::backend::ChangeId::try_from_reverse_hex(value)
+        if value.len() != 32 || !value.bytes().all(|b| (b'K'..=b'Z').contains(&b)) {
+            return Err(InvalidWorkspaceId);
+        }
+        jj_lib::backend::ChangeId::try_from_reverse_hex(&value.to_ascii_lowercase())
             .ok_or(InvalidWorkspaceId)?
             .try_into()
     }

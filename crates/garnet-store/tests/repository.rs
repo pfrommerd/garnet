@@ -17,7 +17,7 @@ fn store_format_is_required_before_reading_existing_objects() {
     let state = tempfile::tempdir().unwrap();
     let url = url::Url::from_directory_path(dir.path()).unwrap();
     let open = || ObjectStoreRepository::from_url(url.as_str(), state.path());
-    let marker = dir.path().join("garnet-format");
+    let marker = dir.path().join("schema-version");
     let legacy = dir.path().join("content/blob/00/old");
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, b"legacy record").unwrap();

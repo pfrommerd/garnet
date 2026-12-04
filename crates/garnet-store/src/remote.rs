@@ -109,7 +109,7 @@ impl Remote {
     /// An unmarked, nonempty store must not acquire new-format objects: the
     /// previous SHA-256 IDs have the same width as native BLAKE3 IDs.
     pub(crate) async fn ensure_repository_format(&self) -> RemoteResult<()> {
-        const KEY: &str = "garnet-format";
+        const KEY: &str = "schema-version";
         const FORMAT: &[u8] = b"garnet-blake3-v1\n";
         let check = |marker: Option<Bytes>| match marker.as_deref() {
             Some(FORMAT) => Ok(()),

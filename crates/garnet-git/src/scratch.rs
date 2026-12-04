@@ -10,6 +10,7 @@ use std::{
 pub struct GitBridge {
     pub(crate) store: Arc<Store>,
     pub(crate) aliases: Arc<dyn CommitAliases>,
+    pub(crate) writer: Arc<dyn garnet_repo::BaseObjectWriter>,
     path: PathBuf,
 }
 impl GitBridge {
@@ -17,9 +18,11 @@ impl GitBridge {
         path: &Path,
         store: Arc<Store>,
         aliases: Arc<dyn CommitAliases>,
+        writer: Arc<dyn garnet_repo::BaseObjectWriter>,
     ) -> Self {
         Self {
             aliases,
+            writer,
             store,
             path: path.into(),
         }

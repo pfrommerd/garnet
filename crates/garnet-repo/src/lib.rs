@@ -13,7 +13,7 @@ pub mod session;
 mod workspace;
 mod workspaces;
 pub use jj::blob_reference;
-pub use raw::{BlobId, RawBackend, RawBlob};
+pub use raw::{BaseObjectWriter, BlobId, RawBackend, RawBlob};
 pub use workspace::bind_workspace;
 pub use workspaces::{CreateMode, WorkspaceAlreadyExists, WorkspaceProvider, WorkspaceRouter};
 

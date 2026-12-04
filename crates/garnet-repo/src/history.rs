@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     native::{HistoryId, Revision},
-    records::NativeObjects,
+    records::{DirectoryIndex, DirectoryQuery, DirectoryRow, NativeObjects},
 };
 type Id = [u8; 32];
 
@@ -104,19 +104,74 @@ impl Entry {
 type Directory = BTreeMap<String, Entry>;
 type Contents = BTreeMap<String, Value>;
 type Source = (Value, HistoryRef);
-async fn read(b: &dyn NativeObjects, r: &HistoryRef) -> BackendResult<Directory> {
-    let body = b.read_history(r.id).await.map_err(err)?;
+fn decode_entry(bytes: &[u8]) -> BackendResult<Entry> {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .with_limit(body.len() as u64)
+        .with_limit(bytes.len() as u64)
         .reject_trailing_bytes()
-        .deserialize(&body)
+        .deserialize(bytes)
         .map_err(err)
 }
-async fn write(b: &dyn NativeObjects, entries: &Directory) -> BackendResult<HistoryRef> {
-    let bytes = bincode::serialize(entries).map_err(err)?;
+async fn lookup(b: &dyn NativeObjects, r: &HistoryRef, name: &str) -> BackendResult<Option<Entry>> {
+    let rows = b
+        .read_directory(
+            DirectoryIndex::History,
+            r.id.0,
+            DirectoryQuery::Name(name.as_bytes().into()),
+        )
+        .await
+        .map_err(err)?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] if row.name == name.as_bytes() => Ok(Some(decode_entry(&row.value)?)),
+        _ => Err(err("invalid history lookup response")),
+    }
+}
+async fn read(b: &dyn NativeObjects, r: &HistoryRef) -> BackendResult<Directory> {
+    let mut dir = Directory::new();
+    let mut hash = crate::records::DirectoryHasher::new(DirectoryIndex::History);
+    let mut start = 0;
+    loop {
+        let rows = b
+            .read_directory(
+                DirectoryIndex::History,
+                r.id.0,
+                DirectoryQuery::Range { start, limit: 1024 },
+            )
+            .await
+            .map_err(err)?;
+        let n = rows.len();
+        for row in rows {
+            hash.update(&row.name, &row.value);
+            dir.insert(
+                String::from_utf8(row.name).map_err(err)?,
+                decode_entry(&row.value)?,
+            );
+        }
+        if n < 1024 {
+            break;
+        }
+        start += n as u64;
+    }
+    if HistoryId(hash.finish()) != r.id {
+        return Err(err("history directory identity mismatch"));
+    }
+    Ok(dir)
+}
+async fn write(
+    b: &dyn NativeObjects,
+    entries: &Directory,
+    base: Option<HistoryId>,
+) -> BackendResult<HistoryRef> {
+    let rows = futures::stream::iter(entries.iter().map(|(name, e)| {
+        Ok(DirectoryRow {
+            name: name.as_bytes().into(),
+            value: bincode::serialize(e).map_err(std::io::Error::other)?,
+        })
+    }))
+    .boxed();
     Ok(HistoryRef {
-        id: b.write_history(bytes).await.map_err(err)?,
+        id: b.write_history(rows, base).await.map_err(err)?,
         owner: Owner::Here,
     })
 }
@@ -210,10 +265,8 @@ impl<'a> Builder<'a> {
     async fn entry(&mut self, mut r: HistoryRef, path: &str) -> BackendResult<Entry> {
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
-            let e = self
-                .history(&r)
+            let e = lookup(self.objects.expect("history reader"), &r, name)
                 .await?
-                .get(name)
                 .ok_or_else(|| err("missing history entry"))?
                 .bind(r.owner);
             if parts.peek().is_none() {
@@ -286,6 +339,10 @@ impl<'a> Builder<'a> {
                 return Ok(r.clone());
             }
             let entries = self.contents(&tree).await?;
+            let base = parents
+                .first()
+                .map(|(_, r)| r.id)
+                .or_else(|| moved_dir.as_ref().map(|r| r.id));
             let mut sources = vec![];
             for (v, r) in parents {
                 sources.push((self.contents(&v).await?, self.history(&r).await?, r.owner));
@@ -351,7 +408,7 @@ impl<'a> Builder<'a> {
                     },
                 );
             }
-            write(self.objects.expect("history writer"), &result).await
+            write(self.objects.expect("history writer"), &result, base).await
         }
         .boxed()
     }
@@ -456,6 +513,24 @@ pub async fn prepare(
     }
     build(objects, b, data, &known).await
 }
+async fn directory_ref(
+    b: &dyn NativeObjects,
+    commit: &Commit,
+    path: &RepoPath,
+    r: &HistoryRef,
+) -> BackendResult<Option<HistoryRef>> {
+    let mut r = r.bind(Owner::Commit(id(commit.id())?));
+    for component in path.components() {
+        let Some(child) = lookup(b, &r, component.as_internal_str())
+            .await?
+            .and_then(|e| e.children)
+        else {
+            return Ok(None);
+        };
+        r = child.bind(r.owner);
+    }
+    Ok(Some(r))
+}
 async fn origins(
     b: &dyn NativeObjects,
     commit: &Commit,
@@ -463,18 +538,10 @@ async fn origins(
     r: &HistoryRef,
     kind: Origin,
 ) -> BackendResult<BTreeMap<String, CommitId>> {
-    let mut r = r.bind(Owner::Commit(id(commit.id())?));
-    let mut dir = read(b, &r).await?;
-    for component in path.components() {
-        let Some(child) = dir
-            .get(component.as_internal_str())
-            .and_then(|e| e.children.as_ref())
-        else {
-            return Ok(BTreeMap::new());
-        };
-        r = child.bind(r.owner);
-        dir = read(b, &r).await?;
-    }
+    let Some(r) = directory_ref(b, commit, path, r).await? else {
+        return Ok(BTreeMap::new());
+    };
+    let dir = read(b, &r).await?;
     Ok(dir
         .into_iter()
         .map(|(n, e)| (n, e.origin(kind).bind(r.owner).resolve(commit.id())))
@@ -563,11 +630,28 @@ pub async fn last_changes(
     entries: &[(&str, &Value)],
     kind: Origin,
 ) -> BackendResult<Vec<Commit>> {
-    let Some(ids) = indexed_origins(objects, commit, path, kind).await? else {
+    let Some(roots) = signed_roots(commit.store_commit())? else {
         return match kind {
             Origin::Path => legacy_changes(commit, path, entries).await,
             Origin::Content => legacy_content(commit, path, entries).await,
         };
+    };
+    let objects = objects.ok_or_else(|| err("missing history reader"))?;
+    let ids = if entries.len() <= 8 {
+        let mut ids = BTreeMap::new();
+        if let Some(r) = directory_ref(objects, commit, path, roots.view()).await? {
+            for &(name, _) in entries {
+                if let Some(e) = lookup(objects, &r, name).await? {
+                    ids.insert(
+                        name.to_owned(),
+                        e.origin(kind).bind(r.owner).resolve(commit.id()),
+                    );
+                }
+            }
+        }
+        ids
+    } else {
+        origins(objects, commit, path, roots.view(), kind).await?
     };
     let requested = entries
         .iter()

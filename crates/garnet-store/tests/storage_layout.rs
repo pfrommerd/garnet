@@ -10,7 +10,35 @@ use object_store::ObjectStoreExt as _;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 
-const CAP: usize = 4 * 1024 * 1024;
+#[test]
+fn native_id_vectors() {
+    use garnet_repo::native::{Metadata, Revision};
+    use garnet_repo::records::{DirectoryHasher, DirectoryIndex};
+    for (id, expected) in [
+        (
+            Odb::blob_id(b""),
+            "cbb7f5820930f46c50e286d34670d4f859953c4dba949b69193d2a08f895fe4b",
+        ),
+        (
+            DirectoryHasher::new(DirectoryIndex::Content).finish(),
+            "1bb8a3d93fceffaeebb37a59a017b53e2ca93cce50484efbf8169bbaba99ddf2",
+        ),
+        (
+            DirectoryHasher::new(DirectoryIndex::History).finish(),
+            "9b568a0db11ae83498ed55249d1a043beb0a86668fca262ee0d8d14ebddff676",
+        ),
+        (
+            Metadata::id(b"abc").0,
+            "81157e06aa732a53965c44a92057aec2ea3fdf718ddf370e695c50908c207908",
+        ),
+        (
+            Revision::id(b"abc"),
+            "682213fbbd205b947516e741ee464d08e9e26b238bdf14270699e2ad3ec15fb2",
+        ),
+    ] {
+        assert_eq!(gitfmt::hex(&id), expected);
+    }
+}
 
 #[tokio::test]
 async fn provider_aliases_are_shared_immutable_and_namespaced() {
@@ -37,7 +65,7 @@ async fn provider_aliases_are_shared_immutable_and_namespaced() {
 }
 
 #[tokio::test]
-async fn cold_reader_discovers_packs_and_packs_respect_cap() {
+async fn cold_reader_discovers_packs_and_packs_respect_target() {
     let inner = Arc::new(InMemory::new());
     let cache = tempfile::tempdir().unwrap();
     let mapped = Arc::new(MmapStore::new(
@@ -53,8 +81,8 @@ async fn cold_reader_discovers_packs_and_packs_respect_cap() {
     let make = |i| {
         let data = vec![i; 400_000];
         (
-            Kind::Blob,
-            gitfmt::hash_object("blob", &data),
+            Kind::Meta,
+            garnet_repo::native::Metadata::id(&data).0,
             data.len() as u64,
             data,
         )
@@ -69,14 +97,14 @@ async fn cold_reader_discovers_packs_and_packs_respect_cap() {
             .head(&Path::from(format!("repo/packs/data/{pack}")))
             .await
             .unwrap();
-        assert!(meta.size <= CAP as u64);
+        assert!(meta.size <= 4 << 20);
     }
     let reader = Odb::new(remote);
     for i in [0, 2, 10] {
         let (_, id, size, body) = make(i);
-        assert_eq!(reader.read_size(&id, Kind::Blob).await.unwrap(), Some(size));
+        assert_eq!(reader.read_size(&id, Kind::Meta).await.unwrap(), Some(size));
         assert_eq!(
-            reader.read_kind(&id, Kind::Blob).await.unwrap().unwrap(),
+            reader.read_kind(&id, Kind::Meta).await.unwrap().unwrap(),
             body
         );
     }
@@ -86,38 +114,39 @@ async fn cold_reader_discovers_packs_and_packs_respect_cap() {
 async fn bounded_reads_skip_unrelated_shards_and_edits_reuse_them() {
     let remote = Remote::with_store("memory://shards", Arc::new(InMemory::new()), "repo");
     let db = Odb::new(remote.clone());
-    let mut data = vec![1; CAP * 2 + 10];
-    data[CAP..2 * CAP].fill(2);
-    data[2 * CAP..].fill(3);
-    // Previously written fixed-shard records retain their Git IDs and layout.
+    let boundary = 4 << 20;
+    let mut data = vec![1; boundary * 2 + 10];
+    data[boundary..2 * boundary].fill(2);
+    data[2 * boundary..].fill(3);
     let size = data.len() as u64;
-    let id = gitfmt::hash_object("blob", &data);
+    let id = Odb::blob_id(&data);
     db.write(Kind::Blob, &id, size, &data).await.unwrap();
-    assert_eq!(remote.list("chunks").await.unwrap().len(), 3);
-    data[CAP + 5] = 9;
-    let edited = gitfmt::hash_object("blob", &data);
+    data[boundary + 5] = 9;
+    let edited = Odb::blob_id(&data);
     db.write(Kind::Blob, &edited, size, &data).await.unwrap();
-    let after = remote.list("chunks").await.unwrap();
-    assert_eq!(after.len(), 4);
+    assert!(remote.list("chunks").await.unwrap().is_empty());
+    let after = remote.list("content/blob").await.unwrap();
     for name in &after {
-        let bytes = remote
-            .get(&format!("chunks/{name}"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(bytes.len() <= CAP);
-        if bytes.len() == 10 {
-            remote.delete(&format!("chunks/{name}")).await.unwrap();
+        if name.replace('/', "") == gitfmt::hex(&Odb::blob_id(&data[2 * boundary..])) {
+            remote
+                .delete(&format!("content/blob/{name}"))
+                .await
+                .unwrap();
         }
     }
-    let reader = db.open_blob(&edited).await.unwrap().unwrap();
+    let reader = Odb::new(remote).open_blob(&edited).await.unwrap().unwrap();
     let parts = reader
-        .read_range((CAP - 2) as u64..(CAP + 8) as u64)
+        .read_range((boundary - 2) as u64..(boundary + 8) as u64)
         .await
         .unwrap();
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts.concat(), data[CAP - 2..CAP + 8]);
-    assert!(reader.read_range((2 * CAP) as u64..size).await.is_err());
+    assert_eq!(parts.concat(), data[boundary - 2..boundary + 8]);
+    assert!(
+        reader
+            .read_range((2 * boundary) as u64..size)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -134,21 +163,23 @@ async fn native_blob_reuses_shifted_suffix_and_seeks_without_fetching_it() {
         })
         .collect();
     let base = db.write_blob(&data).await.unwrap();
+    assert_eq!(
+        base,
+        *blake3::hash(&[&b"Garnet:resolved-blob:1\0"[..], &data].concat()).as_bytes()
+    );
     assert_ne!(base, gitfmt::hash_object("blob", &data));
-    let original = remote.list("chunks").await.unwrap();
+    assert!(remote.list("chunks").await.unwrap().is_empty());
+    assert!(remote.list("blob-index").await.unwrap().is_empty());
+    let original = remote.list("content/blob").await.unwrap();
     assert!(original.len() > 30);
     // Remove a suffix chunk as a probe: a HEAD-and-upload fallback would
     // repair it. A base-manifest hit should not touch the remote chunk at all.
-    let mut tail = None;
-    for name in &original {
-        let key = format!("chunks/{name}");
-        let bytes = remote.get(&key).await.unwrap().unwrap();
-        if data.ends_with(&bytes) {
-            tail = Some((key, bytes));
-            break;
-        }
-    }
-    let (key, bytes) = tail.unwrap();
+    let last = fastcdc::v2020::FastCDC::new(&data, 16384, 32768, 65536)
+        .last()
+        .unwrap();
+    let hex = gitfmt::hex(&Odb::blob_id(&data[last.offset..]));
+    let key = format!("content/blob/{}/{}", &hex[..2], &hex[2..]);
+    let bytes = remote.get(&key).await.unwrap().unwrap();
     remote.delete(&key).await.unwrap();
     data.splice(500..500, b"inserted line\n".iter().copied());
     let (edited, size) = db
@@ -157,8 +188,12 @@ async fn native_blob_reuses_shifted_suffix_and_seeks_without_fetching_it() {
         .unwrap();
     assert_ne!(base, edited);
     assert!(remote.get(&key).await.unwrap().is_none());
-    assert!(remote.list("chunks").await.unwrap().len() < original.len() + 4);
-    let reader = db.open_blob(&edited).await.unwrap().unwrap();
+    assert!(remote.list("content/blob").await.unwrap().len() < original.len() + 8);
+    let reader = Odb::new(remote.clone())
+        .open_blob(&edited)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         reader.read_range(8191..128001).await.unwrap().concat(),
         data[8191..128001]

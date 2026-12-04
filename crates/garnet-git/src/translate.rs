@@ -71,6 +71,7 @@ impl Import<'_> {
         let tree = self.git.find_tree(id)?;
         let mut entries = Vec::new();
         let mut canonical = Vec::new();
+        let base_id = base.as_ref().map(|(_, n)| n.clone());
         let previous = base
             .map(|(g, n)| -> Result<_> {
                 Ok((
@@ -125,11 +126,23 @@ impl Import<'_> {
                             )
                         } else {
                             TreeValue::File {
-                                id: block_on(self.bridge.store.write_file(
-                                    &child,
-                                    &mut futures::io::Cursor::new(blob.data.as_slice()),
-                                ))
-                                .map_err(other)?,
+                                id: {
+                                    let mut input = futures::io::Cursor::new(blob.data.as_slice());
+                                    let base = old
+                                        .and_then(|(_, v)| match v {
+                                            TreeValue::File { id, .. } => {
+                                                garnet_repo::blob_reference(id)
+                                            }
+                                            _ => None,
+                                        })
+                                        .map(|(id, _)| id);
+                                    block_on(self.bridge.writer.write_sized_blob(
+                                        &mut input,
+                                        blob.data.len() as u64,
+                                        base.as_ref(),
+                                    ))
+                                    .map_err(other)?
+                                },
                                 executable: mode == 0o100755,
                                 copy_id: CopyId::placeholder(),
                             }
@@ -161,14 +174,15 @@ impl Import<'_> {
         if entries.windows(2).any(|e| e[0].0 == e[1].0) {
             return Err(other("duplicate tree entry"));
         }
-        let result = block_on(
-            self.bridge
-                .store
-                .write_tree(path, backend::Tree::from_sorted_entries(entries)),
-        )
-        .map_err(other)?
-        .id()
-        .clone();
+        let tree = backend::Tree::from_sorted_entries(entries);
+        let result = if let Some(base) = base_id {
+            block_on(self.bridge.writer.write_tree_from_base(&tree, &base)).map_err(other)?
+        } else {
+            block_on(self.bridge.store.write_tree(path, tree))
+                .map_err(other)?
+                .id()
+                .clone()
+        };
         self.trees.insert(id, result.clone());
         self.stats.trees += 1;
         Ok(result)

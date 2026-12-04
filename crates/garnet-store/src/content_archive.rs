@@ -14,6 +14,36 @@ pub struct TreeEntry {
     pub size: Option<u64>,
 }
 
+impl TreeEntry {
+    fn value_bytes(&self) -> Vec<u8> {
+        let mut value = Vec::with_capacity(44);
+        value.extend(self.mode.to_le_bytes());
+        value.extend(self.oid);
+        if let Some(n) = self.size {
+            value.extend(n.to_le_bytes());
+        }
+        value
+    }
+    pub(crate) fn into_row(self) -> garnet_repo::records::DirectoryRow {
+        let value = self.value_bytes();
+        garnet_repo::records::DirectoryRow {
+            name: self.name,
+            value,
+        }
+    }
+    pub(crate) fn from_row(row: garnet_repo::records::DirectoryRow) -> Result<Self, FormatError> {
+        if !matches!(row.value.len(), 36 | 44) {
+            return Err(FormatError::Stored("invalid directory value".into()));
+        }
+        Ok(Self {
+            name: row.name,
+            mode: u32::from_le_bytes(row.value[..4].try_into().unwrap()),
+            oid: row.value[4..36].try_into().unwrap(),
+            size: row.value[36..].try_into().ok().map(u64::from_le_bytes),
+        })
+    }
+}
+
 #[derive(Archive, Serialize, Deserialize)]
 pub struct TreeRecord {
     pub entries: Vec<TreeEntry>,
@@ -45,19 +75,12 @@ impl MappedTree {
 impl TreeRecord {
     /// Hash the logical entries, independently of archive offsets or Git's tree format.
     pub fn id(&self) -> Oid {
-        use sha2::{Digest as _, Sha256};
-        let mut hash = Sha256::new();
-        hash.update(b"garnet:tree\0\x01");
+        use garnet_repo::records::{DirectoryHasher, DirectoryIndex};
+        let mut hash = DirectoryHasher::new(DirectoryIndex::Content);
         for entry in &self.entries {
-            hash.update((entry.name.len() as u64).to_le_bytes());
-            hash.update(&entry.name);
-            hash.update(entry.mode.to_le_bytes());
-            hash.update(entry.oid);
-            if let Some(size) = entry.size {
-                hash.update(size.to_le_bytes());
-            }
+            hash.update(&entry.name, &entry.value_bytes());
         }
-        hash.finalize().into()
+        hash.finish()
     }
     pub fn from_entries(mut entries: Vec<TreeEntry>) -> Self {
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -65,6 +88,30 @@ impl TreeRecord {
             entries,
             original: None,
         }
+    }
+    pub(crate) fn into_rows(
+        self,
+    ) -> Result<impl Iterator<Item = garnet_repo::records::DirectoryRow>, FormatError> {
+        if self.original.is_some() {
+            return Err(FormatError::Tree("noncanonical tree bytes".into()));
+        }
+        Ok(self.entries.into_iter().map(TreeEntry::into_row))
+    }
+
+    pub(crate) fn into_jj(self) -> Result<jj_lib::backend::Tree, FormatError> {
+        use jj_lib::repo_path::RepoPathComponentBuf;
+        let entries = self
+            .entries
+            .into_iter()
+            .map(|e| {
+                let name = String::from_utf8(e.name)
+                    .ok()
+                    .and_then(|n| RepoPathComponentBuf::new(n).ok())
+                    .ok_or_else(|| FormatError::Tree("unrepresentable tree entry name".into()))?;
+                Ok((name, entry_value(e.mode, e.oid, e.size)?))
+            })
+            .collect::<Result<Vec<_>, FormatError>>()?;
+        Ok(jj_lib::backend::Tree::from_sorted_entries(entries))
     }
     pub fn empty() -> Self {
         Self {
@@ -173,53 +220,88 @@ impl ArchivedTreeEntry {
         ),
         FormatError,
     > {
-        use crate::gitfmt::{MODE_SUBMODULE, MODE_SYMLINK, make_file_id};
-        use jj_lib::backend::{CommitId, CopyId, SymlinkId, TreeId, TreeValue};
         use jj_lib::repo_path::RepoPathComponentBuf;
 
         let name = std::str::from_utf8(&self.name)
             .ok()
             .and_then(|name| RepoPathComponentBuf::new(name.to_owned()).ok())
             .ok_or_else(|| FormatError::Tree("unrepresentable tree entry name".into()))?;
-        let entry = GitTreeEntry {
-            mode: self.mode.to_native(),
-            name: Vec::new(),
-            oid: self.oid,
-        };
-        let value = if entry.is_tree() {
-            TreeValue::Tree(TreeId::from_bytes(&entry.oid))
-        } else if entry.mode == MODE_SYMLINK {
-            TreeValue::Symlink(SymlinkId::from_bytes(&entry.oid))
-        } else if entry.mode == crate::gitfmt::MODE_SHA1_SUBMODULE {
-            TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid[..20]))
-        } else if entry.mode == MODE_SUBMODULE {
-            TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid))
-        } else if entry.is_regular_file() {
-            TreeValue::File {
-                id: make_file_id(
-                    &entry.oid,
-                    self.size
-                        .as_ref()
-                        .ok_or_else(|| FormatError::Stored("missing file size".into()))?
-                        .to_native(),
-                ),
-                executable: entry.mode & 0o111 != 0,
-                copy_id: CopyId::placeholder(),
-            }
-        } else {
-            return Err(FormatError::Tree(format!("unknown mode {:o}", entry.mode)));
-        };
-        Ok((name, value))
+        Ok((
+            name,
+            entry_value(
+                self.mode.to_native(),
+                self.oid,
+                self.size.as_ref().map(|n| n.to_native()),
+            )?,
+        ))
     }
 }
 
-#[derive(Archive, Serialize, Deserialize)]
-pub struct BlobManifest {
-    pub length: u64,
-    pub shard_size: u32,
-    pub chunks: Vec<Oid>,
+fn entry_value(
+    mode: u32,
+    oid: Oid,
+    size: Option<u64>,
+) -> Result<jj_lib::backend::TreeValue, FormatError> {
+    use crate::gitfmt::{MODE_SUBMODULE, MODE_SYMLINK, make_file_id};
+    use jj_lib::backend::{CommitId, CopyId, SymlinkId, TreeId, TreeValue};
+    let entry = GitTreeEntry {
+        mode,
+        name: Vec::new(),
+        oid,
+    };
+    let value = if entry.is_tree() {
+        TreeValue::Tree(TreeId::from_bytes(&entry.oid))
+    } else if entry.mode == MODE_SYMLINK {
+        TreeValue::Symlink(SymlinkId::from_bytes(&entry.oid))
+    } else if entry.mode == crate::gitfmt::MODE_SHA1_SUBMODULE {
+        TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid[..20]))
+    } else if entry.mode == MODE_SUBMODULE {
+        TreeValue::GitSubmodule(CommitId::from_bytes(&entry.oid))
+    } else if entry.is_regular_file() {
+        TreeValue::File {
+            id: make_file_id(
+                &entry.oid,
+                size.ok_or_else(|| FormatError::Stored("missing file size".into()))?,
+            ),
+            executable: entry.mode & 0o111 != 0,
+            copy_id: CopyId::placeholder(),
+        }
+    } else {
+        return Err(FormatError::Tree(format!("unknown mode {:o}", entry.mode)));
+    };
+    Ok(value)
 }
-record!(BlobManifest, ArchivedBlobManifest, b"GNBL");
+
+/// Walk a resolved snapshot by filename, without asking jj to materialize the
+/// complete listing of each ancestor directory.
+pub async fn lookup_path(
+    objects: &dyn garnet_repo::records::NativeObjects,
+    root: &jj_lib::backend::TreeId,
+    path: &jj_lib::repo_path::RepoPath,
+) -> std::io::Result<Option<jj_lib::backend::TreeValue>> {
+    use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
+    use jj_lib::{backend::TreeValue, object_id::ObjectId as _};
+    let mut value = TreeValue::Tree(root.clone());
+    for name in path.components() {
+        let TreeValue::Tree(id) = value else {
+            return Ok(None);
+        };
+        let id = crate::gitfmt::oid_from_slice(id.as_bytes()).map_err(std::io::Error::other)?;
+        let mut found = objects
+            .read_directory(
+                DirectoryIndex::Content,
+                id,
+                DirectoryQuery::Name(name.as_internal_str().as_bytes().into()),
+            )
+            .await?;
+        let Some(row) = found.pop() else {
+            return Ok(None);
+        };
+        let entry = TreeEntry::from_row(row).map_err(std::io::Error::other)?;
+        value = entry_value(entry.mode, entry.oid, entry.size).map_err(std::io::Error::other)?;
+    }
+    Ok(Some(value))
+}
 
 #[derive(Archive, Serialize, Deserialize)]
 pub struct PackedRecord {

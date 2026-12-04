@@ -2,8 +2,50 @@
 use super::Connection;
 use async_trait::async_trait;
 use garnet_repo::native::{HistoryId, MetaId, Metadata};
-use garnet_repo::records::{CommitAliases, RecordId};
+use garnet_repo::records::{CommitAliases, DirectoryIndex, DirectoryQuery, DirectoryRow, RecordId};
 use std::io;
+
+#[async_trait]
+impl garnet_repo::BaseObjectWriter for Connection {
+    async fn write_tree_from_base(
+        &self,
+        tree: &jj_lib::backend::Tree,
+        base: &jj_lib::backend::TreeId,
+    ) -> io::Result<jj_lib::backend::TreeId> {
+        let tree = crate::wire::WireTree::from(tree);
+        let base = crate::wire::Id::of(base);
+        Ok(self
+            .call(move |rpc, ctx| async move { rpc.write_tree_from_base(ctx, tree, base).await })
+            .await
+            .map_err(io::Error::other)?
+            .tree())
+    }
+    async fn write_sized_blob(
+        &self,
+        input: &mut (dyn futures::AsyncRead + Send + Unpin),
+        size: u64,
+        base: Option<&garnet_repo::BlobId>,
+    ) -> io::Result<jj_lib::backend::FileId> {
+        use futures::AsyncReadExt as _;
+        let mut bytes = vec![];
+        input.read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 != size {
+            return Err(io::Error::other("blob length mismatch"));
+        }
+        let base = base.copied();
+        let data = serde_bytes::ByteBuf::from(bytes);
+        Ok(self
+            .call(move |rpc, ctx| async move {
+                match base {
+                    Some(base) => rpc.write_blob_from_base(ctx, base, data).await,
+                    None => rpc.write_file(ctx, String::new(), data).await,
+                }
+            })
+            .await
+            .map_err(io::Error::other)?
+            .file())
+    }
+}
 
 #[async_trait]
 impl CommitAliases for Connection {
@@ -45,13 +87,24 @@ impl Connection {
 }
 #[async_trait]
 impl garnet_repo::records::NativeObjects for Connection {
-    async fn read_history(&self, id: HistoryId) -> io::Result<Vec<u8>> {
-        self.call(move |rpc, ctx| async move { rpc.read_history(ctx, id).await })
+    async fn read_directory(
+        &self,
+        index: DirectoryIndex,
+        id: RecordId,
+        query: DirectoryQuery,
+    ) -> io::Result<Vec<DirectoryRow>> {
+        self.call(move |rpc, ctx| async move { rpc.read_directory(ctx, index, id, query).await })
             .await
             .map_err(io::Error::other)
     }
-    async fn write_history(&self, bytes: Vec<u8>) -> io::Result<HistoryId> {
-        self.call(move |rpc, ctx| async move { rpc.write_history(ctx, bytes).await })
+    async fn write_history(
+        &self,
+        rows: garnet_repo::records::DirectoryRows<'_>,
+        base: Option<HistoryId>,
+    ) -> io::Result<HistoryId> {
+        use futures::TryStreamExt as _;
+        let rows = rows.try_collect().await?;
+        self.call(move |rpc, ctx| async move { rpc.write_history(ctx, rows, base).await })
             .await
             .map_err(io::Error::other)
     }

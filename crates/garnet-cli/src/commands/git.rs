@@ -50,10 +50,11 @@ fn open_bridge(
     repo_path: &Path,
     store: Arc<jj_lib::store::Store>,
     aliases: Arc<dyn CommitAliases>,
+    writer: Arc<dyn garnet_repo::BaseObjectWriter>,
 ) -> Result<GitBridge, CommandError> {
     let path = repo_path.join("garnet_git");
     std::fs::create_dir_all(&path).map_err(user_error)?;
-    Ok(GitBridge::from_repository(&path, store, aliases))
+    Ok(GitBridge::from_repository(&path, store, aliases, writer))
 }
 
 fn describe_fetch(ui: &Ui, stats: &sync::FetchStats) -> Result<(), CommandError> {
@@ -86,6 +87,7 @@ pub async fn cmd_git(
             .import_store(command.settings())
             .map_err(user_error)?,
         repository.aliases(),
+        repository.import_writer(),
     )?;
     match args {
         GitCommand::Fetch(args) => {

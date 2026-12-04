@@ -126,7 +126,7 @@ impl Sources {
             #[cfg(test)]
             Self::Single(loader, _) => {
                 let loader = loader.clone();
-                local_query(move || async move { garnet_repo::file_edit::save(&loader, workspace, edit).await.map_err(|e| bad_request(e.to_string()).into()) }).await
+                local_query(move || async move { garnet_repo::file_edit::save(&loader, workspace, edit, None).await.map_err(|e| bad_request(e.to_string()).into()) }).await
             }
         }
     }

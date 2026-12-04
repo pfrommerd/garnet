@@ -286,32 +286,35 @@ impl StoredTree {
 
     /// Converts a jj tree into its stored form.
     pub fn from_jj(tree: &Tree) -> Result<Self, FormatError> {
-        let mut entries = Vec::new();
-        for entry in tree.entries() {
-            let name = entry.name().as_internal_str().as_bytes().to_vec();
-            let (mode, oid, size) = match entry.value() {
-                TreeValue::File { id, executable, .. } => {
-                    let (oid, size) = split_file_id(id)?;
-                    (
-                        if *executable { MODE_EXEC } else { MODE_FILE },
-                        oid,
-                        Some(size),
-                    )
-                }
-                TreeValue::Symlink(id) => (MODE_SYMLINK, oid_from_slice(id.as_bytes())?, None),
-                TreeValue::Tree(id) => (MODE_TREE, oid_from_slice(id.as_bytes())?, None),
-                TreeValue::GitSubmodule(id) if id.as_bytes().len() == 20 => {
-                    let mut oid = [0; 32];
-                    oid[..20].copy_from_slice(id.as_bytes());
-                    (MODE_SHA1_SUBMODULE, oid, None)
-                }
-                TreeValue::GitSubmodule(id) => {
-                    (MODE_SUBMODULE, oid_from_slice(id.as_bytes())?, None)
-                }
-            };
-            entries.push((GitTreeEntry { mode, name, oid }, size));
-        }
-        Ok(Self::from_entries(entries))
+        Ok(Self::from_entries(
+            tree.entries()
+                .map(Self::jj_entry)
+                .collect::<Result<_, _>>()?,
+        ))
+    }
+    pub(crate) fn jj_entry(
+        entry: jj_lib::backend::TreeEntry<'_>,
+    ) -> Result<(GitTreeEntry, Option<u64>), FormatError> {
+        let name = entry.name().as_internal_str().as_bytes().to_vec();
+        let (mode, oid, size) = match entry.value() {
+            TreeValue::File { id, executable, .. } => {
+                let (oid, size) = split_file_id(id)?;
+                (
+                    if *executable { MODE_EXEC } else { MODE_FILE },
+                    oid,
+                    Some(size),
+                )
+            }
+            TreeValue::Symlink(id) => (MODE_SYMLINK, oid_from_slice(id.as_bytes())?, None),
+            TreeValue::Tree(id) => (MODE_TREE, oid_from_slice(id.as_bytes())?, None),
+            TreeValue::GitSubmodule(id) if id.as_bytes().len() == 20 => {
+                let mut oid = [0; 32];
+                oid[..20].copy_from_slice(id.as_bytes());
+                (MODE_SHA1_SUBMODULE, oid, None)
+            }
+            TreeValue::GitSubmodule(id) => (MODE_SUBMODULE, oid_from_slice(id.as_bytes())?, None),
+        };
+        Ok((GitTreeEntry { mode, name, oid }, size))
     }
 
     /// Converts the stored form into a jj tree.

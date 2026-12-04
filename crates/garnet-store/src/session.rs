@@ -41,6 +41,9 @@ impl CommandRepository for SelectedRepository {
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
         self.inner.import_store(settings)
     }
+    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
+        self.inner.import_writer()
+    }
     fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
         self.inner.aliases()
     }
@@ -117,6 +120,7 @@ impl CommandRepository for Direct {
             &self.loader(&self.settings, workspace.into())?,
             workspace,
             edit,
+            Some(self.repo.as_ref()),
         )
         .await
     }
@@ -136,6 +140,9 @@ impl CommandRepository for Direct {
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
         Ok(self.root_loader(settings)?.store().clone())
+    }
+    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
+        self.repo.clone()
     }
     fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
         self.repo.commit_aliases()

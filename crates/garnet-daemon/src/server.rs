@@ -1,5 +1,6 @@
 //! The daemon's implementation of the `garnet-api` service.
 
+use garnet_repo::BaseObjectWriter as _;
 use garnet_repo::native::{HistoryId, MetaId, Metadata};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,7 +20,7 @@ use garnet_api::wire::TreeState;
 use garnet_api::wire::WireCommit;
 use garnet_api::wire::WireTree;
 use garnet_api::wire::WorkingCopyState;
-use garnet_repo::records::RecordId;
+use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow, RecordId};
 use jj_lib::backend;
 use jj_lib::backend::Backend;
 use jj_lib::object_id::HexPrefix;
@@ -235,8 +236,11 @@ impl Daemon for Session {
         workspace: garnet_repo::WorkspaceId,
         edit: garnet_repo::file_edit::FileEdit,
     ) -> ApiResult<garnet_repo::file_edit::Saved> {
+        let writer = self.shared.workspaces.repository.clone();
         self.mutate_workspace(workspace, move |loader| async move {
-            let saved = garnet_repo::file_edit::save(&loader, workspace, edit).await?;
+            let saved =
+                garnet_repo::file_edit::save(&loader, workspace, edit, Some(writer.as_ref()))
+                    .await?;
             let checkout = saved.checkout.clone();
             let operation = saved.operation.clone();
             Ok((saved, checkout, operation))
@@ -374,9 +378,36 @@ impl Daemon for Session {
 
     async fn write_file(self, _: Context, path: String, contents: ByteBuf) -> ApiResult<Id> {
         let _gate = self.repository_guard().await?;
-        let path = wire::path_from_wire(&path)?;
-        let mut reader = Cursor::new(contents.into_vec());
-        let id = self.backend().write_file(&path, &mut reader).await?;
+        wire::path_from_wire(&path)?;
+        let size = contents.len() as u64;
+        let id = self
+            .shared
+            .workspaces
+            .repository
+            .write_sized_blob(&mut Cursor::new(contents.into_vec()), size, None)
+            .await
+            .map_err(ApiError::other)?;
+        Ok(Id::of(&id))
+    }
+
+    async fn write_blob_from_base(
+        self,
+        _: Context,
+        base: garnet_repo::BlobId,
+        contents: ByteBuf,
+    ) -> ApiResult<Id> {
+        let _gate = self.repository_guard().await?;
+        let id = self
+            .shared
+            .workspaces
+            .repository
+            .write_sized_blob(
+                &mut Cursor::new(contents.as_ref()),
+                contents.len() as u64,
+                Some(&base),
+            )
+            .await
+            .map_err(ApiError::other)?;
         Ok(Id::of(&id))
     }
 
@@ -404,6 +435,20 @@ impl Daemon for Session {
         let tree = backend::Tree::try_from(tree)?;
         let id = self.backend().write_tree(&path, &tree).await?;
         Ok(Id::of(&id))
+    }
+
+    async fn write_tree_from_base(self, _: Context, tree: WireTree, base: Id) -> ApiResult<Id> {
+        let _gate = self.repository_guard().await?;
+        let tree = backend::Tree::try_from(tree)?;
+        Ok(Id::of(
+            &self
+                .shared
+                .workspaces
+                .repository
+                .write_tree_from_base(&tree, &base.tree())
+                .await
+                .map_err(ApiError::other)?,
+        ))
     }
 
     async fn read_commit(self, _: Context, id: Id) -> ApiResult<WireCommit> {
@@ -640,16 +685,30 @@ impl Daemon for Session {
         self.mount.abandon(&self.shared, target).await
     }
 
-    async fn read_history(self, _: Context, id: HistoryId) -> ApiResult<Vec<u8>> {
+    async fn read_directory(
+        self,
+        _: Context,
+        index: DirectoryIndex,
+        id: RecordId,
+        query: DirectoryQuery,
+    ) -> ApiResult<Vec<DirectoryRow>> {
         self.records()
-            .read_history(id)
+            .read_directory(index, id, query)
             .await
             .map_err(ApiError::other)
     }
-    async fn write_history(self, _: Context, bytes: Vec<u8>) -> ApiResult<HistoryId> {
+    async fn write_history(
+        self,
+        _: Context,
+        rows: Vec<DirectoryRow>,
+        base: Option<HistoryId>,
+    ) -> ApiResult<HistoryId> {
         let _gate = self.repository_guard().await?;
         self.records()
-            .write_history(bytes)
+            .write_history(
+                Box::pin(futures::stream::iter(rows.into_iter().map(Ok))),
+                base,
+            )
             .await
             .map_err(ApiError::other)
     }

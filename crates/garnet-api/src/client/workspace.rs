@@ -212,6 +212,9 @@ impl CommandRepository for Loader {
     fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
         self.conn.clone()
     }
+    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
+        self.conn.clone()
+    }
     async fn list(&self) -> Result<Vec<WorkspaceInfo>> {
         Ok(self
             .conn

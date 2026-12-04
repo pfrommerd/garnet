@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bench]]
+name = "chunk_edits"
+path = "../../benchmarks/chunking/edits.rs"
+
 [dependencies]
 garnet-search.workspace = true
 gix-hash = { version = "0.29", features = ["sha1", "sha256"] }
@@ -12,8 +16,9 @@ pollster.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 bincode = "1.3"
+blake3.workspace = true
 futures.workspace = true
-# Boundary selection is part of the native blob identity.
+# Pin boundary selection for stable chunk reuse across writers.
 fastcdc = { version = "=3.2.1", features = ["futures"] }
 memmap2.workspace = true
 garnet-repo.workspace = true

@@ -4,17 +4,28 @@ use std::{io, ops::Range, sync::Arc};
 use async_trait::async_trait;
 use bytes::Bytes;
 
-/// SHA-256 object ID of a blob, independent of any checkout or path.
+/// BLAKE3 object ID of a blob, independent of any checkout or path.
 pub type BlobId = [u8; 32];
 
 #[async_trait]
-pub trait RawBackend: crate::records::NativeObjects {
-    /// Write an edited file, reusing chunks known to exist in its committed base.
-    async fn write_blob_from_base(
+pub trait BaseObjectWriter: Send + Sync {
+    /// Publish a logical directory with optional storage reuse from its parent version.
+    async fn write_tree_from_base(
+        &self,
+        tree: &jj_lib::backend::Tree,
+        base: &jj_lib::backend::TreeId,
+    ) -> io::Result<jj_lib::backend::TreeId>;
+    /// Choose CDC once from the full length; reuse chunks from the base if supplied.
+    async fn write_sized_blob(
         &self,
         input: &mut (dyn futures::AsyncRead + Send + Unpin),
-        base: &BlobId,
+        size: u64,
+        base: Option<&BlobId>,
     ) -> io::Result<jj_lib::backend::FileId>;
+}
+
+#[async_trait]
+pub trait RawBackend: crate::records::NativeObjects + BaseObjectWriter {
     async fn open_blob(&self, id: &BlobId) -> io::Result<Arc<dyn RawBlob>>;
 }
 

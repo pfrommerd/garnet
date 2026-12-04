@@ -96,6 +96,7 @@ async fn create_rename_and_delete_in_the_listed_revision() {
             content: "nested".into(),
             ..Default::default()
         },
+        None,
     )
     .await
     .unwrap();

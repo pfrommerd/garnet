@@ -27,6 +27,8 @@ use crate::mmap_store::{MapObjectError, MappableObjectStore, MappingCache, MmapS
 
 #[derive(Debug, Error)]
 pub enum RemoteError {
+    #[error("Unsupported Garnet store format; expected a BLAKE3 store or an empty store")]
+    UnsupportedFormat,
     #[error("Invalid store URL '{url}'")]
     InvalidUrl {
         url: String,
@@ -104,6 +106,39 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// An unmarked, nonempty store must not acquire new-format objects: the
+    /// previous SHA-256 IDs have the same width as native BLAKE3 IDs.
+    pub(crate) async fn ensure_repository_format(&self) -> RemoteResult<()> {
+        const KEY: &str = "garnet-format";
+        const FORMAT: &[u8] = b"garnet-blake3-v1\n";
+        let check = |marker: Option<Bytes>| match marker.as_deref() {
+            Some(FORMAT) => Ok(()),
+            _ => Err(RemoteError::UnsupportedFormat),
+        };
+        if let Some(marker) = self.get(KEY).await? {
+            return check(Some(marker));
+        }
+        let store = self.store.clone();
+        let prefix = self.prefix.clone();
+        let empty = on_runtime(async move {
+            store
+                .list(Some(&prefix))
+                .try_next()
+                .await
+                .map(|first| first.is_none())
+                .map_err(|source| RemoteError::Store {
+                    key: prefix.to_string(),
+                    source,
+                })
+        })
+        .await?;
+        if empty && self.put_if_absent(KEY, Bytes::from_static(FORMAT)).await? {
+            return Ok(());
+        }
+        // A concurrent initializer may have won between the GET and LIST/PUT.
+        check(self.get(KEY).await?)
+    }
+
     /// Opens the store named by `url`. Remotes are shared per URL within a
     /// process so that caches and connections are reused.
     ///

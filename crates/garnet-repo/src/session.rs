@@ -51,6 +51,7 @@ pub trait CommandRepository: Send + Sync {
     ) -> Result<crate::index::IndexStats>;
     fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader>;
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>>;
+    fn import_writer(&self) -> Arc<dyn crate::BaseObjectWriter>;
     fn aliases(&self) -> Arc<dyn CommitAliases>;
     async fn list(&self) -> Result<Vec<WorkspaceInfo>>;
     async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo>;

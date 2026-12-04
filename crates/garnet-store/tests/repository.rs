@@ -11,6 +11,35 @@ use garnet_store::workspace_archive::StoredWorkspaceInfo;
 use jj_lib::op_store::OperationId;
 use object_store::ObjectStoreExt as _;
 
+#[test]
+fn store_format_is_required_before_reading_existing_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let url = url::Url::from_directory_path(dir.path()).unwrap();
+    let open = || ObjectStoreRepository::from_url(url.as_str(), state.path());
+    let marker = dir.path().join("garnet-format");
+    let legacy = dir.path().join("content/blob/00/old");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, b"legacy record").unwrap();
+    assert!(
+        open()
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported Garnet store format")
+    );
+    assert!(!marker.exists());
+    std::fs::remove_file(legacy).unwrap();
+    open().unwrap();
+    open().unwrap();
+    std::fs::write(marker, b"unknown").unwrap();
+    assert!(
+        open()
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported Garnet store format")
+    );
+}
+
 #[tokio::test]
 async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     let tmp = tempfile::tempdir().unwrap();

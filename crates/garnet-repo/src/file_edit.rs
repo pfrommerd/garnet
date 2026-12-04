@@ -48,6 +48,7 @@ pub async fn save(
     loader: &RepoLoader,
     workspace: crate::WorkspaceId,
     edit: FileEdit,
+    writer: Option<&dyn crate::BaseObjectWriter>,
 ) -> Result<Saved> {
     if edit.content.len() > 256 * 1024
         || (edit.delete && edit.create)
@@ -149,9 +150,28 @@ pub async fn save(
         old.as_resolved().unwrap().clone()
     } else {
         Some(TreeValue::File {
-            id: store
-                .write_file(destination.as_ref().unwrap_or(&path), &mut edit.content.as_bytes())
-                .await?,
+            id: if let Some(writer) = writer {
+                let base = match old.as_resolved() {
+                    Some(Some(TreeValue::File { id, .. })) => {
+                        crate::blob_reference(id).map(|(id, _)| id)
+                    }
+                    _ => None,
+                };
+                writer
+                    .write_sized_blob(
+                        &mut edit.content.as_bytes(),
+                        edit.content.len() as u64,
+                        base.as_ref(),
+                    )
+                    .await?
+            } else {
+                store
+                    .write_file(
+                        destination.as_ref().unwrap_or(&path),
+                        &mut edit.content.as_bytes(),
+                    )
+                    .await?
+            },
             executable: matches!(
                 old.as_resolved(),
                 Some(Some(TreeValue::File {

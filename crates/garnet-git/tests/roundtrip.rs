@@ -121,7 +121,8 @@ fn bridge_for(repo: &Arc<ReadonlyRepo>, dir: &Path) -> GitBridge {
         .store()
         .backend_impl::<S3Backend>()
         .expect("garnet backend");
-    GitBridge::from_repository(dir, repo.store().clone(), Arc::new(backend.clone()))
+    let backend=Arc::new(backend.clone());
+    GitBridge::from_repository(dir, repo.store().clone(), backend.clone(), backend)
 }
 
 /// Fetches from `url` and commits the result.

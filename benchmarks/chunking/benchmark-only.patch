@@ -1,0 +1,106 @@
+--- a/crates/garnet-store/src/odb/native_blob.rs
++++ b/crates/garnet-store/src/odb/native_blob.rs
+@@ -61,12 +61,17 @@
+         input: &mut (dyn AsyncRead + Send + Unpin),
+         base: Option<&Oid>,
+     ) -> OdbResult<(Oid, u64)> {
++        let param = |k: &str, d: usize| std::env::var(k).map_or(d, |s| s.parse().unwrap());
++        let raw = param("BENCH_RAW", RAW_LIMIT);
++        let tier = param("BENCH_TIER", RAW_LIMIT);
++        assert!(raw <= tier);
++        let avg = param("BENCH_AVG", 512);
+         let mut first = Vec::new();
+         (&mut *input)
+-            .take((RAW_LIMIT + 1) as u64)
++            .take((tier + 1) as u64)
+             .read_to_end(&mut first)
+             .await?;
+-        if first.len() <= RAW_LIMIT {
++        if first.len() <= raw {
+             let id = gitfmt::hash_object("blob", &first);
+             let size = first.len() as u64;
+             self.write(Kind::Blob, &id, size, &first).await?;
+@@ -90,12 +95,47 @@
+         }
+         // Fill the lookahead independently of input read boundaries. A short
+         // underlying read must never become an artificial final CDC chunk.
+-        let mut cdc = AsyncStreamCDC::new(first.as_slice().chain(input), 16384, 32768, MAX as u32);
+-        let chunks = cdc
+-            .as_stream()
+-            .map_ok(|chunk| Bytes::from(chunk.data))
+-            .map_err(|err| OdbError::Archive(std::io::Error::other(err)))
+-            .boxed();
++        let small = first.len() <= tier;
++        let target = if small { avg } else { 32768 } as u32;
++        let mut cdc = AsyncStreamCDC::new(
++            first.as_slice().chain(input),
++            target / 2,
++            target.max(256),
++            (target * 2).max(1024),
++        );
++        let chunks = if small && std::env::var_os("BENCH_BUZ").is_some() {
++            let bytes = Bytes::copy_from_slice(&first);
++            let mut out = vec![];
++            let mut start = 0;
++            // Deterministic SplitMix64 table; 32-byte rolling window.
++            let table: [u64; 256] = std::array::from_fn(|i| {
++                let mut x = (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
++                x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
++                x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
++                x ^ (x >> 31)
++            });
++            let mut h = 0u64;
++            for (i, &b) in bytes.iter().enumerate() {
++                h = h.rotate_left(1) ^ table[b as usize];
++                if i >= 32 {
++                    h ^= table[bytes[i - 32] as usize].rotate_left(32);
++                }
++                let len = i + 1 - start;
++                if len >= avg * 2
++                    || (len >= avg / 2 && h & (avg as u64 - 1) == 0)
++                    || i + 1 == bytes.len()
++                {
++                    out.push(Ok(Bytes::slice(&bytes, start..i + 1)));
++                    start = i + 1;
++                }
++            }
++            futures::stream::iter(out).boxed()
++        } else {
++            cdc.as_stream()
++                .map_ok(|chunk| Bytes::from(chunk.data))
++                .map_err(|err| OdbError::Archive(std::io::Error::other(err)))
++                .boxed()
++        };
+         let uploads = chunks
+             .map_ok(|chunk| {
+                 let id = digest(&chunk);
+--- a/crates/garnet-store/src/odb/rope.rs
++++ b/crates/garnet-store/src/odb/rope.rs
+@@ -5,6 +5,9 @@
+ 
+ pub(super) const ENCODING: u8 = 4;
+ const LEAF: usize = 64;
++fn bench_leaf() -> usize {
++    std::env::var("BENCH_LEAF").map_or(LEAF, |s| s.parse().unwrap())
++}
+ pub(super) type Chunk = (u64, Oid); // byte length, chunk ID
+ const MAGIC: &[u8] = b"GNRI\x01";
+ 
+@@ -247,7 +250,7 @@
+         // Keep repeated small edits from fragmenting the rope into tiny leaves.
+         if let (Node::Leaf(l), Node::Leaf(r)) =
+             (self.nodes[&a.id].as_ref(), self.nodes[&b.id].as_ref())
+-            && l.len() + r.len() <= LEAF
++            && l.len() + r.len() <= bench_leaf()
+         {
+             let merged = l.iter().chain(r).copied().collect();
+             return self.make(Node::Leaf(merged));
+@@ -274,7 +277,7 @@
+         if v.is_empty() {
+             return None;
+         }
+-        if v.len() <= LEAF {
++        if v.len() <= bench_leaf() {
+             return Some(self.make(Node::Leaf(v.to_vec())));
+         }
+         let (a, b) = v.split_at(v.len() / 2);

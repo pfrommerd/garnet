@@ -1,7 +1,7 @@
 //! The RPC service a mount daemon exposes.
 
 use garnet_repo::native::{HistoryId, MetaId, Metadata};
-use garnet_repo::records::RecordId;
+use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow, RecordId};
 use serde_bytes::ByteBuf;
 
 use crate::wire::ApiResult;
@@ -53,10 +53,12 @@ pub trait Daemon {
     // Commit backend.
     async fn read_file(path: String, id: Id) -> ApiResult<ByteBuf>;
     async fn write_file(path: String, contents: ByteBuf) -> ApiResult<Id>;
+    async fn write_blob_from_base(base: garnet_repo::BlobId, contents: ByteBuf) -> ApiResult<Id>;
     async fn read_symlink(path: String, id: Id) -> ApiResult<String>;
     async fn write_symlink(path: String, target: String) -> ApiResult<Id>;
     async fn read_tree(path: String, id: Id) -> ApiResult<WireTree>;
     async fn write_tree(path: String, tree: WireTree) -> ApiResult<Id>;
+    async fn write_tree_from_base(tree: WireTree, base: Id) -> ApiResult<Id>;
     async fn read_commit(id: Id) -> ApiResult<WireCommit>;
     /// Returns the bytes a signature for `commit` must cover. Signing keys
     /// stay with the client: it signs these bytes and passes the result to
@@ -101,8 +103,15 @@ pub trait Daemon {
     async fn create_workspace(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
     async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
 
-    async fn read_history(id: HistoryId) -> ApiResult<Vec<u8>>;
-    async fn write_history(bytes: Vec<u8>) -> ApiResult<HistoryId>;
+    async fn read_directory(
+        index: DirectoryIndex,
+        id: RecordId,
+        query: DirectoryQuery,
+    ) -> ApiResult<Vec<DirectoryRow>>;
+    async fn write_history(
+        rows: Vec<DirectoryRow>,
+        base: Option<HistoryId>,
+    ) -> ApiResult<HistoryId>;
     async fn read_meta(id: MetaId) -> ApiResult<Metadata>;
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
     async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;

@@ -33,7 +33,17 @@ pub(super) async fn run(
     let commit = ws.resolve_single_rev(ui, &args.revision).await?;
     let path = ws.parse_file_path(&args.path)?;
     let changed = if let Some((parent, name)) = path.split() {
-        let value = commit.tree().path_value(&path).await?;
+        let objects = command.workspace_loader()?.repository().aliases();
+        let tree = commit.tree();
+        let value = if let Some(root) = tree.tree_ids().as_resolved() {
+            jj_lib::merge::Merge::resolved(
+                garnet_store::content_archive::lookup_path(objects.as_ref(), root, &path)
+                    .await
+                    .map_err(user_error)?,
+            )
+        } else {
+            tree.path_value(&path).await?
+        };
         if value.is_absent() {
             return Err(user_error(format!("No such path: {}", args.path)));
         }
@@ -43,7 +53,7 @@ pub(super) async fn run(
             garnet_repo::history::Origin::Path
         };
         garnet_repo::history::last_changes(
-            Some(command.workspace_loader()?.repository().aliases().as_ref()),
+            Some(objects.as_ref()),
             &commit,
             parent,
             &[(name.as_internal_str(), &value)],

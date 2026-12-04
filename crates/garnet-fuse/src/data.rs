@@ -346,7 +346,7 @@ pub(crate) struct Frozen<'a> {
     file: File,
     /// The file's change count when it was frozen.
     pub writes: u64,
-    size: u64,
+    pub(crate) size: u64,
     offset: u64,
 }
 

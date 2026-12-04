@@ -16,7 +16,7 @@ a git remote for archival and restoration.
 | Topic | Decision |
 |---|---|
 | Storage abstraction | `object_store` crate (`Arc<dyn ObjectStore>`); S3 in production, tempdir or in-memory in tests |
-| Object ids | Native SHA-256 commit and tree IDs; external commit IDs are aliases |
+| Object ids | Native 32-byte BLAKE3 IDs; external commit IDs are aliases. A fresh store is required for the BLAKE3 format. |
 | Operation log | Shared immutable operation graph with one head set per Garnet workspace ID |
 | Sharing between workspaces | Workspace-ID mappings exposed as jj remote bookmarks, with explicit fetch and push |
 | Same workspace on several clients | Each mount subscribes to changes in that workspace’s heads; no periodic head listings |
@@ -97,8 +97,22 @@ a git remote for archival and restoration.
   headers and required native signature. In v2 each ordered root term is a
   (content-tree ID, history-tree reference) pair. Garnet signatures cover the unsigned native record;
   imported Git signatures are separate, opaque metadata.
-- A history directory is a versioned, name-sorted immutable record transported by
-  the existing blob backend. Each entry stores two origins: the commit that changed
+- Content directories and history directories are name-sorted trees of immutable
+  `GND2` pages under `content/tree/` and `content/history/`, respectively. The
+  root is an ordinary page. Branches route by first filename and carry subtree
+  entry counts for pagination. In a single pass over sorted rows, the writer
+  keeps one unfinished page per level. Completed pages feed their links up to
+  the next level. Cuts use a rolling hash over eight level-specific filename
+  tokens (child first names above the leaves), subject to entry-count and byte bounds;
+  changing only a value cannot move a boundary. Leaves interleave literal rows
+  with `(old leaf ID, start ordinal, count)` extents. A leaf is written in full
+  when a patch would not save bytes or would exceed eight patch hops. Page
+  IDs hash length-framed resolved names and values in separate content and
+  history domains, followed by the final row count. No count is needed up front.
+  Patching and checkpointing preserve identity. The format requires a fresh import.
+  Callers can look up a name or request an ordinal range. jj's full-tree API
+  still assembles the whole logical listing when requested.
+- Each history entry stores two origins: the commit that changed
   this path (web), and the commit that changed its contents (FUSE mtime). Changing
   executable mode or moving unchanged bytes preserves the latter. Writers match
   unique removals and additions per parent, including whole directory moves;
@@ -115,25 +129,35 @@ a git remote for archival and restoration.
   [--content] [-r REV] PATH`, web directory attribution, and clean FUSE inode
   mtimes all use the same repository query.
 - Tree IDs hash sorted entries including modes, native references and file sizes.
-  Raw files retain SHA-256 Git blob IDs. Larger files are identified by the
-  SHA-256 of a versioned manifest of cumulative end offsets and chunk hashes.
-- Trees, legacy fixed-shard manifests, pack indexes, operations, views and head records use
-  versioned rkyv archives. Tree entries carry file
-  sizes (no fetch for `stat`). Small blobs are raw and may be packed by bulk
-  imports. The streaming blob writer uses FastCDC v2020 (16/32/64 KiB
-  minimum/target/maximum) above 65,520 bytes. New manifests use balanced
-  trees with subtree byte lengths and up to 64 chunk references per leaf.
-  Range reads descend only into overlapping subtrees. Fixed-shard and flat
-  CDC manifests remain readable; tree shape does not affect blob identity.
-- Content objects, packs, shards and pack index runs are capped at 4 MiB by
-  default. `GARNET_OBJECT_CAP_BYTES` (64 KiB–128 MiB) changes the physical
-  storage cap, not the native file identity or CDC boundaries.
-- Snapshotting scans the modified stream once and inspects the base index.
-  After comparing chunk sequences, a contiguous edit reuses the common prefix
-  and suffix subtrees: O(log n + k) index work for k replacement chunks. The
-  first edit from a flat index builds the tree in full. Chunk IDs present in
-  the base manifest need neither a remote existence check nor an upload. Git projection
-  derives Git blob IDs from the bytes at the interoperability boundary.
+  Every blob ID is BLAKE3 of `Garnet:resolved-blob:1\0` followed by its
+  resolved bytes, independent of CDC boundaries, edit history, or storage cap.
+- Trees, pack indexes, operations, views and head records use versioned rkyv
+  archives. Tree entries carry file sizes (no fetch for `stat`). Every blob in
+  `content/blob/` uses the same checked `GNCB` rkyv archive: a literal byte
+  pool interleaved with up to 64 references to byte ranges in other blobs.
+  A leaf can consist entirely of literals. Index nodes use whole-child ranges
+  and no literals. Previous blob formats are not readable.
+- FastCDC v2020 selects a leaf target **once per file**: 4 KiB through 64 KiB
+  inclusive, 32 KiB above that and below 8 MiB, 1 MiB from 8 MiB to below
+  256 MiB, and 4 MiB from 256 MiB up. The minimum is half the target capped
+  at 1 MiB; the maximum is twice the target. Sized inputs stream directly;
+  lengthless readers spool at most the first 256 MiB to select the same tier.
+  Index groups cut on child content IDs at
+  fanouts 16–64. The writer hashes resolved bytes incrementally at each active
+  level. Readers fetch only overlapping descendants and can return literal
+  slices directly from the mapped archive.
+- A literal FastCDC leaf is one stored object, even for an 8 MiB payload plus
+  its archive headers. Metadata packs target 4 MiB independently of blob writes.
+- When a base is available, reuse exact leaf IDs. For changed leaves, index
+  aligned 16-byte seeds in up to two nearby parent leaves and scan the new
+  bytes for exact copy runs in any order. Compare the multi-region patch,
+  prefix/suffix patch, and literal encoding by serialized size. Store
+  literals instead if the larger of removed/inserted bytes exceeds 25% of the
+  larger input, if patch depth would exceed eight, or if a patch is no smaller
+  on the wire. Index references propagate the maximum depth without adding to
+  it. Readers check child length, height, depth, and slice bounds. Git import,
+  FUSE snapshots, and edits to existing files in the web editor pass the base
+  file ID. Git object IDs are derived separately at the interoperability boundary.
 
 ### Object lookup
 
@@ -320,7 +344,7 @@ of standalone copies are not implemented.
 
 - [x] Store URL handling (`s3://`, `file://`, `memory://`) via `object_store::parse_url_opts`; credentials from the environment
 - [x] Store factory registration, including injection of a prebuilt `Arc<dyn ObjectStore>` for tests
-- [x] Object serialisation with git SHA-256 hashing for commits, trees, files and symlinks
+- [x] Object serialisation with native BLAKE3 hashing for commits, trees, files and symlinks
 - [x] Native tree format carrying file sizes; round-trip to git tree bytes
 - [x] jj metadata conventions matching jj's git backend (change-id header, conflict trees, root commit, empty tree)
 - [x] `Backend` implementation over the loose tier
@@ -450,7 +474,7 @@ None. Unverified assumptions are tracked as tasks: io_uring FUSE in the sandbox
 - Operation log growth: each snapshot writes an operation, view, commit and trees.
 - Merge churn: two clients may both merge the same heads; converges once writes pause.
 - First mount downloads the commit-graph index (estimated 100-150 MB per million commits).
-- Large binaries edited in place are read back in full to compute the SHA-256.
+- Large binaries edited in place are read back in full to compute the BLAKE3 ID.
 - Gitoxide does not yet implement native network push; network pushes require Git on PATH.
 - Files over a git host's size limit will be rejected on push; LFS is out of scope.
 - No immediate cross-client consistency; that would need a coordinating service in front of the store. The store layout would not change if one were added.

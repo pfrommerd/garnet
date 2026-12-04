@@ -9,7 +9,6 @@ use jj_lib::{
     object_id::ObjectId as _,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::{fmt, io};
 
 type Oid = [u8; 32];
@@ -59,7 +58,7 @@ typed_id!(ContentTreeId, "tree");
 typed_id!(ContentBlobId, "blob");
 
 pub fn hash(domain: &[u8], bytes: &[u8]) -> Oid {
-    let mut h = Sha256::new();
+    let mut h = blake3::Hasher::new();
     h.update(domain);
     h.update(bytes);
     h.finalize().into()

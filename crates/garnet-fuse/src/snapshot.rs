@@ -151,15 +151,15 @@ async fn write(
                         .freeze()
                         .await
                         .map_err(|err| failed(format!("cannot read written contents: {err}")))?;
-                    let id = if let Some((base, _)) =
-                        id.as_ref().and_then(garnet_repo::blob_reference)
-                    {
-                        raw.write_blob_from_base(&mut contents, &base)
-                            .await
-                            .map_err(|err| failed(format!("cannot write edited file: {err}")))?
-                    } else {
-                        store.write_file(&path, &mut contents).await?
-                    };
+                    let base = id
+                        .as_ref()
+                        .and_then(garnet_repo::blob_reference)
+                        .map(|(id, _)| id);
+                    let size = contents.size;
+                    let id = raw
+                        .write_sized_blob(&mut contents, size, base.as_ref())
+                        .await
+                        .map_err(|err| failed(format!("cannot write file: {err}")))?;
                     (id, Some(contents.writes))
                 }
                 (None, Some(id)) => (id.clone(), None),

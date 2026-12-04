@@ -73,7 +73,9 @@ fn read_config(dir: &Path, file: &str) -> Result<String, BackendLoadError> {
 }
 
 fn open_remote(dir: &Path) -> Result<Arc<Remote>, BackendLoadError> {
-    Remote::open(&read_config(dir, URL_FILE)?).map_err(BackendLoadError::new)
+    let remote = Remote::open(&read_config(dir, URL_FILE)?).map_err(BackendLoadError::new)?;
+    pollster::block_on(remote.ensure_repository_format()).map_err(BackendLoadError::new)?;
+    Ok(remote)
 }
 
 /// Registers the Garnet stores on top of jj's default store factories.
@@ -243,6 +245,7 @@ pub async fn open_workspace(
     choice: &WorkspaceChoice,
 ) -> Result<OpenedWorkspace, LocalError> {
     let remote = Remote::open(url).map_err(other)?;
+    remote.ensure_repository_format().await.map_err(other)?;
     let (id, _created) = ensure_workspace_log(&remote, choice).await?;
 
     if !repo_dir.join("store").exists() {

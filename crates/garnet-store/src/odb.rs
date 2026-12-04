@@ -1,7 +1,11 @@
 //! Native records, bounded packs, and content-addressed file chunks.
 
+mod composite;
+#[cfg(test)]
+mod composite_tests;
+mod directory;
+mod frontier;
 mod native_blob;
-mod rope;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -9,11 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::archive;
-use crate::content_archive::{BlobManifest, MappedTree, PackIndex, PackedRecord, TreeRecord};
+use crate::content_archive::{MappedTree, PackIndex, PackedRecord, TreeRecord};
 use crate::gitfmt::{self, FormatError, Oid, StoredTree};
 use crate::remote::{Remote, RemoteError};
 
@@ -69,10 +72,10 @@ impl Kind {
 
 const HEADER: usize = 16;
 const RAW: u8 = 0;
-const SHARDED: u8 = 1;
-const DEFAULT_CAP: usize = 4 * 1024 * 1024;
-const MIN_CAP: usize = 64 * 1024;
-const MAX_CAP: usize = 128 * 1024 * 1024;
+// Metadata pack policy, independent of blob chunking. Older packs could be
+// written with a target as large as 128 MiB.
+const PACK_TARGET: usize = 4 * 1024 * 1024;
+const MAX_PACK_RANGE: usize = 128 * 1024 * 1024;
 
 fn corrupt(id: &Oid, reason: &'static str) -> OdbError {
     OdbError::Corrupt {
@@ -95,10 +98,7 @@ fn header(id: &Oid, data: &[u8]) -> OdbResult<(u8, u64)> {
         || &data[..5] != b"GNCT\x02"
         || data[5] != 0
         || data[7] != 0
-        || !matches!(
-            data[6],
-            RAW | SHARDED | native_blob::DIRECT | native_blob::INDIRECT | rope::ENCODING
-        )
+        || !matches!(data[6], RAW | composite::TAG | directory::TAG)
     {
         return Err(corrupt(id, "invalid content header"));
     }
@@ -115,7 +115,7 @@ fn key(dir: &str, id: &Oid) -> String {
 }
 
 fn digest(bytes: &[u8]) -> Oid {
-    Sha256::digest(bytes).into()
+    blake3::hash(bytes).into()
 }
 
 #[derive(Clone, Debug)]
@@ -170,7 +170,6 @@ impl<T: Clone> Recent<T> {
 #[derive(Debug)]
 pub struct Odb {
     remote: Arc<Remote>,
-    cap: usize,
     known: Mutex<HashSet<(Kind, Oid)>>,
     index: Mutex<Index>,
     refresh: [tokio::sync::Mutex<()>; 16],
@@ -178,50 +177,24 @@ pub struct Odb {
     revisions: Mutex<Recent<crate::native::Revision>>,
     packs: Mutex<Recent<Bytes>>,
     trees: Mutex<Recent<MappedTree>>,
-    chunks: Arc<Mutex<Recent<Bytes>>>,
+    dirs: [directory::Cache; 2],
+    chunks: Arc<composite::Cache>,
 }
 
 /// A single opened blob. A sharded blob holds only its descriptor until read.
 #[derive(Debug)]
 pub struct BlobReader {
     remote: Arc<Remote>,
-    chunks: Arc<Mutex<Recent<Bytes>>>,
+    chunks: Arc<composite::Cache>,
     id: Oid,
     size: u64,
-    data: Payload,
+    node: Arc<composite::Node>,
 }
 
 #[derive(Debug)]
 enum Payload {
     Raw(Bytes),
-    Tree(rope::Tree),
-    Sharded {
-        entries: Vec<(u64, Oid)>,
-        length: u64,
-    },
-}
-
-fn sharded(id: &Oid, archive: Bytes) -> OdbResult<Payload> {
-    let archive = archive::aligned(archive);
-    let manifest = BlobManifest::access_record(&archive)?;
-    let shard_size = u64::from(manifest.shard_size.to_native());
-    let length = manifest.length.to_native();
-    if shard_size == 0
-        || shard_size > MAX_CAP as u64
-        || length == 0
-        || length.div_ceil(shard_size) != manifest.chunks.len() as u64
-    {
-        return Err(corrupt(id, "invalid shard manifest"));
-    }
-    Ok(Payload::Sharded {
-        entries: manifest
-            .chunks
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (((i as u64 + 1) * shard_size).min(length), *id))
-            .collect(),
-        length,
-    })
+    Composite(Arc<composite::Node>),
 }
 
 impl BlobReader {
@@ -229,16 +202,9 @@ impl BlobReader {
         self.size
     }
 
-    /// End a sequential read on a chunk boundary, batching small remote reads.
+    /// Bound the working set of a sequential read across composite descendants.
     pub(crate) fn batch_end(&self, offset: u64) -> u64 {
-        match &self.data {
-            Payload::Raw(_) => self.size,
-            Payload::Tree(_) => offset.saturating_add(256 * 1024).min(self.size),
-            Payload::Sharded { entries, .. } => {
-                let target = offset.saturating_add(256 * 1024).min(self.size);
-                entries[entries.partition_point(|(end, _)| *end < target)].0
-            }
-        }
+        offset.saturating_add(256 * 1024).min(self.size)
     }
 
     /// Returns owning slices, without concatenating data across shards.
@@ -246,116 +212,14 @@ impl BlobReader {
         if range.start > range.end || range.end > self.size {
             return Err(corrupt(&self.id, "invalid blob range"));
         }
-        self.data
-            .range(&self.remote, &self.chunks, &self.id, range)
-            .await
-    }
-}
-
-impl Payload {
-    async fn range(
-        &self,
-        remote: &Remote,
-        chunks: &Mutex<Recent<Bytes>>,
-        id: &Oid,
-        range: Range<u64>,
-    ) -> OdbResult<Vec<Bytes>> {
-        if range.is_empty() {
-            return Ok(Vec::new());
-        }
-        let spans = match self {
-            Self::Raw(data) => {
-                return Ok(vec![data.slice(range.start as usize..range.end as usize)]);
-            }
-            Self::Tree(tree) => tree.range(remote, range.clone()).await?,
-            Self::Sharded { entries, .. } => {
-                let first = entries.partition_point(|(end, _)| *end <= range.start);
-                let last = entries.partition_point(|(end, _)| *end < range.end);
-                (first..=last)
-                    .map(|i| {
-                        let (stop, shard) = entries[i];
-                        let start = if i == 0 { 0 } else { entries[i - 1].0 };
-                        (start, (stop - start, shard))
-                    })
-                    .collect()
-            }
-        };
-        futures::stream::iter(spans.into_iter().map(|(start, (size, shard))| {
-            let begin = range.start.saturating_sub(start) as usize;
-            let end = (range.end - start).min(size) as usize;
-            async move {
-                let cached = chunks.lock().unwrap().get(&shard);
-                let bytes = match cached {
-                    Some(data) => data,
-                    None => {
-                        let data = remote
-                            .get_immutable(&key("chunks", &shard))
-                            .await?
-                            .ok_or_else(|| corrupt(id, "missing shard"))?;
-                        if data.len() as u64 == size {
-                            chunks
-                                .lock()
-                                .unwrap()
-                                .insert(shard, data.len(), data.clone());
-                        }
-                        data
-                    }
-                };
-                if bytes.len() as u64 != size {
-                    return Err(corrupt(id, "wrong shard size"));
-                }
-                Ok(bytes.slice(begin..end))
-            }
-        }))
-        .buffered(8)
-        .try_collect()
-        .await
-    }
-
-    async fn full(
-        self,
-        remote: &Remote,
-        chunks: &Mutex<Recent<Bytes>>,
-        id: &Oid,
-    ) -> OdbResult<Bytes> {
-        match self {
-            Self::Raw(data) => Ok(data),
-            _ => {
-                let length = match &self {
-                    Self::Tree(t) => t.len(),
-                    Self::Sharded { length, .. } => *length,
-                    Self::Raw(_) => unreachable!(),
-                };
-                let capacity = usize::try_from(length)
-                    .map_err(|_| corrupt(id, "object too large for address space"))?;
-                let mut data = Vec::new();
-                data.try_reserve_exact(capacity)
-                    .map_err(std::io::Error::other)?;
-                // Bound the number of live mappings even for very large blobs.
-                let mut offset = 0;
-                while offset < length {
-                    let end = (offset + DEFAULT_CAP as u64).min(length);
-                    for bytes in self.range(remote, chunks, id, offset..end).await? {
-                        data.extend_from_slice(&bytes);
-                    }
-                    offset = end;
-                }
-                Ok(Bytes::from(data))
-            }
-        }
+        self.node.range(&self.remote, &self.chunks, range).await
     }
 }
 
 impl Odb {
     pub fn new(remote: Arc<Remote>) -> Self {
-        let cap = std::env::var("GARNET_OBJECT_CAP_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|v| (MIN_CAP..=MAX_CAP).contains(v))
-            .unwrap_or(DEFAULT_CAP);
         Self {
             remote,
-            cap,
             known: Mutex::default(),
             index: Mutex::default(),
             refresh: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -363,6 +227,7 @@ impl Odb {
             revisions: Mutex::new(Recent::new()),
             packs: Mutex::new(Recent::new()),
             trees: Mutex::new(Recent::new()),
+            dirs: std::array::from_fn(|_| directory::Cache::new()),
             chunks: Arc::new(Mutex::new(Recent::new())),
         }
     }
@@ -392,7 +257,7 @@ impl Odb {
             if usize::from(entry.oid[0] >> 4) != shard
                 || !offset.is_multiple_of(16)
                 || length < HEADER
-                || offset.saturating_add(length) > MAX_CAP
+                || offset.saturating_add(length) > MAX_PACK_RANGE
             {
                 return Err(corrupt(&entry.oid, "invalid pack index range"));
             }
@@ -495,19 +360,14 @@ impl Odb {
         let (encoding, git_size) = header(id, &data)?;
         let data = data.slice(HEADER..);
         let payload = match encoding {
-            RAW => Payload::Raw(data),
-            SHARDED => sharded(id, data)?,
-            rope::ENCODING if kind == Kind::Blob => Payload::Tree(rope::Tree::decode(id, &data)?),
-            native_blob::DIRECT | native_blob::INDIRECT if kind == Kind::Blob => {
-                self.native_manifest(id, encoding, data).await?
-            }
+            RAW if kind != Kind::Blob => Payload::Raw(data),
+            composite::TAG => Payload::Composite(Arc::new(composite::Node::decode(id, data)?)),
             _ => return Err(corrupt(id, "invalid object encoding")),
         };
         if kind == Kind::Blob {
             let size = match &payload {
                 Payload::Raw(data) => data.len() as u64,
-                Payload::Tree(tree) => tree.len(),
-                Payload::Sharded { length, .. } => *length,
+                Payload::Composite(node) => node.link.len,
             };
             if size != git_size {
                 return Err(corrupt(id, "wrong blob size"));
@@ -518,16 +378,20 @@ impl Odb {
     }
 
     pub async fn read_size(&self, id: &Oid, kind: Kind) -> OdbResult<Option<u64>> {
-        if kind == Kind::Tree
-            && (*id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid())
-        {
+        if kind == Kind::Tree && *id == TreeRecord::empty().id() {
             return Ok(Some(0));
         }
         if let Some(loc) = self.location(kind, id) {
             return Ok(Some(loc.git_size));
         }
         match self.remote.get_range(&kind.key(id), 0..HEADER as u64).await {
-            Ok(data) => Ok(Some(header(id, &data)?.1)),
+            Ok(data) => {
+                let (tag, size) = header(id, &data)?;
+                if kind == Kind::Blob && tag != composite::TAG {
+                    return Err(corrupt(id, "expected composite"));
+                }
+                Ok(Some(size))
+            }
             Err(e) if e.is_not_found() => {
                 self.refresh_index(kind, id).await?;
                 Ok(self.location(kind, id).map(|loc| loc.git_size))
@@ -536,29 +400,107 @@ impl Odb {
         }
     }
     pub async fn read_kind(&self, id: &Oid, expected: Kind) -> OdbResult<Option<Bytes>> {
+        if expected == Kind::Tree {
+            return self.map_tree(id).await;
+        }
+        if expected == Kind::History {
+            use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
+            if !self.remote.exists(&expected.key(id)).await? {
+                return Ok(None);
+            }
+            let mut bytes = vec![0; 8];
+            let mut hash = garnet_repo::records::DirectoryHasher::new(DirectoryIndex::History);
+            let mut start = 0u64;
+            loop {
+                let rows = self
+                    .directory_rows(
+                        DirectoryIndex::History,
+                        *id,
+                        DirectoryQuery::Range { start, limit: 1024 },
+                    )
+                    .await?;
+                let n = rows.len();
+                for r in rows {
+                    hash.update(&r.name, &r.value);
+                    bytes.extend((r.name.len() as u64).to_le_bytes());
+                    bytes.extend(r.name);
+                    bytes.extend(r.value);
+                }
+                start += n as u64;
+                if n < 1024 {
+                    break;
+                }
+            }
+            bytes[..8].copy_from_slice(&start.to_le_bytes());
+            if hash.finish() != *id {
+                return Err(corrupt(id, "history directory identity mismatch"));
+            }
+            return Ok(Some(bytes.into()));
+        }
         let Some((_, payload)) = self.read_payload(id, expected).await? else {
             return Ok(None);
         };
-        Ok(Some(payload.full(&self.remote, &self.chunks, id).await?))
+        match payload {
+            Payload::Raw(b) => Ok(Some(b)),
+            Payload::Composite(n) => Ok(Some(n.full(&self.remote, &self.chunks).await?)),
+        }
     }
     pub async fn open_blob(&self, id: &Oid) -> OdbResult<Option<BlobReader>> {
-        let Some((size, data)) = self.read_payload(id, Kind::Blob).await? else {
+        let Some(node) = self.existing_node(id).await? else {
             return Ok(None);
         };
         Ok(Some(BlobReader {
             remote: self.remote.clone(),
             chunks: self.chunks.clone(),
             id: *id,
-            size,
-            data,
+            size: node.link.len,
+            node,
         }))
     }
 
     pub async fn map_tree(&self, id: &Oid) -> OdbResult<Option<Bytes>> {
-        if *id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid() {
-            return Ok(Some(TreeRecord::empty().encode_record()?));
+        Ok(self
+            .tree_record(id)
+            .await?
+            .map(|t| t.encode_record())
+            .transpose()?)
+    }
+
+    /// Adapter for jj's full-listing API; no flat archive size limit applies
+    /// to the directory assembled from pages.
+    pub(crate) async fn tree_record(&self, id: &Oid) -> OdbResult<Option<TreeRecord>> {
+        if *id == TreeRecord::empty().id() {
+            return Ok(Some(TreeRecord::empty()));
         }
-        Ok(self.read_kind(id, Kind::Tree).await?.map(archive::aligned))
+        use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
+        if !self.remote.exists(&Kind::Tree.key(id)).await? {
+            return Ok(None);
+        }
+        let mut entries = vec![];
+        loop {
+            let rows = self
+                .directory_rows(
+                    DirectoryIndex::Content,
+                    *id,
+                    DirectoryQuery::Range {
+                        start: entries.len() as u64,
+                        limit: 1024,
+                    },
+                )
+                .await?;
+            let done = rows.len() < 1024;
+            for row in rows {
+                entries.push(crate::content_archive::TreeEntry::from_row(row)?);
+            }
+            if done {
+                break;
+            }
+        }
+        let tree = TreeRecord::from_entries(entries);
+        if tree.id() != *id {
+            return Err(corrupt(id, "content directory identity mismatch"));
+        }
+        Ok(Some(tree))
     }
 
     pub async fn map_commit(&self, id: &Oid) -> OdbResult<Option<Bytes>> {
@@ -584,11 +526,6 @@ impl Odb {
     }
 
     async fn put(&self, key: &str, bytes: Bytes) -> OdbResult<()> {
-        if bytes.len() > self.cap {
-            return Err(
-                std::io::Error::other("record exceeds configured physical object cap").into(),
-            );
-        }
         self.remote.put_if_absent(key, bytes).await?;
         Ok(())
     }
@@ -600,49 +537,36 @@ impl Odb {
         git_size: u64,
         data: Bytes,
     ) -> OdbResult<()> {
-        let (encoding, payload) = if data.len() <= self.cap - HEADER {
-            (RAW, data)
-        } else {
-            let chunks = (0..data.len()).step_by(self.cap).map(|start| {
-                let chunk = data.slice(start..(start + self.cap).min(data.len()));
-                self.upload_chunk(chunk)
-            });
-            let manifest = BlobManifest {
-                length: data.len() as u64,
-                shard_size: self.cap as u32,
-                chunks: futures::stream::iter(chunks)
-                    .buffered(8)
-                    .try_collect()
-                    .await?,
-            };
-            (SHARDED, manifest.encode_record()?)
-        };
-        self.put(
-            &kind.key(id),
-            Bytes::from(record(encoding, git_size, &payload)),
-        )
-        .await?;
+        if kind == Kind::Blob {
+            if git_size != data.len() as u64 || *id != composite::id(&data) {
+                return Err(corrupt(id, "blob identity mismatch"));
+            }
+            self.write_blob(&data).await?;
+            return Ok(());
+        }
+        if data.len() > PACK_TARGET - HEADER {
+            let file = self.write_blob(&data).await?;
+            let root = self
+                .remote
+                .get_immutable(&Kind::Blob.key(&file))
+                .await?
+                .ok_or_else(|| corrupt(&file, "missing archive root"))?;
+            self.put(
+                &kind.key(id),
+                record(composite::TAG, git_size, &root[HEADER..]).into(),
+            )
+            .await?;
+            return Ok(());
+        }
+        self.put(&kind.key(id), Bytes::from(record(RAW, git_size, &data)))
+            .await?;
         self.known.lock().unwrap().insert((kind, *id));
         Ok(())
     }
 
-    async fn upload_chunk(&self, chunk: Bytes) -> OdbResult<Oid> {
-        let id = digest(&chunk);
-        self.ensure_chunk(&id, chunk).await?;
-        Ok(id)
-    }
-
-    async fn ensure_chunk(&self, id: &Oid, chunk: Bytes) -> OdbResult<()> {
-        let key = key("chunks", id);
-        // Reused chunks should not send their bytes even to a conditional PUT.
-        if !self.remote.exists(&key).await? {
-            self.put(&key, chunk).await?;
-        }
-        Ok(())
-    }
-
-    /// Bulk imports pack small records in caller order. Large records are
-    /// standalone or sharded. Every pack exists before its index is published.
+    /// Pack small metadata records in caller order. Blobs use the native
+    /// per-ID conditional write so a reference always sees the representation
+    /// (and rewrite depth) that won publication. Publish packs before indexes.
     pub async fn write_batch(&self, batch: Vec<(Kind, Oid, u64, Vec<u8>)>) -> OdbResult<()> {
         let mut pack = Vec::new();
         let mut pending = Vec::<PackedRecord>::new();
@@ -650,6 +574,12 @@ impl Odb {
         let mut standalone = Vec::new();
         let mut seen = HashSet::new();
         for (kind, oid, git_size, payload) in batch {
+            if matches!(kind, Kind::Tree | Kind::History) {
+                return Err(std::io::Error::other(
+                    "use the directory writer for directory records",
+                )
+                .into());
+            }
             if !seen.insert((kind, oid))
                 || self.known.lock().unwrap().contains(&(kind, oid))
                 || self.location(kind, &oid).is_some()
@@ -657,11 +587,11 @@ impl Odb {
                 continue;
             }
             let data = Bytes::from(payload);
-            if data.len() + HEADER > self.cap / 8 {
+            if kind == Kind::Blob || data.len() + HEADER > PACK_TARGET / 8 {
                 standalone.push((kind, oid, git_size, data));
                 continue;
             }
-            if pack.len().next_multiple_of(16) + HEADER + data.len() > self.cap {
+            if pack.len().next_multiple_of(16) + HEADER + data.len() > PACK_TARGET {
                 self.flush_pack(&mut pack, &mut pending, &mut index).await?;
             }
             pack.resize(pack.len().next_multiple_of(16), 0);
@@ -688,7 +618,7 @@ impl Odb {
         .await?;
         self.flush_pack(&mut pack, &mut pending, &mut index).await?;
         // Leave enough headroom for the archive envelope and record metadata.
-        let per_run = (self.cap / 128).max(1);
+        let per_run = PACK_TARGET / 128;
         let mut shards: [Vec<_>; 16] = std::array::from_fn(|_| Vec::new());
         for entry in index {
             shards[usize::from(entry.oid[0] >> 4)].push(entry);
@@ -743,6 +673,11 @@ impl Odb {
         git_size: u64,
         payload: &[u8],
     ) -> OdbResult<()> {
+        if matches!(kind, Kind::Tree | Kind::History) {
+            return Err(
+                std::io::Error::other("use the directory writer for directory records").into(),
+            );
+        }
         if self.known.lock().unwrap().contains(&(kind, *id)) || self.location(kind, id).is_some() {
             return Ok(());
         }
@@ -750,15 +685,47 @@ impl Odb {
             .await
     }
 
-    pub async fn write_tree(&self, tree: &StoredTree) -> OdbResult<Oid> {
-        let record = TreeRecord::from_git(tree)?;
-        let id = record.id();
-        if !record.entries.is_empty() {
-            let data = record.encode_record()?;
-            self.write_payload(Kind::Tree, &id, tree.git.len() as u64, data)
-                .await?;
+    pub(crate) async fn write_jj_tree(
+        &self,
+        tree: &jj_lib::backend::Tree,
+        base: Option<Oid>,
+    ) -> OdbResult<Oid> {
+        fn row(e: jj_lib::backend::TreeEntry<'_>) -> OdbResult<garnet_repo::records::DirectoryRow> {
+            let (e, size) = StoredTree::jj_entry(e)?;
+            Ok(crate::content_archive::TreeEntry {
+                mode: e.mode,
+                oid: e.oid,
+                name: e.name,
+                size,
+            }
+            .into_row())
         }
-        Ok(id)
+        self.write_directory_stream(
+            garnet_repo::records::DirectoryIndex::Content,
+            futures::stream::iter(tree.entries().map(row)),
+            base,
+        )
+        .await
+    }
+    pub async fn write_tree(&self, tree: &StoredTree) -> OdbResult<Oid> {
+        self.write_tree_from_base(tree, None).await
+    }
+    pub async fn write_tree_from_base(
+        &self,
+        tree: &StoredTree,
+        base: Option<Oid>,
+    ) -> OdbResult<Oid> {
+        let record = TreeRecord::from_git(tree)?;
+        if record.entries.is_empty() {
+            return Ok(record.id());
+        }
+        let rows = record.into_rows()?;
+        self.write_directory_stream(
+            garnet_repo::records::DirectoryIndex::Content,
+            futures::stream::iter(rows.map(Ok)),
+            base,
+        )
+        .await
     }
 
     pub async fn read_tree(&self, id: &Oid) -> OdbResult<Option<StoredTree>> {

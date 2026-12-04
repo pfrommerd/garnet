@@ -2,7 +2,7 @@
 
 use garnet_repo::{
     native::{HistoryId, MetaId, Metadata},
-    records::NativeObjects,
+    records::{DirectoryIndex, DirectoryQuery, DirectoryRow, NativeObjects},
 };
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -59,9 +59,10 @@ impl ObjectStoreRepository {
         state: &Path,
         location: &str,
     ) -> Result<Self> {
+        let io = Remote::for_objects(location, objects);
+        pollster::block_on(io.ensure_repository_format())?;
         let index_path = state.join("index");
         std::fs::create_dir_all(&index_path)?;
-        let io = Remote::for_objects(location, objects);
         let backend = Arc::new(S3Backend::new(io.clone()));
         let ops = S3OpStore::new(
             io.clone(),
@@ -366,14 +367,21 @@ impl SubmoduleStore for ObjectStoreRepository {
 }
 
 #[async_trait]
-impl garnet_repo::RawBackend for ObjectStoreRepository {
-    async fn write_blob_from_base(
+impl garnet_repo::BaseObjectWriter for ObjectStoreRepository {
+    async fn write_tree_from_base(&self, tree: &Tree, base: &TreeId) -> std::io::Result<TreeId> {
+        self.backend.write_tree_from_base(tree, base).await
+    }
+    async fn write_sized_blob(
         &self,
         input: &mut (dyn futures::AsyncRead + Send + Unpin),
-        base: &garnet_repo::BlobId,
+        size: u64,
+        base: Option<&garnet_repo::BlobId>,
     ) -> std::io::Result<jj_lib::backend::FileId> {
-        self.backend.write_blob_from_base(input, base).await
+        self.backend.write_sized_blob(input, size, base).await
     }
+}
+#[async_trait]
+impl garnet_repo::RawBackend for ObjectStoreRepository {
     async fn open_blob(
         &self,
         id: &garnet_repo::BlobId,
@@ -383,11 +391,20 @@ impl garnet_repo::RawBackend for ObjectStoreRepository {
 }
 #[async_trait]
 impl NativeObjects for ObjectStoreRepository {
-    async fn read_history(&self, id: HistoryId) -> std::io::Result<Vec<u8>> {
-        self.backend.read_history(id).await
+    async fn read_directory(
+        &self,
+        index: DirectoryIndex,
+        id: [u8; 32],
+        query: DirectoryQuery,
+    ) -> std::io::Result<Vec<DirectoryRow>> {
+        self.backend.read_directory(index, id, query).await
     }
-    async fn write_history(&self, bytes: Vec<u8>) -> std::io::Result<HistoryId> {
-        self.backend.write_history(bytes).await
+    async fn write_history(
+        &self,
+        rows: garnet_repo::records::DirectoryRows<'_>,
+        base: Option<HistoryId>,
+    ) -> std::io::Result<HistoryId> {
+        self.backend.write_history(rows, base).await
     }
     async fn read_meta(&self, id: MetaId) -> std::io::Result<Metadata> {
         self.backend.read_meta(id).await

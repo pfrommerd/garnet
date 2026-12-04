@@ -36,16 +36,19 @@ use jj_lib::repo_path::RepoPathBuf;
 
 use crate::gitfmt;
 use crate::gitfmt::Oid;
-use crate::gitfmt::StoredTree;
 use crate::odb::Kind;
 use crate::odb::Odb;
 use crate::remote::Remote;
+use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow};
 
 /// Commit backend whose objects live in an object store and are addressed by
 /// native commit and tree IDs.
 #[derive(Debug, Clone)]
 pub struct S3Backend {
     odb: Arc<Odb>,
+    // jj's write_tree supplies a path and complete entries but no parent ID.
+    // A recent version is only a compression hint, never part of tree identity.
+    tree_bases: Arc<std::sync::Mutex<std::collections::VecDeque<(RepoPathBuf, Oid)>>>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
@@ -93,6 +96,14 @@ fn oid_of(id: &impl ObjectId) -> BackendResult<Oid> {
 }
 
 impl S3Backend {
+    fn remember_tree(&self, path: &RepoPath, id: Oid) {
+        let mut hints = self.tree_bases.lock().unwrap();
+        hints.retain(|(p, _)| p.as_ref() != path);
+        if hints.len() == 128 {
+            hints.pop_front();
+        }
+        hints.push_back((path.to_owned(), id));
+    }
     pub const NAME: &str = "garnet";
 
     pub fn new(remote: Arc<Remote>) -> Self {
@@ -104,6 +115,7 @@ impl S3Backend {
             root_commit_id: CommitId::from_bytes(&[0; 32]),
             root_change_id: ChangeId::from_bytes(&[0; 16]),
             empty_tree_id: TreeId::from_bytes(&TreeRecord::empty().id()),
+            tree_bases: Default::default(),
             odb,
         }
     }
@@ -306,26 +318,36 @@ impl Backend for S3Backend {
         ))
     }
 
-    async fn read_tree(&self, _path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
+    async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
         if *id == self.empty_tree_id {
             return Ok(Tree::default());
         }
         let stored = self
             .odb
-            .tree_archive(&oid_of(id)?)
+            .tree_record(&oid_of(id)?)
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
-        stored.archive().to_jj().map_err(|err| read_err(id, err))
+        let tree = stored.into_jj().map_err(|err| read_err(id, err))?;
+        self.remember_tree(path, oid_of(id)?);
+        Ok(tree)
     }
 
-    async fn write_tree(&self, _path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
-        let stored = StoredTree::from_jj(contents).map_err(|err| write_err("tree", err))?;
+    async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
+        let base = self
+            .tree_bases
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(p, _)| p.as_ref() == path)
+            .map(|(_, id)| *id);
         let oid = self
             .odb
-            .write_tree(&stored)
+            .write_jj_tree(contents, base)
             .await
             .map_err(|err| write_err("tree", err))?;
+        self.remember_tree(path, oid);
         Ok(TreeId::from_bytes(&oid))
     }
 
@@ -432,19 +454,31 @@ impl Backend for S3Backend {
 }
 
 #[async_trait]
-impl garnet_repo::RawBackend for S3Backend {
-    async fn write_blob_from_base(
+impl garnet_repo::BaseObjectWriter for S3Backend {
+    async fn write_tree_from_base(&self, tree: &Tree, base: &TreeId) -> std::io::Result<TreeId> {
+        let id = self
+            .odb
+            .write_jj_tree(tree, Some(oid_of(base).map_err(std::io::Error::other)?))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(TreeId::from_bytes(&id))
+    }
+    async fn write_sized_blob(
         &self,
         input: &mut (dyn AsyncRead + Send + Unpin),
-        base: &garnet_repo::BlobId,
+        size: u64,
+        base: Option<&garnet_repo::BlobId>,
     ) -> std::io::Result<FileId> {
         let (id, size) = self
             .odb
-            .write_blob_from_base(input, Some(base))
+            .write_sized_blob(input, size, base)
             .await
             .map_err(std::io::Error::other)?;
         Ok(gitfmt::make_file_id(&id, size))
     }
+}
+#[async_trait]
+impl garnet_repo::RawBackend for S3Backend {
     async fn open_blob(
         &self,
         id: &garnet_repo::BlobId,
@@ -469,25 +503,31 @@ impl garnet_repo::RawBlob for crate::odb::BlobReader {
 }
 #[async_trait]
 impl NativeObjects for S3Backend {
-    async fn read_history(&self, id: HistoryId) -> std::io::Result<Vec<u8>> {
-        let bytes = self
-            .odb
-            .read_kind(&id.0, Kind::History)
-            .await
-            .map_err(std::io::Error::other)?
-            .ok_or(std::io::ErrorKind::NotFound)?;
-        if history_id(&bytes) != id {
-            return Err(std::io::Error::other("history hash mismatch"));
-        }
-        Ok(bytes.into())
-    }
-    async fn write_history(&self, bytes: Vec<u8>) -> std::io::Result<HistoryId> {
-        let id = history_id(&bytes);
+    async fn read_directory(
+        &self,
+        index: DirectoryIndex,
+        id: Oid,
+        query: DirectoryQuery,
+    ) -> std::io::Result<Vec<DirectoryRow>> {
         self.odb
-            .write(Kind::History, &id.0, bytes.len() as u64, &bytes)
+            .directory_rows(index, id, query)
             .await
-            .map_err(std::io::Error::other)?;
-        Ok(id)
+            .map_err(std::io::Error::other)
+    }
+    async fn write_history(
+        &self,
+        rows: garnet_repo::records::DirectoryRows<'_>,
+        base: Option<HistoryId>,
+    ) -> std::io::Result<HistoryId> {
+        self.odb
+            .write_directory_stream(
+                DirectoryIndex::History,
+                rows.map_err(crate::odb::OdbError::Archive),
+                base.map(|b| b.0),
+            )
+            .await
+            .map(HistoryId)
+            .map_err(std::io::Error::other)
     }
     async fn read_meta(&self, id: MetaId) -> std::io::Result<Metadata> {
         self.odb
@@ -496,7 +536,4 @@ impl NativeObjects for S3Backend {
             .map(|m| m.as_ref().clone())
             .map_err(std::io::Error::other)
     }
-}
-fn history_id(bytes: &[u8]) -> HistoryId {
-    HistoryId(crate::native::hash(b"garnet:history\0\x01", bytes))
 }

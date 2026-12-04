@@ -231,6 +231,35 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .await
             .unwrap();
         assert_eq!(output, b"shared bytes");
+        let (base, _) = garnet_repo::blob_reference(&file).unwrap();
+        let file = repo
+            .import_writer()
+            .write_sized_blob(
+                &mut b"edited shared bytes".as_slice(),
+                b"edited shared bytes".len() as u64,
+                Some(&base),
+            )
+            .await
+            .unwrap();
+        output.clear();
+        workspace
+            .store()
+            .read_file(&path, &file)
+            .await
+            .unwrap()
+            .read_to_end(&mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"edited shared bytes");
+        let root = file_commit.tree().tree_ids().as_resolved().unwrap().clone();
+        let routed = garnet_store::content_archive::lookup_path(
+            repo.aliases().as_ref(),
+            &root,
+            RepoPath::from_internal_string(&saved.path).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(routed, Some(TreeValue::File { .. })));
     }
     let d = TestDaemon::start();
     let session = garnet_api::client::workspace_loader_factory()

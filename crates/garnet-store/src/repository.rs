@@ -201,7 +201,10 @@ impl WorkspaceProvider for ObjectStoreRepository {
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
         if name.starts_with("local/") {
-            return Err("The local/ workspace prefix requires a mount with a secondary workspace provider".into());
+            return Err(
+                "The local/ workspace prefix requires a mount with a secondary workspace provider"
+                    .into(),
+            );
         }
         self.workspaces.create_workspace(name, bases, mode).await
     }
@@ -360,6 +363,13 @@ impl SubmoduleStore for ObjectStoreRepository {
 
 #[async_trait]
 impl garnet_repo::RawBackend for ObjectStoreRepository {
+    async fn write_blob_from_base(
+        &self,
+        input: &mut (dyn futures::AsyncRead + Send + Unpin),
+        base: &garnet_repo::BlobId,
+    ) -> std::io::Result<jj_lib::backend::FileId> {
+        self.backend.write_blob_from_base(input, base).await
+    }
     async fn open_blob(
         &self,
         id: &garnet_repo::BlobId,

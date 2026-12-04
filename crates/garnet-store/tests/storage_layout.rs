@@ -4,7 +4,7 @@ use bytes::Bytes;
 use garnet_store::gitfmt;
 use garnet_store::mmap_store::{MappableObjectStore, MappingCache, MmapStore};
 use garnet_store::odb::{Kind, Odb};
-use garnet_store::{S3OpHeadsStore, Remote, S3OpStore};
+use garnet_store::{Remote, S3OpHeadsStore, S3OpStore};
 use jj_lib::object_id::ObjectId as _;
 use object_store::ObjectStoreExt as _;
 use object_store::memory::InMemory;
@@ -92,16 +92,14 @@ async fn bounded_reads_skip_unrelated_shards_and_edits_reuse_them() {
     let mut data = vec![1; CAP * 2 + 10];
     data[CAP..2 * CAP].fill(2);
     data[2 * CAP..].fill(3);
-    let (id, size) = db
-        .write_blob_stream(&mut futures::io::Cursor::new(&data))
-        .await
-        .unwrap();
-    assert_eq!(id, gitfmt::hash_object("blob", &data));
-    assert_eq!(size, data.len() as u64);
-    let original = remote.list("chunks").await.unwrap();
-    assert_eq!(original.len(), 3);
+    // Previously written fixed-shard records retain their Git IDs and layout.
+    let size = data.len() as u64;
+    let id = gitfmt::hash_object("blob", &data);
+    db.write(Kind::Blob, &id, size, &data).await.unwrap();
+    assert_eq!(remote.list("chunks").await.unwrap().len(), 3);
     data[CAP + 5] = 9;
-    let edited = db.write_blob(&data).await.unwrap();
+    let edited = gitfmt::hash_object("blob", &data);
+    db.write(Kind::Blob, &edited, size, &data).await.unwrap();
     let after = remote.list("chunks").await.unwrap();
     assert_eq!(after.len(), 4);
     for name in &after {
@@ -123,6 +121,58 @@ async fn bounded_reads_skip_unrelated_shards_and_edits_reuse_them() {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts.concat(), data[CAP - 2..CAP + 8]);
     assert!(reader.read_range((2 * CAP) as u64..size).await.is_err());
+}
+
+#[tokio::test]
+async fn native_blob_reuses_shifted_suffix_and_seeks_without_fetching_it() {
+    let remote = Remote::with_store("memory://cdc", Arc::new(InMemory::new()), "repo");
+    let db = Odb::new(remote.clone());
+    let mut x = 0x12345678u32;
+    let mut data: Vec<u8> = (0..2_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect();
+    let base = db.write_blob(&data).await.unwrap();
+    assert_ne!(base, gitfmt::hash_object("blob", &data));
+    let original = remote.list("chunks").await.unwrap();
+    assert!(original.len() > 30);
+    // Remove a suffix chunk as a probe: a HEAD-and-upload fallback would
+    // repair it. A base-manifest hit should not touch the remote chunk at all.
+    let mut tail = None;
+    for name in &original {
+        let key = format!("chunks/{name}");
+        let bytes = remote.get(&key).await.unwrap().unwrap();
+        if data.ends_with(&bytes) {
+            tail = Some((key, bytes));
+            break;
+        }
+    }
+    let (key, bytes) = tail.unwrap();
+    remote.delete(&key).await.unwrap();
+    data.splice(500..500, b"inserted line\n".iter().copied());
+    let (edited, size) = db
+        .write_blob_from_base(&mut data.as_slice(), Some(&base))
+        .await
+        .unwrap();
+    assert_ne!(base, edited);
+    assert!(remote.get(&key).await.unwrap().is_none());
+    assert!(remote.list("chunks").await.unwrap().len() < original.len() + 4);
+    let reader = db.open_blob(&edited).await.unwrap().unwrap();
+    assert_eq!(
+        reader.read_range(8191..128001).await.unwrap().concat(),
+        data[8191..128001]
+    );
+    assert!(reader.read_range(size - 1..size).await.is_err());
+    remote.put(&key, bytes).await.unwrap();
+    assert_eq!(db.write_blob(&data).await.unwrap(), edited);
+    assert_eq!(
+        db.read_kind(&edited, Kind::Blob).await.unwrap().unwrap(),
+        data
+    );
 }
 
 #[tokio::test]

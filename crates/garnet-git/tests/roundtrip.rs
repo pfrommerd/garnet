@@ -455,9 +455,16 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
             };
             let mut source = init(&dir.path().join("source.git"));
             source.committer_or_set_generic_fallback().unwrap();
+            // A sharded native file ID is not a Git object ID, even for SHA-256.
+            let blob = source
+                .objects
+                .write_buf(gix::objs::Kind::Blob, &vec![42; 150_000])
+                .unwrap();
+            let mut tree_bytes = b"100644 large\0".to_vec();
+            tree_bytes.extend_from_slice(blob.as_bytes());
             let tree = source
                 .objects
-                .write_buf(gix::objs::Kind::Tree, b"")
+                .write_buf(gix::objs::Kind::Tree, &tree_bytes)
                 .unwrap();
             let headers =
                 format!("tree {tree}\nauthor A <a@b> 123 +0000\ncommitter B <b@b> 124 +0130\n");

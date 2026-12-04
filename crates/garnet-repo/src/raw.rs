@@ -9,6 +9,12 @@ pub type BlobId = [u8; 32];
 
 #[async_trait]
 pub trait RawBackend: Send + Sync {
+    /// Write an edited file, reusing chunks known to exist in its committed base.
+    async fn write_blob_from_base(
+        &self,
+        input: &mut (dyn futures::AsyncRead + Send + Unpin),
+        base: &BlobId,
+    ) -> io::Result<jj_lib::backend::FileId>;
     async fn open_blob(&self, id: &BlobId) -> io::Result<Arc<dyn RawBlob>>;
 }
 

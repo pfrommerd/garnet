@@ -9,7 +9,7 @@ use garnet_repo::{Result, records::CommitAliases};
 use gix_hash::{Kind as Format, ObjectId as Id};
 use gix_object::{Kind, WriteTo as _};
 use jj_lib::{
-    backend::{Backend, Commit, CommitId, TreeId, TreeValue},
+    backend::{Backend, Commit, CommitId, FileId, TreeId, TreeValue},
     object_id::ObjectId as _,
     repo_path::RepoPath,
 };
@@ -108,6 +108,7 @@ pub struct Projector<'a> {
     aliases: &'a dyn CommitAliases,
     fmt: Format,
     sink: Option<&'a dyn Sink>,
+    blobs: HashMap<FileId, Id>,
     trees: HashMap<TreeId, Id>,
     commits: HashMap<Oid, Id>,
 }
@@ -123,6 +124,7 @@ impl<'a> Projector<'a> {
             aliases,
             fmt,
             sink,
+            blobs: Default::default(),
             trees: Default::default(),
             commits: Default::default(),
         }
@@ -157,30 +159,29 @@ impl<'a> Projector<'a> {
                     0o120000,
                 ),
                 TreeValue::File { id, executable, .. } => {
-                    let oid = if self.sink.is_some() {
+                    let oid = if let Some(oid) = self.blobs.get(id) {
+                        *oid
+                    } else if self.sink.is_some() {
                         let mut reader = block_on(self.backend.read_file(&child, id))?;
                         let mut buf = Vec::new();
                         block_on(reader.read_to_end(&mut buf))?;
                         self.write(Kind::Blob, &buf)?
                     } else {
-                        let (blob, size) = gitfmt::split_file_id(id)?;
-                        if self.fmt == Format::Sha256 {
-                            Id::from_bytes_or_panic(&blob)
-                        } else {
-                            let mut reader = block_on(self.backend.read_file(&child, id))?;
-                            let mut hash = gix_hash::hasher(self.fmt);
-                            hash.update(format!("blob {size}\0").as_bytes());
-                            let mut buf = [0u8; 65536];
-                            loop {
-                                let n = block_on(reader.read(&mut buf))?;
-                                if n == 0 {
-                                    break;
-                                }
-                                hash.update(&buf[..n]);
+                        let (_, size) = gitfmt::split_file_id(id)?;
+                        let mut reader = block_on(self.backend.read_file(&child, id))?;
+                        let mut hash = gix_hash::hasher(self.fmt);
+                        hash.update(format!("blob {size}\0").as_bytes());
+                        let mut buf = [0u8; 65536];
+                        loop {
+                            let n = block_on(reader.read(&mut buf))?;
+                            if n == 0 {
+                                break;
                             }
-                            hash.try_finalize()?
+                            hash.update(&buf[..n]);
                         }
+                        hash.try_finalize()?
                     };
+                    self.blobs.insert(id.clone(), oid);
                     (oid, if *executable { 0o100755 } else { 0o100644 })
                 }
             };

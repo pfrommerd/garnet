@@ -130,7 +130,12 @@ fn pending<'a>(plan: &'a DirPlan, path: &RepoPathBuf, out: &mut Vec<(RepoPathBuf
     }
 }
 
-async fn write(store: &Arc<Store>, path: RepoPathBuf, plan: &Plan) -> BackendResult<Written> {
+async fn write(
+    store: &Arc<Store>,
+    raw: &dyn garnet_repo::RawBackend,
+    path: RepoPathBuf,
+    plan: &Plan,
+) -> BackendResult<Written> {
     match plan {
         Plan::File {
             ino,
@@ -146,7 +151,15 @@ async fn write(store: &Arc<Store>, path: RepoPathBuf, plan: &Plan) -> BackendRes
                         .freeze()
                         .await
                         .map_err(|err| failed(format!("cannot read written contents: {err}")))?;
-                    let id = store.write_file(&path, &mut contents).await?;
+                    let id = if let Some((base, _)) =
+                        id.as_ref().and_then(garnet_repo::blob_reference)
+                    {
+                        raw.write_blob_from_base(&mut contents, &base)
+                            .await
+                            .map_err(|err| failed(format!("cannot write edited file: {err}")))?
+                    } else {
+                        store.write_file(&path, &mut contents).await?
+                    };
                     (id, Some(contents.writes))
                 }
                 (None, Some(id)) => (id.clone(), None),
@@ -280,7 +293,7 @@ impl Filesystem {
     pub async fn snapshot(&self) -> BackendResult<MergedTree> {
         let _serial = self.serial.lock().await;
         self.skip_ignored().await;
-        let (plan, planned, visible, generation) = {
+        let (plan, planned, visible, generation, raw) = {
             let mut state = self.state.lock().unwrap();
             let mut changed = HashSet::new();
             let mut planned = Vec::new();
@@ -304,14 +317,20 @@ impl Filesystem {
                 state.base = state.visible.clone();
                 return Ok(state.base.clone());
             };
-            (plan, planned, state.visible.clone(), state.generation)
+            (
+                plan,
+                planned,
+                state.visible.clone(),
+                state.generation,
+                state.raw.clone(),
+            )
         };
         let store = visible.store().clone();
 
         let mut files = Vec::new();
         pending(&plan, &RepoPathBuf::root(), &mut files);
         let written: HashMap<Ino, Written> = futures::stream::iter(files)
-            .map(|(path, plan)| write(&store, path, plan))
+            .map(|(path, plan)| write(&store, raw.as_ref(), path, plan))
             .buffer_unordered(store.concurrency().max(1))
             .map_ok(|written| (written.ino, written))
             .try_collect()

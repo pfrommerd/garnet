@@ -1,12 +1,14 @@
-//! Git IDs with Garnet-native records, bounded packs, and file shards.
+//! Native records, bounded packs, and content-addressed file chunks.
+
+mod native_blob;
+mod rope;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read as _, Seek as _, Write as _};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures::{AsyncRead, AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryStreamExt as _};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
@@ -99,7 +101,10 @@ fn header(id: &Oid, data: &[u8]) -> OdbResult<(Kind, u8, u64)> {
     if data.len() < HEADER
         || &data[..5] != b"GNCT\x01"
         || data[7] != 0
-        || !matches!(data[6], RAW | SHARDED)
+        || !matches!(
+            data[6],
+            RAW | SHARDED | native_blob::DIRECT | native_blob::INDIRECT | rope::ENCODING
+        )
     {
         return Err(corrupt(id, "invalid content header"));
     }
@@ -195,9 +200,9 @@ pub struct BlobReader {
 #[derive(Debug)]
 enum Payload {
     Raw(Bytes),
+    Tree(rope::Tree),
     Sharded {
-        archive: Bytes,
-        shard_size: u64,
+        entries: Vec<(u64, Oid)>,
         length: u64,
     },
 }
@@ -215,8 +220,12 @@ fn sharded(id: &Oid, archive: Bytes) -> OdbResult<Payload> {
         return Err(corrupt(id, "invalid shard manifest"));
     }
     Ok(Payload::Sharded {
-        archive,
-        shard_size,
+        entries: manifest
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (((i as u64 + 1) * shard_size).min(length), *id))
+            .collect(),
         length,
     })
 }
@@ -226,10 +235,15 @@ impl BlobReader {
         self.size
     }
 
-    pub fn read_unit(&self) -> u64 {
+    /// End a sequential read on a chunk boundary, batching small remote reads.
+    pub(crate) fn batch_end(&self, offset: u64) -> u64 {
         match &self.data {
-            Payload::Raw(_) => self.size.max(1),
-            Payload::Sharded { shard_size, .. } => *shard_size,
+            Payload::Raw(_) => self.size,
+            Payload::Tree(_) => offset.saturating_add(256 * 1024).min(self.size),
+            Payload::Sharded { entries, .. } => {
+                let target = offset.saturating_add(256 * 1024).min(self.size);
+                entries[entries.partition_point(|(end, _)| *end < target)].0
+            }
         }
     }
 
@@ -255,50 +269,53 @@ impl Payload {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        match self {
-            Self::Raw(data) => Ok(vec![data.slice(range.start as usize..range.end as usize)]),
-            Self::Sharded {
-                archive,
-                shard_size,
-                length,
-            } => {
-                let manifest = BlobManifest::access_record(archive)?;
-                let indices = range.start / shard_size..=(range.end - 1) / shard_size;
-                futures::stream::iter(indices.map(|i| {
-                    let shard = manifest.chunks[i as usize];
-                    let start = i * shard_size;
-                    let size = (*length - start).min(*shard_size);
-                    let begin = range.start.saturating_sub(start) as usize;
-                    let end = (range.end - start).min(size) as usize;
-                    async move {
-                        let cached = chunks.lock().unwrap().get(&shard);
-                        let bytes = match cached {
-                            Some(data) => data,
-                            None => {
-                                let data = remote
-                                    .get_immutable(&key("chunks", &shard))
-                                    .await?
-                                    .ok_or_else(|| corrupt(id, "missing shard"))?;
-                                if data.len() as u64 == size {
-                                    chunks
-                                        .lock()
-                                        .unwrap()
-                                        .insert(shard, data.len(), data.clone());
-                                }
-                                data
-                            }
-                        };
-                        if bytes.len() as u64 != size {
-                            return Err(corrupt(id, "wrong shard size"));
-                        }
-                        Ok(bytes.slice(begin..end))
-                    }
-                }))
-                .buffered(8)
-                .try_collect()
-                .await
+        let spans = match self {
+            Self::Raw(data) => {
+                return Ok(vec![data.slice(range.start as usize..range.end as usize)]);
             }
-        }
+            Self::Tree(tree) => tree.range(remote, range.clone()).await?,
+            Self::Sharded { entries, .. } => {
+                let first = entries.partition_point(|(end, _)| *end <= range.start);
+                let last = entries.partition_point(|(end, _)| *end < range.end);
+                (first..=last)
+                    .map(|i| {
+                        let (stop, shard) = entries[i];
+                        let start = if i == 0 { 0 } else { entries[i - 1].0 };
+                        (start, (stop - start, shard))
+                    })
+                    .collect()
+            }
+        };
+        futures::stream::iter(spans.into_iter().map(|(start, (size, shard))| {
+            let begin = range.start.saturating_sub(start) as usize;
+            let end = (range.end - start).min(size) as usize;
+            async move {
+                let cached = chunks.lock().unwrap().get(&shard);
+                let bytes = match cached {
+                    Some(data) => data,
+                    None => {
+                        let data = remote
+                            .get_immutable(&key("chunks", &shard))
+                            .await?
+                            .ok_or_else(|| corrupt(id, "missing shard"))?;
+                        if data.len() as u64 == size {
+                            chunks
+                                .lock()
+                                .unwrap()
+                                .insert(shard, data.len(), data.clone());
+                        }
+                        data
+                    }
+                };
+                if bytes.len() as u64 != size {
+                    return Err(corrupt(id, "wrong shard size"));
+                }
+                Ok(bytes.slice(begin..end))
+            }
+        }))
+        .buffered(8)
+        .try_collect()
+        .await
     }
 
     async fn full(
@@ -309,7 +326,12 @@ impl Payload {
     ) -> OdbResult<Bytes> {
         match self {
             Self::Raw(data) => Ok(data),
-            Self::Sharded { length, .. } => {
+            _ => {
+                let length = match &self {
+                    Self::Tree(t) => t.len(),
+                    Self::Sharded { length, .. } => *length,
+                    Self::Raw(_) => unreachable!(),
+                };
                 let capacity = usize::try_from(length)
                     .map_err(|_| corrupt(id, "object too large for address space"))?;
                 let mut data = Vec::new();
@@ -476,11 +498,16 @@ impl Odb {
         let payload = match encoding {
             RAW => Payload::Raw(data),
             SHARDED => sharded(id, data)?,
-            _ => unreachable!(),
+            rope::ENCODING if kind == Kind::Blob => Payload::Tree(rope::Tree::decode(id, &data)?),
+            native_blob::DIRECT | native_blob::INDIRECT if kind == Kind::Blob => {
+                self.native_manifest(id, encoding, data).await?
+            }
+            _ => return Err(corrupt(id, "invalid object encoding")),
         };
         if kind == Kind::Blob {
             let size = match &payload {
                 Payload::Raw(data) => data.len() as u64,
+                Payload::Tree(tree) => tree.len(),
                 Payload::Sharded { length, .. } => *length,
             };
             if size != git_size {
@@ -629,12 +656,17 @@ impl Odb {
 
     async fn upload_chunk(&self, chunk: Bytes) -> OdbResult<Oid> {
         let id = digest(&chunk);
-        let key = key("chunks", &id);
+        self.ensure_chunk(&id, chunk).await?;
+        Ok(id)
+    }
+
+    async fn ensure_chunk(&self, id: &Oid, chunk: Bytes) -> OdbResult<()> {
+        let key = key("chunks", id);
         // Reused chunks should not send their bytes even to a conditional PUT.
         if !self.remote.exists(&key).await? {
             self.put(&key, chunk).await?;
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Bulk imports pack small records in caller order. Large records are
@@ -744,115 +776,6 @@ impl Odb {
         }
         self.write_payload(kind, id, git_size, Bytes::copy_from_slice(payload))
             .await
-    }
-
-    pub async fn write_blob(&self, content: &[u8]) -> OdbResult<Oid> {
-        let id = gitfmt::hash_object("blob", content);
-        self.write(Kind::Blob, &id, content.len() as u64, content)
-            .await?;
-        Ok(id)
-    }
-
-    /// Stage large streams locally so the Git header can include their final
-    /// length, then hash and upload with a bounded number of buffers.
-    pub async fn write_blob_stream(
-        &self,
-        input: &mut (dyn AsyncRead + Send + Unpin),
-    ) -> OdbResult<(Oid, u64)> {
-        let cutoff = self.cap - HEADER;
-        let mut first = Vec::new();
-        (&mut *input)
-            .take((cutoff + 1) as u64)
-            .read_to_end(&mut first)
-            .await?;
-        if first.len() <= cutoff {
-            return Ok((self.write_blob(&first).await?, first.len() as u64));
-        }
-
-        let mut size = first.len() as u64;
-        let runtime = crate::remote::runtime();
-        let mut file = runtime
-            .spawn_blocking(move || -> std::io::Result<_> {
-                let mut file = tempfile::tempfile()?;
-                file.write_all(&first)?;
-                Ok(file)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-
-        loop {
-            let mut block = Vec::new();
-            (&mut *input)
-                .take(self.cap as u64)
-                .read_to_end(&mut block)
-                .await?;
-            if block.is_empty() {
-                break;
-            }
-            size = size
-                .checked_add(block.len() as u64)
-                .ok_or_else(|| std::io::Error::other("blob size overflow"))?;
-            file = runtime
-                .spawn_blocking(move || -> std::io::Result<_> {
-                    file.write_all(&block)?;
-                    Ok(file)
-                })
-                .await
-                .map_err(std::io::Error::other)??;
-        }
-
-        file = runtime
-            .spawn_blocking(move || -> std::io::Result<_> {
-                file.rewind()?;
-                Ok(file)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-        let mut hash = Sha256::new();
-        hash.update(format!("blob {size}\0"));
-        let mut chunks = Vec::new();
-        let mut offset = 0;
-        while offset < size {
-            let count = (size - offset).div_ceil(self.cap as u64).min(4);
-            let cap = self.cap;
-            let (next_file, next_offset, buffers) = runtime
-                .spawn_blocking(move || -> std::io::Result<_> {
-                    let mut buffers = Vec::new();
-                    for _ in 0..count {
-                        let len = (size - offset).min(cap as u64) as usize;
-                        let mut block = vec![0; len];
-                        file.read_exact(&mut block)?;
-                        offset += len as u64;
-                        hash.update(&block);
-                        buffers.push(Bytes::from(block));
-                    }
-                    Ok(((file, hash), offset, buffers))
-                })
-                .await
-                .map_err(std::io::Error::other)??;
-            (file, hash) = next_file;
-            offset = next_offset;
-            let ids =
-                futures::stream::iter(buffers.into_iter().map(|block| self.upload_chunk(block)))
-                    .buffered(4)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-            chunks.extend(ids);
-        }
-        let id: Oid = hash.finalize().into();
-        let manifest = BlobManifest {
-            length: size,
-            shard_size: self.cap as u32,
-            chunks,
-        }
-        .encode_record()?;
-        self.put(
-            &key("content", &id),
-            Bytes::from(record(Kind::Blob, SHARDED, size, &manifest)),
-        )
-        .await?;
-        self.known.lock().unwrap().insert(id);
-        Ok((id, size))
     }
 
     pub async fn write_tree(&self, tree: &StoredTree) -> OdbResult<Oid> {

@@ -78,6 +78,7 @@ a git remote for archival and restoration.
   packs/data/<aa>/<rest>              capped immutable packs, mapped whole
   packs/index/<nibble>/<run-id>       id -> (pack, offset, len, type, Git size)
   chunks/<aa>/<rest>                  independently addressed raw shards
+  blob-index/<aa>/<rest>              immutable AVL nodes indexing CDC chunks
   ops/operations/<aa>/<rest>          rkyv operations (content-addressed, repo-wide)
   ops/views/<aa>/<rest>               rkyv views (content-addressed, repo-wide)
   graph/segments/<hash>               jj commit-graph index segments (immutable, shared)
@@ -96,15 +97,25 @@ a git remote for archival and restoration.
   headers and optional signature. Garnet signatures cover the unsigned native record;
   imported Git signatures are separate, opaque metadata.
 - Tree IDs hash sorted entries including modes, native references and file sizes.
-  Files and symlinks continue to use SHA-256 Git blob IDs.
-- Trees, manifests, pack indexes, operations, views and head records use
+  Raw files retain SHA-256 Git blob IDs. Larger files are identified by the
+  SHA-256 of a versioned manifest of cumulative end offsets and chunk hashes.
+- Trees, legacy fixed-shard manifests, pack indexes, operations, views and head records use
   versioned rkyv archives. Tree entries carry file
   sizes (no fetch for `stat`). Small blobs are raw and may be packed by bulk
-  imports; oversized payloads use independently addressed fixed-size shards.
+  imports. The streaming blob writer uses FastCDC v2020 (16/32/64 KiB
+  minimum/target/maximum) above 65,520 bytes. New manifests use balanced
+  trees with subtree byte lengths and up to 64 chunk references per leaf.
+  Range reads descend only into overlapping subtrees. Fixed-shard and flat
+  CDC manifests remain readable; tree shape does not affect blob identity.
 - Content objects, packs, shards and pack index runs are capped at 4 MiB by
-  default. Set `GARNET_OBJECT_CAP_BYTES` (64 KiB–128 MiB) consistently across
-  writers to benchmark other caps or preserve shard reuse across edits.
-- Cost: a modified file is SHA-256 hashed in full at snapshot time.
+  default. `GARNET_OBJECT_CAP_BYTES` (64 KiB–128 MiB) changes the physical
+  storage cap, not the native file identity or CDC boundaries.
+- Snapshotting scans the modified stream once and inspects the base index.
+  After comparing chunk sequences, a contiguous edit reuses the common prefix
+  and suffix subtrees: O(log n + k) index work for k replacement chunks. The
+  first edit from a flat index builds the tree in full. Chunk IDs present in
+  the base manifest need neither a remote existence check nor an upload. Git projection
+  derives Git blob IDs from the bytes at the interoperability boundary.
 
 ### Object lookup
 

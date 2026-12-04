@@ -1768,6 +1768,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastcdc"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf51ceb43e96afbfe4dd5c6f6082af5dfd60e220820b8123792d61963f2ce6bc"
+dependencies = [
+ "futures",
+]
+
+[[package]]
 name = "faster-hex"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2191,6 +2200,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "bytes",
+ "fastcdc",
  "futures",
  "garnet-repo",
  "garnet-search",

@@ -160,19 +160,19 @@ impl Backend for S3Backend {
             .ok_or_else(|| not_found(id))?;
         let stream = stream::try_unfold((reader, 0u64), |(reader, offset)| async move {
             if offset == reader.size() {
-                return Ok(None);
+                return Ok::<_, std::io::Error>(None);
             }
-            let end = (offset + reader.read_unit()).min(reader.size());
-            let mut parts = reader
+            let end = reader.batch_end(offset);
+            let parts = reader
                 .read_range(offset..end)
                 .await
                 .map_err(std::io::Error::other)?;
             Ok(Some((
-                parts.pop().expect("one nonempty read unit"),
+                stream::iter(parts.into_iter().map(Ok)),
                 (reader, end),
             )))
         });
-        Ok(Box::pin(stream.into_async_read()))
+        Ok(Box::pin(stream.try_flatten().into_async_read()))
     }
 
     async fn write_file(
@@ -329,6 +329,18 @@ impl Backend for S3Backend {
 
 #[async_trait]
 impl garnet_repo::RawBackend for S3Backend {
+    async fn write_blob_from_base(
+        &self,
+        input: &mut (dyn AsyncRead + Send + Unpin),
+        base: &garnet_repo::BlobId,
+    ) -> std::io::Result<FileId> {
+        let (id, size) = self
+            .odb
+            .write_blob_from_base(input, Some(base))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(gitfmt::make_file_id(&id, size))
+    }
     async fn open_blob(
         &self,
         id: &garnet_repo::BlobId,

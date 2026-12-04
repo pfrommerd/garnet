@@ -655,7 +655,7 @@ fn web_working_copy_actions_and_empty_history() {
         run(&["bookmark", "create", "base", "-r", "@"]);
         assert!(action("new", &working, &root).starts_with("HTTP/1.1 303"));
         let issue = run(&["issue", "new", "--title", "Preserve my file"]);
-        let file = format!("issues/{}.md", issue.split_whitespace().next().unwrap());
+        let file = format!(".issues/{}.md", issue.split_whitespace().next().unwrap());
         let contents = run(&["file", "show", "-r", "@", &file]);
         run(&["describe", "-m", "keep my change"]);
         let before = log("@", "commit_id");
@@ -857,7 +857,7 @@ fn files_written_in_a_kernel_mount_are_seen_by_commands() {
     let change = env.run(&mount, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
     let issue = env.run(&mount, &["issue", "new", "--title", "Visible in mount"]);
     let mut fields = issue.split_whitespace();
-    let issue_path = mount.join(format!("issues/{}.md", fields.next().unwrap()));
+    let issue_path = mount.join(format!(".issues/{}.md", fields.next().unwrap()));
     let base = fields.next().unwrap();
     assert!(std::fs::read_to_string(issue_path).unwrap().contains("Visible in mount"));
     let (_server, addr) = start_web(&env, &mount, &["web"]);

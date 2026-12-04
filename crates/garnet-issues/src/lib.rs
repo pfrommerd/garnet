@@ -39,10 +39,10 @@ fn new_comment_id() -> String {
 }
 pub fn path(id: &str) -> Option<String> {
     id.parse::<IssueId>().ok()?;
-    Some(format!("issues/{id}.md"))
+    Some(format!(".issues/{id}.md"))
 }
 pub fn id_from_path(p: &str) -> Option<&str> {
-    let id = p.strip_prefix("issues/")?.strip_suffix(".md")?;
+    let id = p.strip_prefix(".issues/")?.strip_suffix(".md")?;
     path(id)?;
     Some(id)
 }
@@ -387,7 +387,7 @@ mod tests {
             "issue_01H5FSKFSKEFP8QWNSYZ5HJ55T",
             "issue_81h5fskfskefp8qwnsyz5hj55t",
         ] {
-            assert!(id_from_path(&format!("issues/{invalid}.md")).is_none());
+            assert!(id_from_path(&format!(".issues/{invalid}.md")).is_none());
         }
     }
 

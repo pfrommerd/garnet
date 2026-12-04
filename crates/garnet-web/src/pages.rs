@@ -523,7 +523,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                     let mut snippet = snippet;
                     let mut meta = None;
                     let (url, label) = if let Some(p) = path.as_deref()
-                        && p.starts_with("issues/")
+                        && p.starts_with(".issues/")
                     {
                         let Some(id) = garnet_issues::id_from_path(p) else {
                             continue;

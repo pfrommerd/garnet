@@ -134,7 +134,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("src/demo.rs", &b"/* multiline\r\n<continued> */\r\nfn main() {}"[..]),
         ("image.bin", &b"\0not text\n"[..]),
-        ("issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();

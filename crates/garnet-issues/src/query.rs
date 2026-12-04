@@ -100,10 +100,10 @@ impl Query {
     pub fn files(&self, mut q: FileQuery, issues: bool) -> FileQuery {
         q.context = true;
         if self.get("type") == "file" {
-            q.exclude_subtree = Some("issues".into());
+            q.exclude_subtree = Some(".issues".into());
         }
         if issues {
-            q.subtree = Some("issues".into());
+            q.subtree = Some(".issues".into());
         }
         for (k, v) in &self.filters {
             match k.as_str() {

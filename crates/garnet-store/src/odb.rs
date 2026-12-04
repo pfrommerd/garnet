@@ -19,6 +19,8 @@ use crate::remote::{Remote, RemoteError};
 
 #[derive(Debug, Error)]
 pub enum OdbError {
+    #[error("Missing revision")]
+    MissingRevision,
     #[error(transparent)]
     Remote(#[from] RemoteError),
     #[error(transparent)]
@@ -27,29 +29,30 @@ pub enum OdbError {
     Archive(#[from] std::io::Error),
     #[error("Corrupt stored object {id}: {reason}")]
     Corrupt { id: String, reason: &'static str },
-    #[error("Object {id} is a {actual:?}, expected a {expected:?}")]
-    WrongKind {
-        id: String,
-        expected: Kind,
-        actual: Kind,
-    },
 }
 
 pub type OdbResult<T> = Result<T, OdbError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Commit = 1,
     Tree = 2,
     Blob = 3,
+    Meta = 4,
+    History = 5,
 }
 
 impl Kind {
-    pub fn git_name(self) -> &'static str {
+    fn key(self, id: &Oid) -> String {
+        key(&format!("content/{}", self.name()), id)
+    }
+    pub fn name(self) -> &'static str {
         match self {
             Self::Commit => "commit",
             Self::Tree => "tree",
             Self::Blob => "blob",
+            Self::Meta => "meta",
+            Self::History => "history",
         }
     }
     fn from_byte(byte: u8) -> Option<Self> {
@@ -57,6 +60,8 @@ impl Kind {
             1 => Some(Self::Commit),
             2 => Some(Self::Tree),
             3 => Some(Self::Blob),
+            4 => Some(Self::Meta),
+            5 => Some(Self::History),
             _ => None,
         }
     }
@@ -76,30 +81,19 @@ fn corrupt(id: &Oid, reason: &'static str) -> OdbError {
     }
 }
 
-fn check_kind(id: &Oid, actual: Kind, expected: Kind) -> OdbResult<()> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(OdbError::WrongKind {
-            id: gitfmt::hex(id),
-            expected,
-            actual,
-        })
-    }
-}
-
-fn record(kind: Kind, encoding: u8, git_size: u64, payload: &[u8]) -> Vec<u8> {
+fn record(encoding: u8, git_size: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(b"GNCT");
-    out.extend_from_slice(&[1, kind as u8, encoding, 0]);
+    out.extend_from_slice(&[2, 0, encoding, 0]);
     out.extend_from_slice(&git_size.to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-fn header(id: &Oid, data: &[u8]) -> OdbResult<(Kind, u8, u64)> {
+fn header(id: &Oid, data: &[u8]) -> OdbResult<(u8, u64)> {
     if data.len() < HEADER
-        || &data[..5] != b"GNCT\x01"
+        || &data[..5] != b"GNCT\x02"
+        || data[5] != 0
         || data[7] != 0
         || !matches!(
             data[6],
@@ -108,9 +102,8 @@ fn header(id: &Oid, data: &[u8]) -> OdbResult<(Kind, u8, u64)> {
     {
         return Err(corrupt(id, "invalid content header"));
     }
-    let kind = Kind::from_byte(data[5]).ok_or_else(|| corrupt(id, "unknown object kind"))?;
+
     Ok((
-        kind,
         data[6],
         u64::from_le_bytes(data[8..HEADER].try_into().unwrap()),
     ))
@@ -130,14 +123,13 @@ struct Location {
     pack: Oid,
     offset: usize,
     length: usize,
-    kind: Kind,
     git_size: u64,
 }
 
 #[derive(Debug, Default)]
 struct Index {
     loaded: HashSet<String>,
-    records: HashMap<Oid, Location>,
+    records: HashMap<(Kind, Oid), Location>,
 }
 
 #[derive(Debug)]
@@ -179,9 +171,11 @@ impl<T: Clone> Recent<T> {
 pub struct Odb {
     remote: Arc<Remote>,
     cap: usize,
-    known: Mutex<HashSet<Oid>>,
+    known: Mutex<HashSet<(Kind, Oid)>>,
     index: Mutex<Index>,
     refresh: [tokio::sync::Mutex<()>; 16],
+    meta: Mutex<Recent<Arc<crate::native::Metadata>>>,
+    revisions: Mutex<Recent<crate::native::Revision>>,
     packs: Mutex<Recent<Bytes>>,
     trees: Mutex<Recent<MappedTree>>,
     chunks: Arc<Mutex<Recent<Bytes>>>,
@@ -365,6 +359,8 @@ impl Odb {
             known: Mutex::default(),
             index: Mutex::default(),
             refresh: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            meta: Mutex::new(Recent::new()),
+            revisions: Mutex::new(Recent::new()),
             packs: Mutex::new(Recent::new()),
             trees: Mutex::new(Recent::new()),
             chunks: Arc::new(Mutex::new(Recent::new())),
@@ -375,8 +371,13 @@ impl Odb {
         &self.remote
     }
 
-    fn location(&self, id: &Oid) -> Option<Location> {
-        self.index.lock().unwrap().records.get(id).cloned()
+    fn location(&self, kind: Kind, id: &Oid) -> Option<Location> {
+        self.index
+            .lock()
+            .unwrap()
+            .records
+            .get(&(kind, *id))
+            .cloned()
     }
 
     fn add_index(&self, shard: usize, name: String, bytes: &Bytes) -> OdbResult<()> {
@@ -396,12 +397,11 @@ impl Odb {
                 return Err(corrupt(&entry.oid, "invalid pack index range"));
             }
             records.push((
-                entry.oid,
+                (kind, entry.oid),
                 Location {
                     pack: entry.pack,
                     offset,
                     length,
-                    kind,
                     git_size: entry.git_size.to_native(),
                 },
             ));
@@ -412,10 +412,10 @@ impl Odb {
         Ok(())
     }
 
-    async fn refresh_index(&self, id: &Oid) -> OdbResult<()> {
+    async fn refresh_index(&self, kind: Kind, id: &Oid) -> OdbResult<()> {
         let shard = usize::from(id[0] >> 4);
         let _refresh = self.refresh[shard].lock().await;
-        if self.location(id).is_some() {
+        if self.location(kind, id).is_some() {
             return Ok(());
         }
         let prefix = format!("packs/index/{shard:x}");
@@ -468,32 +468,31 @@ impl Odb {
             return Err(corrupt(id, "truncated pack"));
         }
         let data = pack.slice(location.offset..end);
-        let (kind, encoding, size) = header(id, &data)?;
-        if kind != location.kind || size != location.git_size || encoding != RAW {
+        let (encoding, size) = header(id, &data)?;
+        if size != location.git_size || encoding != RAW {
             return Err(corrupt(id, "pack index does not match record"));
         }
         Ok(data)
     }
 
-    async fn load(&self, id: &Oid) -> OdbResult<Option<Bytes>> {
-        if let Some(location) = self.location(id) {
-            return self.from_pack(id, location).await.map(Some);
+    async fn load(&self, id: &Oid, kind: Kind) -> OdbResult<Option<Bytes>> {
+        if let Some(loc) = self.location(kind, id) {
+            return self.from_pack(id, loc).await.map(Some);
         }
-        if let Some(data) = self.remote.get_immutable(&key("content", id)).await? {
+        if let Some(data) = self.remote.get_immutable(&kind.key(id)).await? {
             return Ok(Some(data));
         }
-        self.refresh_index(id).await?;
-        match self.location(id) {
-            Some(location) => self.from_pack(id, location).await.map(Some),
-            None => Ok(None),
+        self.refresh_index(kind, id).await?;
+        if let Some(loc) = self.location(kind, id) {
+            return self.from_pack(id, loc).await.map(Some);
         }
+        Ok(None)
     }
-
-    async fn read_payload(&self, id: &Oid) -> OdbResult<Option<(Kind, u64, Payload)>> {
-        let Some(data) = self.load(id).await? else {
+    async fn read_payload(&self, id: &Oid, kind: Kind) -> OdbResult<Option<(u64, Payload)>> {
+        let Some(data) = self.load(id, kind).await? else {
             return Ok(None);
         };
-        let (kind, encoding, git_size) = header(id, &data)?;
+        let (encoding, git_size) = header(id, &data)?;
         let data = data.slice(HEADER..);
         let payload = match encoding {
             RAW => Payload::Raw(data),
@@ -514,65 +513,38 @@ impl Odb {
                 return Err(corrupt(id, "wrong blob size"));
             }
         }
-        self.known.lock().unwrap().insert(*id);
-        Ok(Some((kind, git_size, payload)))
+        self.known.lock().unwrap().insert((kind, *id));
+        Ok(Some((git_size, payload)))
     }
 
-    pub async fn read(&self, id: &Oid) -> OdbResult<Option<(Kind, Bytes)>> {
-        let Some((kind, _, payload)) = self.read_payload(id).await? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            kind,
-            payload.full(&self.remote, &self.chunks, id).await?,
-        )))
-    }
-
-    pub async fn read_header(&self, id: &Oid) -> OdbResult<Option<(Kind, u64)>> {
-        if *id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid() {
-            return Ok(Some((Kind::Tree, 0)));
-        }
-        if let Some(location) = self.location(id) {
-            return Ok(Some((location.kind, location.git_size)));
-        }
-        match self
-            .remote
-            .get_range(&key("content", id), 0..HEADER as u64)
-            .await
+    pub async fn read_size(&self, id: &Oid, kind: Kind) -> OdbResult<Option<u64>> {
+        if kind == Kind::Tree
+            && (*id == TreeRecord::empty().id() || *id == gitfmt::empty_tree_oid())
         {
-            Ok(data) => {
-                let (kind, _, size) = header(id, &data)?;
-                self.known.lock().unwrap().insert(*id);
-                Ok(Some((kind, size)))
+            return Ok(Some(0));
+        }
+        if let Some(loc) = self.location(kind, id) {
+            return Ok(Some(loc.git_size));
+        }
+        match self.remote.get_range(&kind.key(id), 0..HEADER as u64).await {
+            Ok(data) => Ok(Some(header(id, &data)?.1)),
+            Err(e) if e.is_not_found() => {
+                self.refresh_index(kind, id).await?;
+                Ok(self.location(kind, id).map(|loc| loc.git_size))
             }
-            Err(err) if err.is_not_found() => {
-                self.refresh_index(id).await?;
-                Ok(self.location(id).map(|loc| (loc.kind, loc.git_size)))
-            }
-            Err(err) => Err(err.into()),
+            Err(e) => Err(e.into()),
         }
     }
-
-    pub async fn contains(&self, id: &Oid) -> OdbResult<bool> {
-        if self.known.lock().unwrap().contains(id) || self.location(id).is_some() {
-            return Ok(true);
-        }
-        Ok(self.read_header(id).await?.is_some())
-    }
-
     pub async fn read_kind(&self, id: &Oid, expected: Kind) -> OdbResult<Option<Bytes>> {
-        let Some((kind, data)) = self.read(id).await? else {
+        let Some((_, payload)) = self.read_payload(id, expected).await? else {
             return Ok(None);
         };
-        check_kind(id, kind, expected)?;
-        Ok(Some(data))
+        Ok(Some(payload.full(&self.remote, &self.chunks, id).await?))
     }
-
     pub async fn open_blob(&self, id: &Oid) -> OdbResult<Option<BlobReader>> {
-        let Some((kind, size, data)) = self.read_payload(id).await? else {
+        let Some((size, data)) = self.read_payload(id, Kind::Blob).await? else {
             return Ok(None);
         };
-        check_kind(id, kind, Kind::Blob)?;
         Ok(Some(BlobReader {
             remote: self.remote.clone(),
             chunks: self.chunks.clone(),
@@ -646,11 +618,11 @@ impl Odb {
             (SHARDED, manifest.encode_record()?)
         };
         self.put(
-            &key("content", id),
-            Bytes::from(record(kind, encoding, git_size, &payload)),
+            &kind.key(id),
+            Bytes::from(record(encoding, git_size, &payload)),
         )
         .await?;
-        self.known.lock().unwrap().insert(*id);
+        self.known.lock().unwrap().insert((kind, *id));
         Ok(())
     }
 
@@ -678,9 +650,9 @@ impl Odb {
         let mut standalone = Vec::new();
         let mut seen = HashSet::new();
         for (kind, oid, git_size, payload) in batch {
-            if !seen.insert(oid)
-                || self.known.lock().unwrap().contains(&oid)
-                || self.location(&oid).is_some()
+            if !seen.insert((kind, oid))
+                || self.known.lock().unwrap().contains(&(kind, oid))
+                || self.location(kind, &oid).is_some()
             {
                 continue;
             }
@@ -694,7 +666,7 @@ impl Odb {
             }
             pack.resize(pack.len().next_multiple_of(16), 0);
             let offset = pack.len();
-            pack.extend_from_slice(&record(kind, RAW, git_size, &data));
+            pack.extend_from_slice(&record(RAW, git_size, &data));
             pending.push(PackedRecord {
                 oid,
                 pack: [0; 32],
@@ -771,7 +743,7 @@ impl Odb {
         git_size: u64,
         payload: &[u8],
     ) -> OdbResult<()> {
-        if self.known.lock().unwrap().contains(id) || self.location(id).is_some() {
+        if self.known.lock().unwrap().contains(&(kind, *id)) || self.location(kind, id).is_some() {
             return Ok(());
         }
         self.write_payload(kind, id, git_size, Bytes::copy_from_slice(payload))
@@ -796,11 +768,91 @@ impl Odb {
         Ok(Some(TreeRecord::checked(&data)?.to_git()?))
     }
 
-    pub async fn write_native(&self, commit: &crate::native::NativeCommit) -> OdbResult<Oid> {
+    pub async fn revision(&self, id: &Oid) -> OdbResult<crate::native::Revision> {
+        if let Some(r) = self.revisions.lock().unwrap().get(id) {
+            return Ok(r);
+        }
+        let bytes = self
+            .map_commit(id)
+            .await?
+            .ok_or(OdbError::MissingRevision)?;
+        if crate::native::Revision::id(&bytes) != *id {
+            return Err(corrupt(id, "revision hash mismatch"));
+        }
+        let r = crate::native::Revision::decode(&bytes)?;
+        if r.signature.as_ref().is_none_or(Vec::is_empty) {
+            return Err(corrupt(id, "unsigned revision"));
+        }
+        self.revisions
+            .lock()
+            .unwrap()
+            .insert(*id, bytes.len(), r.clone());
+        Ok(r)
+    }
+    pub async fn metadata(
+        &self,
+        id: crate::native::MetaId,
+    ) -> OdbResult<Arc<crate::native::Metadata>> {
+        if let Some(m) = self.meta.lock().unwrap().get(&id.0) {
+            return Ok(m);
+        }
+        let bytes = self
+            .read_kind(&id.0, Kind::Meta)
+            .await?
+            .ok_or_else(|| corrupt(&id.0, "missing metadata"))?;
+        let m = Arc::new(crate::native::Metadata::decode(id, &bytes)?);
+        self.meta
+            .lock()
+            .unwrap()
+            .insert(id.0, bytes.len(), m.clone());
+        Ok(m)
+    }
+    pub(super) async fn publish_metadata(&self, prepared: PreparedMetadata) -> OdbResult<()> {
+        if let Some((metadata, bytes)) = prepared.new_object {
+            let id = prepared.id;
+            self.write(Kind::Meta, &id.0, bytes.len() as u64, &bytes)
+                .await?;
+            self.meta
+                .lock()
+                .unwrap()
+                .insert(id.0, bytes.len(), Arc::new(metadata));
+        }
+        Ok(())
+    }
+    pub async fn write_native(&self, commit: &crate::native::Revision) -> OdbResult<Oid> {
+        if commit.signature.as_ref().is_none_or(Vec::is_empty) {
+            return Err(std::io::Error::other("new commits require signed history roots").into());
+        }
         let data = commit.encode()?;
-        let id = crate::native::NativeCommit::id(&data);
-        self.write_payload(Kind::Commit, &id, data.len() as u64, data.into())
+        let id = crate::native::Revision::id(&data);
+        let size = data.len();
+        self.write_payload(Kind::Commit, &id, size as u64, data.into())
             .await?;
+        self.revisions
+            .lock()
+            .unwrap()
+            .insert(id, size, commit.clone());
         Ok(id)
+    }
+}
+
+/// Only newly interned metadata needs to be published before the signed revision.
+pub(super) struct PreparedMetadata {
+    pub id: crate::native::MetaId,
+    new_object: Option<(crate::native::Metadata, Vec<u8>)>,
+}
+impl PreparedMetadata {
+    pub fn reuse(id: crate::native::MetaId) -> Self {
+        Self {
+            id,
+            new_object: None,
+        }
+    }
+    pub fn new(metadata: crate::native::Metadata) -> std::io::Result<Self> {
+        let bytes = metadata.encode()?;
+        Ok(Self {
+            id: crate::native::Metadata::id(&bytes),
+            new_object: Some((metadata, bytes)),
+        })
     }
 }

@@ -5,6 +5,22 @@ mod wasm;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 
+/// Readable without JavaScript. The browser can enhance labeled blocks later.
+pub fn plain_fence(info: &str, code: &str) -> String {
+    use pulldown_cmark_escape::escape_html;
+    let lang = info.trim().split([' ', '\t', ',']).next().unwrap_or("");
+    let mut html = String::from("<pre><code");
+    if !lang.is_empty() {
+        html.push_str(" data-fence-language=\"");
+        escape_html(&mut html, lang).unwrap();
+        html.push('"');
+    }
+    html.push('>');
+    escape_html(&mut html, code).unwrap();
+    html.push_str("</code></pre>\n");
+    html
+}
+
 /// `fence` supplies trusted HTML for a fenced code block.
 pub fn render(text: &str, mut fence: impl FnMut(&str, &str) -> String) -> String {
     let (mut output, text) = frontmatter::split(text).unwrap_or_else(|| (String::new(), text));

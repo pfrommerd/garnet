@@ -8,7 +8,7 @@ use bytes::Bytes;
 pub type BlobId = [u8; 32];
 
 #[async_trait]
-pub trait RawBackend: Send + Sync {
+pub trait RawBackend: crate::records::NativeObjects {
     /// Write an edited file, reusing chunks known to exist in its committed base.
     async fn write_blob_from_base(
         &self,

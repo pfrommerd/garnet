@@ -1,6 +1,7 @@
 //! External commit aliases share the socket session with jj's stores.
 use super::Connection;
 use async_trait::async_trait;
+use garnet_repo::native::{HistoryId, MetaId, Metadata};
 use garnet_repo::records::{CommitAliases, RecordId};
 use std::io;
 
@@ -40,5 +41,23 @@ impl Connection {
         })
         .await
         .map_err(io::Error::other)
+    }
+}
+#[async_trait]
+impl garnet_repo::records::NativeObjects for Connection {
+    async fn read_history(&self, id: HistoryId) -> io::Result<Vec<u8>> {
+        self.call(move |rpc, ctx| async move { rpc.read_history(ctx, id).await })
+            .await
+            .map_err(io::Error::other)
+    }
+    async fn write_history(&self, bytes: Vec<u8>) -> io::Result<HistoryId> {
+        self.call(move |rpc, ctx| async move { rpc.write_history(ctx, bytes).await })
+            .await
+            .map_err(io::Error::other)
+    }
+    async fn read_meta(&self, id: MetaId) -> io::Result<Metadata> {
+        self.call(move |rpc, ctx| async move { rpc.read_meta(ctx, id).await })
+            .await
+            .map_err(io::Error::other)
     }
 }

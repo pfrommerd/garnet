@@ -266,11 +266,25 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             .load_at_head(Some(WorkspaceName::DEFAULT))
             .await
             .unwrap();
-        let base = current
-            .view()
-            .get_wc_commit_id(WorkspaceName::DEFAULT)
-            .unwrap()
-            .hex();
+        // Seed a change authored by someone other than the mounted editor.
+        let root = current.store().root_commit();
+        let mut tx = current.start_transaction();
+        let mut author = settings().signature();
+        author.name = "Original Author".into();
+        author.email = "original@example.org".into();
+        let seed = tx
+            .repo_mut()
+            .new_commit(vec![root.id().clone()], root.tree())
+            .set_description("Notes")
+            .set_author(author)
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut()
+            .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), seed.id().clone())
+            .unwrap();
+        let current = tx.commit("select authored change").await.unwrap();
+        let base = seed.id().hex();
         let saved = repository
             .edit_file(
                 selected,
@@ -314,6 +328,19 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             .unwrap();
         assert_eq!(amended.change_id(), original.change_id());
         assert_eq!(amended.parent_ids(), original.parent_ids());
+        assert_eq!(amended.author(), original.author());
+        let revision = garnet_repo::native::Revision::decode(
+            &amended.store_commit().secure_sig.as_ref().unwrap().data,
+        )
+        .unwrap();
+        let meta = repository
+            .aliases()
+            .read_meta(revision.metadata_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.message, b"Notes");
+        assert_eq!(meta.additional_authors.len(), 1);
+        assert_eq!(meta.additional_authors[0].email, b"test@example.com");
         assert_eq!(
             loader.op_heads_store().get_op_heads().await.unwrap().len(),
             1
@@ -664,7 +691,22 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
     let mut workspace = daemon.workspace();
     let path = mount.join("dir/file.txt");
     assert!(!path.exists());
-    write_file_in_wc(&mut workspace, "dir/file.txt", "hello from FUSE\n").block_on();
+    let repo = write_file_in_wc(&mut workspace, "dir/file.txt", "hello from FUSE\n").block_on();
+    let version = repo
+        .store()
+        .get_commit_async(
+            repo.view()
+                .get_wc_commit_id(WorkspaceName::DEFAULT)
+                .unwrap(),
+        )
+        .block_on()
+        .unwrap();
+    let expected_mtime = std::time::UNIX_EPOCH
+        + std::time::Duration::from_millis(version.committer().timestamp.timestamp.0 as u64);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        expected_mtime
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello from FUSE\n");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 16);
     assert_eq!(

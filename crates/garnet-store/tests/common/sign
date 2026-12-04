@@ -1,0 +1,3 @@
+#!/bin/sh
+# Deterministic test stand-in for the configured gpg signing command.
+exec sha256sum

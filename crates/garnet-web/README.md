@@ -44,13 +44,13 @@ The `@` distinguishes a working-copy directory from a bookmark of the same name.
 Encode a slash inside a bookmark name as `%2F`, e.g. `feature%2Fui`.
 Workspace and bookmark URLs follow their current revisions. A commit URL stays pinned;
 **Workspace → Selected commit** adds workspace context without changing the commit or file.
-History includes the selected working-copy commit even when it is empty. The **Working Copy** control beside the file breadcrumbs is a muted badge when the displayed commit is the working copy. At another commit, use **Switch** to edit it, **New** to create an empty child, or **Rebase** to move the current change onto it. These actions affect the selected workspace; browsing alone does not take snapshots or reconcile operation heads. Each directory renders its README beneath the file list. Markdown files open in **Preview**; choose **Code** for the highlighted source or the pencil to edit a text file. **Commit changes** saves the file against the displayed workspace and revision. The file editor highlights supported languages as you type using Arborium in a local Web Worker. **Create new file** at the bottom of a directory opens an unsaved draft; naming the file selects its language. Use a row’s **⋯** menu to rename or delete a file or directory. Directory deletion includes its contents. A stale edit leaves the draft open. Markdown file, issue, and comment editors share **Write** and **Rendered preview** tabs; previews are rendered in the browser using the same Markdown renderer as saved pages. Draft text is not sent when typing or switching tabs.
+History includes the selected working-copy commit even when it is empty. The **Working Copy** control beside the file breadcrumbs is a muted badge when the displayed commit is the working copy. At another commit, use **Switch** to edit it, **New** to create an empty child, or **Rebase** to move the current change onto it. These actions affect the selected workspace; browsing alone does not take snapshots or reconcile operation heads. Each directory renders its README beneath the file list. Markdown files open in **Preview**; choose **Code** for the highlighted source or the pencil to edit a text file. **Commit changes** saves the file against the displayed workspace and revision. File previews, diffs, Markdown fences, and the live editor all use Arborium in a local Web Worker. The server sends escaped plain code first, so line links and diffs work without JavaScript. The browser highlights each source version with multiline context and paints rows near the viewport. **Create new file** at the bottom of a directory opens an unsaved draft; naming the file selects its language. Use a row’s **⋯** menu to rename or delete a file or directory. Directory deletion includes its contents. A stale edit leaves the draft open. Markdown file, issue, and comment editors share **Write** and **Rendered preview** tabs; previews are rendered in the browser using the same Markdown renderer as saved pages. Draft text is not sent when typing or switching tabs.
 
 Building `garnet-web` requires Node.js 18+ with npm and the Rust `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown` with rustup). If your Rust distribution uses an external WASM linker (as in the Nix jail), put LLVM's `lld` on `PATH`. Run `cargo build -p garnet-web` from the workspace root. Cargo installs the locked npm dependencies, builds the Markdown preview and bundles the editor under its `OUT_DIR/browser/`. Changes to the inputs trigger a rebuild. The server embeds the resulting assets and needs neither npm nor a CDN at runtime. To test the generated preview, run `npm test` in that build's `OUT_DIR/browser/`.
 
 Search the selected revision from the header. Choose **Files**, **Issues**, or **Commits** in the sidebar, or type a filter such as `:type: issue :status: open :tag: backend :author: dan.pfrommer timeout`. Filters are highlighted inline and can be edited as ordinary text. Type `:` to see filter types, then type the second colon for value suggestions. Use ↑/↓ and Enter to choose a suggestion. Moving the caret does not open filter help. Multiple tag filters require all listed tags. Quotes preserve literal phrases; slash-delimited patterns enable regex search. File searches support `path:`, `-path:`, and `language:`; commit searches support `author:`, `id:`, and `change:`. Search results link to their immutable revision. File cards show neighboring lines and issue cards show the matching description or comment. Explicit file searches exclude the issue folder. Issue searches use the ordinary file index scoped to that folder.
 
-**Issues** stores each issue description as `.issues/<issue-id>.md` at the repository root. Its ID is a [TypeID](https://github.com/jetify-com/typeid) with the `issue_` prefix, for example `issue_01h5fskfskefp8qwnsyz5hj55t`. **All**, **Open**, and **Closed** update the highlighted status filter. In the issue editor, Space turns a tag into a pill; quote multi-word tags. At the bottom of a thread, **Close issue** or **Reopen issue** sits beside **Comment**. Expand **Delete issue** below the editor to confirm deletion. New issues and comments carry the configured jj identity and timestamp. Each comment lives in `.issues/<issue-id>/<comment-id>.md`, with `author` and `created` in leading frontmatter followed by the Markdown body. Comment IDs use the `comment_` TypeID prefix and remain stable across edits. Threads display comments in TypeID order. Editing a comment preserves its claimed author. The thread uses jj history to show `(edited)` and names the introducing committer or latest editor when their recorded identity differs from the claimed author.
+**Issues** stores each issue description as `.issues/<issue-id>.md` at the repository root. Its ID is a [TypeID](https://github.com/jetify-com/typeid) with the `issue_` prefix, for example `issue_01h5fskfskefp8qwnsyz5hj55t`. **All**, **Open**, and **Closed** update the highlighted status filter. In the issue editor, Space turns a tag into a pill; quote multi-word tags. At the bottom of a thread, **Close issue** or **Reopen issue** sits beside **Comment**. New issues and comments carry the configured jj identity and timestamp. Each comment lives in `.issues/<issue-id>/<comment-id>.md`, with `author` and `created` in leading frontmatter followed by the Markdown body. Comment IDs use the `comment_` TypeID prefix and remain stable across edits. Threads display comments in TypeID order. Editing a comment preserves its claimed author. The thread uses jj history to show `(edited)` and names the introducing committer or latest editor when their recorded identity differs from the claimed author.
 
 The same threads are available from the CLI without running `gn web`:
 
@@ -72,6 +72,17 @@ Garnet daemon client or object-store implementation. Topcoat renders the HTML;
 its UI button and badge are vendored and adapted to the embedded stylesheet,
 so no Node, Tailwind, or Topcoat CLI is needed to build or run Garnet.
 
+### Path history and mounted file times
+
+For new native commits, every content-tree term has a signed last-change directory. The file browser shows when the **path** last changed; the mount uses the originating commit’s timestamp for the **contents**. Renaming an unchanged file (or a directory containing it) therefore changes the web row without resetting its mounted mtime. A permission-only edit also preserves the content timestamp. For Git imports the displayed time comes from the original Git committer, not the importer's signing time. For imported snapshots, moves are identified by unambiguous disappearing/appearing values; copies and ambiguous matches start a new origin.
+
+```sh
+gn file last-change -r master crates/core/main.rs            # path origin commit ID
+gn file last-change --content -r master crates/core/main.rs  # content origin commit ID
+```
+
+V1 commits keep their IDs and signatures and use the historical lookup. To benchmark indexed reads of existing Git history, import it into a **fresh Garnet store**: fetching into a store that already has aliases for those commits will reuse them.
+
 ### Benchmark ripgrep tree navigation
 
 Start `gn web` against a store containing ripgrep and copy the root URL for its `master` bookmark. With Chromium installed, run from the repository root:
@@ -84,6 +95,16 @@ NODE_PATH=/tmp/tree-bench/node_modules CHROME=/path/to/chromium \
 ```
 
 The script opens directory and file URLs in headless Chromium and clicks a previously closed sidebar folder on a fresh file page each round. Each full navigation starts from a blank page so tearing down the previous file does not skew its successor. It reports request-to-first-byte, body transfer, HTML size, and navigation-to-first-contentful-paint (click-to-DOM-update for the fragment). Page paint can overlap transfer; the columns are not additive. One warm-up round is discarded; `RUNS` defaults to 10. Record the build profile, ripgrep revision, and store transport when comparing runs.
+
+Measured with ripgrep `3e85c6c1` (2,414 imported commits), the debug web binary, local `file://` storage, and ten warm Chromium navigations. The v1 column uses the ancestry-walk fallback; the v2 column uses a fresh import with signed history trees. Times are medians in milliseconds:
+
+| Page | V1 first byte | V2 first byte | V1 first paint | V2 first paint |
+| --- | ---: | ---: | ---: | ---: |
+| Root directory | 1,325 | 25 | 1,368 | 52 |
+| `crates/core/flags/` | 166 | 18 | 200 | 44 |
+| `crates/core/flags/defs.rs` | 202 | 202 | 392 | 392 |
+
+With syntax highlighting subsequently moved to the browser worker, `defs.rs` on the same indexed fixture took **34 ms** to first byte and **172 ms** to first paint (894 KiB of HTML, down from 1,254 KiB). First paint measures when code becomes visible, not when coloring completes.
 
 For controlled comparisons, use a **disposable clone and benchmark store**. From a clean ripgrep Git clone with a configured Git identity:
 

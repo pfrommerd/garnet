@@ -4,12 +4,13 @@ use crate::sync::{GitSyncError, other};
 use garnet_store::{
     git_metadata::{self as meta, Extra},
     gitfmt,
-    native::NativeCommit,
+    native::Revision,
 };
 use jj_lib::{backend::ChangeId, object_id::ObjectId as _};
 
 pub fn attach(
-    record: &mut NativeCommit,
+    record: &mut Revision,
+    primary: &jj_lib::backend::Signature,
     headers: &[u8],
     fmt: gix::hash::Kind,
 ) -> Result<(), GitSyncError> {
@@ -36,7 +37,7 @@ pub fn attach(
         .next()
         .and_then(|f| f.strip_prefix(b"author "))
         .ok_or_else(|| other("missing Git author"))?;
-    if author != gitfmt::signature_to_git(&record.author.to_jj()) {
+    if author != gitfmt::signature_to_git(primary) {
         extra.author_spelling = Some(author.to_vec());
     }
     let committer = fields

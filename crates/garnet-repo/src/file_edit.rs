@@ -220,6 +220,7 @@ pub async fn save(
     let amended = tx
         .repo_mut()
         .rewrite_commit(&current)
+        .set_author(current.author().clone())
         .set_tree(tree.write_tree().await?)
         .write()
         .await?;

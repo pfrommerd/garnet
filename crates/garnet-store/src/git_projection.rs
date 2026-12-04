@@ -1,7 +1,7 @@
 //! Git projection for exact import comparisons and object export.
 use crate::{
     gitfmt::{self, Oid},
-    native::NativeCommit,
+    native::Revision,
 };
 use futures::AsyncReadExt as _;
 use garnet_repo::{Result, records::CommitAliases};
@@ -23,19 +23,26 @@ pub trait Sink {
 }
 
 pub fn render(
+    objects: &dyn garnet_repo::records::NativeObjects,
     c: &Commit,
     tree: Id,
     parents: &[Id],
     fmt: Format,
     original: Option<Id>,
 ) -> Result<Vec<u8>> {
-    let native = NativeCommit::from_jj(c)?;
+    let native = c
+        .secure_sig
+        .as_ref()
+        .map(|sig| Revision::decode(&sig.data))
+        .transpose()?;
     use crate::git_metadata::{COMMITTER, EXTRA, Extra, SIGNATURE, get};
-    let extra = get(&native, EXTRA)
+    let extra = native
+        .as_ref()
+        .and_then(|r| get(r, EXTRA))
         .map(Extra::decode)
         .transpose()?
         .unwrap_or_default();
-    if let Some(committer) = get(&native, COMMITTER)
+    if let Some(committer) = native.as_ref().and_then(|r| get(r, COMMITTER))
         && extra.sha256 == (fmt == Format::Sha256)
     {
         let mut raw = format!("tree {tree}\n").into_bytes();
@@ -52,12 +59,12 @@ pub fn render(
         raw.extend(committer);
         raw.push(b'\n');
         raw.extend(extra.before_signature);
-        if let Some(sig) = get(&native, SIGNATURE) {
+        if let Some(sig) = native.as_ref().and_then(|r| get(r, SIGNATURE)) {
             raw.extend(sig);
         }
         raw.extend(extra.after_signature);
         raw.push(b'\n');
-        raw.extend(&native.message);
+        raw.extend(c.description.as_bytes());
         let actual = gix_object::compute_hash(fmt, Kind::Commit, &raw)?;
         if original.is_some_and(|expected| actual != expected) {
             return Err("cannot reconstruct original Git commit".into());
@@ -73,10 +80,45 @@ pub fn render(
     raw.extend(b"\ncommitter ");
     raw.extend(gitfmt::signature_to_git(&c.committer));
     raw.extend(format!("\nchange-id {}\n\n", c.change_id.reverse_hex()).bytes());
-    raw.extend(&native.message);
+    raw.extend(c.description.as_bytes());
+    if let Some(r) = native {
+        let metadata = block_on(objects.read_meta(r.metadata_id))?;
+        append_credits(&mut raw, &c.description, &metadata.additional_authors);
+    }
     Ok(raw)
 }
 
+/// Append only missing trailers, keeping any existing trailer paragraph contiguous.
+fn append_credits(raw: &mut Vec<u8>, description: &str, authors: &[crate::native::Person]) {
+    if authors.is_empty() {
+        return;
+    }
+    let trailers = jj_lib::trailer::parse_description_trailers(description);
+    let mut first = true;
+    for p in authors {
+        let value = format!(
+            "{} <{}>",
+            gitfmt::sanitize_ident(&String::from_utf8_lossy(&p.name)),
+            gitfmt::sanitize_ident(&String::from_utf8_lossy(&p.email))
+        );
+        if trailers
+            .iter()
+            .any(|t| t.key.eq_ignore_ascii_case("Co-authored-by") && t.value == value)
+        {
+            continue;
+        }
+        if first && !description.is_empty() {
+            let end = raw.len() - description.len() + description.trim_end_matches('\n').len();
+            raw.truncate(end);
+            raw.push(b'\n');
+            if trailers.is_empty() {
+                raw.push(b'\n')
+            }
+        }
+        first = false;
+        raw.extend(format!("Co-authored-by: {value}\n").bytes());
+    }
+}
 /// Remove complete header fields (including continuation lines), never message text.
 fn without_headers(raw: &[u8], names: &[&[u8]]) -> Result<Vec<u8>> {
     let end = raw
@@ -299,6 +341,7 @@ impl<'a> Projector<'a> {
             let parents = parents.iter().map(|p| self.commits[p]).collect::<Vec<_>>();
             let native_sig = c.secure_sig.as_ref();
             let bytes = render(
+                self.aliases,
                 &c,
                 tree,
                 &parents,

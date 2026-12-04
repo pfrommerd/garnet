@@ -1,7 +1,7 @@
 pub(crate) mod editor;
 mod file_icons;
 mod issue_ui;
-mod syntax;
+use similar::DiffableStr as _;
 
 use repository::PatchRow;
 
@@ -344,16 +344,17 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
         .body(Body::empty())?)
 }
 
-async fn highlighted(cx: &Cx, text: &str, pattern: Option<&regex::Regex>) -> Result {
-    let mut chunks = Vec::new();
+async fn search_excerpt(cx: &Cx, text: &str, pattern: Option<&regex::Regex>) -> Result {
+    // Preserve the search engine's regex semantics; the client paints the hits.
+    let mut runs = Vec::new();
     let mut end = 0;
     if let Some(pattern) = pattern {
         for m in pattern.find_iter(text).filter(|m| !m.is_empty()) {
-            chunks.push((&text[end..m.start()], m.as_str()));
+            runs.push(format!("{}:{}",text[end..m.start()].encode_utf16().count(),m.as_str().encode_utf16().count()));
             end = m.end();
         }
     }
-    view! {cx => for (before,hit) in chunks {(before)<mark>(hit)</mark>} (&text[end..])}
+    view! {cx => <span data-search-runs=(runs.join(","))>(text)</span>}
 }
 #[page("/search")]
 pub(crate) async fn search(cx: &Cx) -> Result {
@@ -591,7 +592,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             if pending { <p>"Indexing this revision. "<a href=(page_link(offset))>"Refresh"</a></p> }
             if searched && !pending && error.is_none() && rows.is_empty() { <p>"No matches."</p> }
             if let Some(err)=error { <p>(err)</p> }
-            <ul>for (url,label,text,meta) in rows { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(highlighted(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(highlighted(cx,&text,pattern.as_ref()).await?)</pre>}</li> }</ul>
+            <ul>for (url,label,text,meta) in rows { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> }</ul>
             if let Some(n)=next { <a class="button" href=(page_link(n))>"Next page"</a> }
         </section>
     }?;
@@ -831,8 +832,8 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
         Content::Directory(_) if editing.is_some() => editor::file(cx,path,links,"",true).await?,
         Content::Directory(entries) => {
             let writable = scope.is_some() && !is_root(commit);
-            let create = view! {cx => <a class="entry-name create-file" href=(links.file_view(path,"new"))><span class="entry-icon" aria-hidden="true"></span><span>"Create new file"</span></a>}?;
-            let changes = repository::last_changes(commit, path, &entries).await?;
+            let create = view! {cx => <a class="entry-name create-file" href=(links.file_view(path,"new"))><span>"Create new file"</span></a>}?;
+            let changes = repository::last_changes(app_context::<Sources>(cx),commit, path, &entries).await?;
             let now = jj_lib::backend::Timestamp::now().timestamp.0;
             let mut readme = None;
             if let Some(entry) = entries
@@ -873,7 +874,7 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                     <tbody>
                         if let Some(parent) = path.parent() { <tr><td class="row-link" colspan=(if writable {"4"} else {"3"})><a href=(links.tree(parent)) aria-label="Parent directory">"↰　.."</a></td></tr> }
                         for (entry, changed) in entries.iter().zip(&changes) {
-                            let timestamp = changed.committer().timestamp;
+                            let timestamp = garnet_repo::history::change_time(changed);
                             <tr>
                                 <td><a class="entry-name" href=(links.tree(&entry.path)) title=(&entry.name)><span class="entry-icon">(file_icons::icon(cx, entry).await?)</span><span>(&entry.name)</span></a></td>
                                 <td><a href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a></td>
@@ -881,10 +882,10 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                                 if writable { <td class="actions-column">(editor::actions(cx,links,&entry.path,entry.kind).await?)</td> }
                             </tr>
                         }
+                        if entries.is_empty() { <tr><td colspan=(if writable {"4"} else {"3"})><span class="muted">"This directory is empty."</span></td></tr> }
                         if writable { <tr><td class="row-link" colspan="4">(create)</td></tr> }
                     </tbody>
                 </table>
-                if entries.is_empty() { <p class="message muted">"This directory is empty."</p> }
             }?;
             view! { cx =>
                 if path.is_root() {
@@ -916,11 +917,11 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                         if scope.is_some() { <a class="button edit-pencil" aria-label="Edit file" title="Edit file" href=(links.file_view(path,"edit"))><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5 4 4 M3 21l5-1L21 7a2.8 2.8 0 0 0-4-4L4 16z"></path></svg></a> }
                     </div>
                     if render { <div class="prose">(markdown(&text))</div> } else {
-                    <div class="source" tabindex="0" aria-label="Source code">
+                    <div class="source" data-source-path=(path.as_internal_file_string()) tabindex="0" aria-label="Source code">
                         <ol>
-                            for (index, line) in syntax::file_lines(path.as_internal_file_string(), &text).iter().take(LINE_LIMIT).enumerate() {
+                            for (index, line) in text.tokenize_lines().into_iter().take(LINE_LIMIT).enumerate() {
                                 let anchor = format!("L{}", index + 1);
-                                <li id=(&anchor)><a class="line-number" href=(format!("#{anchor}"))>(index + 1)</a><code>(line)</code></li>
+                                <li id=(&anchor)><a class="line-number" href=(format!("#{anchor}"))>(index + 1)</a><code>(line.trim_end_matches(['\r','\n']))</code></li>
                             }
                         </ol>
                     </div>
@@ -1140,15 +1141,16 @@ pub(crate) async fn commit_page(cx: &Cx) -> Result {
                 <h3 class="panel-heading mono">(path.as_internal_file_string())</h3>
                 match patch {
                     Ok(patch) => {
-                        let old = syntax::file_lines(path.as_internal_file_string(), &patch.before);
-                        let new = syntax::file_lines(path.as_internal_file_string(), &patch.after);
-                        <div class="patch-lines mono" tabindex="0" aria-label="Unified diff">
+                        let old = patch.before.tokenize_lines();
+                        let new = patch.after.tokenize_lines();
+                        <div class="patch-lines mono" data-source-path=(path.as_internal_file_string()) tabindex="0" aria-label="Unified diff">
+                            <template data-version="old">(&patch.before)</template><template data-version="new">(&patch.after)</template>
                             for row in &patch.rows {
                                 match row {
                                     PatchRow::Hunk(header) => { <div class="hunk">(header)</div> }
-                                    PatchRow::Addition(i) => { <div class="addition">"+" (&new[*i])</div> }
-                                    PatchRow::Deletion(i) => { <div class="deletion">"-" (&old[*i])</div> }
-                                    PatchRow::Context(i) => { <div class="context">" " (&new[*i])</div> }
+                                    PatchRow::Addition(i) => { <div class="addition">"+"<span data-new=(i)>(new[*i].trim_end_matches(['\r','\n']))</span></div> }
+                                    PatchRow::Deletion(i) => { <div class="deletion">"-"<span data-old=(i)>(old[*i].trim_end_matches(['\r','\n']))</span></div> }
+                                    PatchRow::Context(i) => { <div class="context">" "<span data-new=(i)>(new[*i].trim_end_matches(['\r','\n']))</span></div> }
                                     PatchRow::MissingNewline => { <div class="context">"\\ No newline at end of file"</div> }
                                 }
                             }
@@ -1499,5 +1501,5 @@ impl NodeViewParts for SafeMarkdown {
 }
 
 fn markdown(text: &str) -> SafeMarkdown {
-    SafeMarkdown(garnet_markdown::render(text, syntax::fence))
+    SafeMarkdown(garnet_markdown::render(text, garnet_markdown::plain_fence))
 }

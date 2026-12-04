@@ -193,7 +193,7 @@ impl CommandRepository for Loader {
         let checkout = matches!(heads,Heads::Workspace(id) if Some(id)==self.selected())
             .then_some((WorkspaceName::DEFAULT, self.root.as_path()));
         Ok(RepoLoader::new(
-            settings.clone(),
+            garnet_repo::revision_settings(settings)?,
             store,
             garnet_repo::checkout_path(checkout),
             Arc::new(DaemonOpStore::new(self.conn.clone())),

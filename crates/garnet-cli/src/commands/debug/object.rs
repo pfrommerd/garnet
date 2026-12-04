@@ -38,6 +38,10 @@ use crate::ui::Ui;
 #[derive(Subcommand, Clone, Debug)]
 pub enum DebugObjectArgs {
     Commit(DebugObjectCommitArgs),
+    /// Read the immutable author list and description by metadata ID.
+    Meta {
+        id: garnet_repo::native::MetaId,
+    },
     File(DebugObjectFileArgs),
     Operation(DebugObjectOperationArgs),
     Symlink(DebugObjectSymlinkArgs),
@@ -115,10 +119,41 @@ pub async fn cmd_debug_object(
 
     match args {
         DebugObjectArgs::Commit(args) => {
-            let id = CommitId::try_from_hex(&args.id)
+            let id = CommitId::try_from_hex(args.id.strip_prefix("commit_").unwrap_or(&args.id))
                 .ok_or_else(|| user_error(format!(r#"Invalid hex commit id: "{}""#, args.id)))?;
             let commit = repo_loader.store().get_commit_async(&id).await?;
-            writeln!(ui.stdout(), "{:#?}", commit.store_commit())?;
+            let data = commit.store_commit();
+            if let Some(sig) = &data.secure_sig
+                && garnet_repo::native::Revision::is_native(&sig.data)
+            {
+                let revision = garnet_repo::native::Revision::decode(&sig.data)?;
+                writeln!(ui.stdout(), "metadata: {}", revision.metadata_id)?;
+            }
+            writeln!(ui.stdout(), "{data:#?}")?;
+        }
+        DebugObjectArgs::Meta { id } => {
+            let meta = command
+                .workspace_loader()?
+                .repository()
+                .aliases()
+                .read_meta(*id)
+                .await?;
+            writeln!(
+                ui.stdout(),
+                "Author: {} <{}>",
+                String::from_utf8_lossy(&meta.author.name),
+                String::from_utf8_lossy(&meta.author.email)
+            )?;
+            for p in meta.additional_authors {
+                writeln!(
+                    ui.stdout(),
+                    "Co-author: {} <{}>",
+                    String::from_utf8_lossy(&p.name),
+                    String::from_utf8_lossy(&p.email)
+                )?;
+            }
+            writeln!(ui.stdout())?;
+            ui.stdout().write_all(&meta.message)?;
         }
         DebugObjectArgs::File(args) => {
             let path = RepoPathBuf::from_internal_string(&args.path).map_err(user_error)?;
@@ -177,7 +212,7 @@ pub async fn cmd_debug_object(
                 }
             } else {
                 let tree_id = args.id.as_ref().unwrap();
-                TreeId::try_from_hex(tree_id)
+                TreeId::try_from_hex(tree_id.strip_prefix("tree_").unwrap_or(tree_id))
                     .ok_or_else(|| user_error(format!(r#"Invalid hex tree id: "{tree_id}""#)))?
             };
             let tree = repo_loader.store().get_tree(dir, &id).await?;

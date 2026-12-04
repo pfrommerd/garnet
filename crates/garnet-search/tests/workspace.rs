@@ -17,7 +17,7 @@ use jj_lib::{
 };
 
 #[tokio::test]
-async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
+async fn streams_pinned_files_and_history_across_amendments() {
     let dir = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let mut config = StackedConfig::with_defaults();
@@ -51,6 +51,7 @@ async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
     let wc = tx
         .repo_mut()
         .new_commit(vec![parent.id().clone()], tree.write_tree().await.unwrap())
+        .set_description("Edit notes")
         .write()
         .await
         .unwrap();
@@ -80,13 +81,11 @@ async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
         .get_commit_async(&jj_lib::backend::CommitId::try_from_hex(&a.commit).unwrap())
         .await
         .unwrap();
-    assert!(
-        generated
-            .tree()
-            .path_value(&path)
-            .await
-            .unwrap()
-            .is_absent()
+    assert_eq!(generated.change_id(), wc.change_id());
+    assert_eq!(generated.parent_ids(), wc.parent_ids());
+    assert_eq!(
+        generated.tree().path_value(&path).await.unwrap(),
+        wc.tree().path_value(&path).await.unwrap()
     );
     let engine = std::sync::Arc::new(garnet_search::Index::new(cache.path()));
     let bind = || {
@@ -135,7 +134,10 @@ async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
     assert!(!current.iter().any(|e| matches!(e, Event::Hit(_))));
     let history = search
         .search_files(FileQuery {
-            scope: Scope::History { from: None },
+            // Amendments replace the revision; the earlier snapshot remains addressable.
+            scope: Scope::History {
+                from: Some(a.commit.clone()),
+            },
             ..q
         })
         .try_collect::<Vec<_>>()

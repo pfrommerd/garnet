@@ -35,16 +35,27 @@ pub fn file_url(dir: &Path) -> String {
 
 pub fn settings() -> UserSettings {
     let mut config = StackedConfig::with_defaults();
-    let layer = ConfigLayer::parse(
+    let mut layer = ConfigLayer::parse(
         ConfigSource::User,
         r#"
         user.name = "Test User"
         user.email = "test@example.com"
+        signing.backend = "gpg"
+        signing.behavior = "force"
         operation.hostname = "host"
         operation.username = "user"
         "#,
     )
     .unwrap();
+    layer
+        .set_value(
+            "signing.backends.gpg.program",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../garnet-store/tests/common/sign"
+            ),
+        )
+        .unwrap();
     config.add_layer(layer);
     UserSettings::from_config_and_home_dir(config, None).unwrap()
 }

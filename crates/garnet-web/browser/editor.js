@@ -1,6 +1,21 @@
-import {EditorView, Decoration, keymap} from '@codemirror/view';
+import {EditorView, Decoration, GutterMarker, gutter, keymap} from '@codemirror/view';
 import {StateField, StateEffect} from '@codemirror/state';
 import {defaultKeymap, history, historyKeymap} from '@codemirror/commands';
+
+// Use document line parity: CodeMirror only mounts the visible gutter rows.
+class LineNumber extends GutterMarker {
+    constructor(number) {
+        super();
+        this.number = number;
+        this.elementClass = number % 2 ? 'line-number' : 'line-number even';
+    }
+    eq(other) { return this.number === other.number; }
+    toDOM() { return document.createTextNode(String(this.number)); }
+}
+const numbers = gutter({
+    class: 'file-line-numbers',
+    lineMarker: (view, line) => new LineNumber(view.state.doc.lineAt(line.from).number),
+});
 
 const paint = StateEffect.define();
 const tokens = StateField.define({
@@ -10,11 +25,6 @@ const tokens = StateField.define({
     },
     provide: field => EditorView.decorations.from(field),
 });
-const extensions = {
-    rs:'rust', toml:'toml', md:'markdown', markdown:'markdown', mdown:'markdown', mkd:'markdown',
-    html:'html', htm:'html', css:'css', js:'javascript', mjs:'javascript', cjs:'javascript',
-    ts:'typescript', py:'python', yaml:'yaml', yml:'yaml', sql:'sql', sh:'bash', bash:'bash', json:'json',
-};
 
 function decorations(html) {
     // Measure JS string lengths (UTF-16), the coordinate system CodeMirror uses.
@@ -46,15 +56,14 @@ export function mount(form, renderLocal) {
     function schedule() {
         const current = ++version;
         clearTimeout(timer);
-        const ext = filename?.value.match(/\.([^.]+)$/)?.[1].toLowerCase();
-        const language = filename ? (Object.hasOwn(extensions,ext) ? extensions[ext] : '') : form.dataset.language;
+        const path = filename?.value ?? form.elements.path.value;
         timer = setTimeout(async () => {
             let marks = Decoration.none;
             try {
-                if (language) {
-                    const html = await renderLocal({kind:'source',language,text:field.value});
+                if (path) {
+                    const html = await renderLocal({kind:'source',path,text:field.value});
                     if (current !== version) return;
-                    marks = decorations(html);
+                    if (html) marks = decorations(html);
                 }
             } catch { /* Plain text remains editable if a grammar is unavailable. */ }
             if (current === version) view.dispatch({effects:paint.of(marks)});
@@ -63,7 +72,7 @@ export function mount(form, renderLocal) {
     const view = new EditorView({
         doc:field.value, parent:root, root,
         extensions:[
-            tokens, history(), keymap.of([...defaultKeymap,...historyKeymap]),
+            numbers, tokens, history(), keymap.of([...defaultKeymap,...historyKeymap]),
             EditorView.contentAttributes.of({'aria-label':'File contents',spellcheck:'false'}),
             EditorView.updateListener.of(update => {
                 if (!update.docChanged) return;

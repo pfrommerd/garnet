@@ -1,11 +1,10 @@
-//! Wire format of the flat import metadata. The namespace slot remains empty
-//! for compatibility with the v1 native record encoding.
-use crate::native::{Extension, NativeCommit};
+//! Revision-specific metadata used to reproduce a Git import exactly.
+use crate::native::{Extension, Revision};
 use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 use std::io;
 
-pub const COMMITTER: &[u8] = b"git-committer";
+pub use crate::native::GIT_COMMITTER as COMMITTER;
 pub const SIGNATURE: &[u8] = b"git-signature";
 pub const EXTRA: &[u8] = b"git-extra-metadata";
 
@@ -16,7 +15,7 @@ pub fn field(key: &[u8], value: Vec<u8>) -> Extension {
         value,
     }
 }
-pub fn get<'a>(c: &'a NativeCommit, key: &[u8]) -> Option<&'a [u8]> {
+pub fn get<'a>(c: &'a Revision, key: &[u8]) -> Option<&'a [u8]> {
     c.headers
         .iter()
         .find(|h| h.namespace.is_empty() && h.key == key)

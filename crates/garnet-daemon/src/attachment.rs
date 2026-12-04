@@ -13,7 +13,7 @@ use garnet_repo::{
 use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::workspaces::SecondaryWorkspaceStores;
 use jj_lib::backend::CommitId;
-use jj_lib::merged_tree::MergedTree;
+use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OpStore, OperationId};
 use jj_lib::operation::Operation;
@@ -47,7 +47,7 @@ pub(crate) struct Prepared {
     pub info: DaemonInfo,
     pub loader: RepoLoader,
     pub heads: WorkspaceHeadsHandle,
-    pub tree: MergedTree,
+    pub commit: Commit,
     pub operation: OperationId,
     pub subscription: Option<HeadSubscription>,
 }
@@ -87,11 +87,11 @@ pub(crate) async fn prepare(
     let workspace_name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let unattached = info.is_none();
     let detached = unattached || revision.is_some();
-    let (tree, operation) = tokio::task::spawn_blocking(move || {
+    let (commit, operation) = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
             if unattached {
                 return Ok((
-                    loader_for_task.store().root_commit().tree(),
+                    loader_for_task.store().root_commit(),
                     loader_for_task.op_store().root_operation_id().clone(),
                 ));
             }
@@ -152,7 +152,7 @@ pub(crate) async fn prepare(
             // Fail preparation without touching the active mount if the
             // destination checkout cannot even open its root tree.
             tree.trees().await?;
-            Ok::<_, garnet_repo::Error>((tree, repo.op_id().clone()))
+            Ok::<_, garnet_repo::Error>((commit, repo.op_id().clone()))
         })
     })
     .await??;
@@ -178,7 +178,7 @@ pub(crate) async fn prepare(
         info,
         loader,
         heads,
-        tree,
+        commit,
         operation,
         subscription,
     })
@@ -338,14 +338,16 @@ impl MountState {
                 .await
                 .map_err(other)?;
         }
-        let tree = prepared.tree.clone();
+        let commit = prepared.commit.clone();
         let detached = prepared.info.detached;
         let raw = prepared.workspaces.repository.clone();
         let (new, subscription) =
             make_shared(prepared, old.filesystem.clone(), old.shutdown.clone());
         {
             let mut active = self.active.write().unwrap();
-            old.filesystem.replace_attachment(tree, raw, detached);
+            old.filesystem
+                .replace_attachment(commit.tree(), raw, detached);
+            old.filesystem.set_history(commit);
             *active = new.clone();
         }
         self.changed.notify_waiters();
@@ -571,7 +573,7 @@ async fn read_follow_target(
     attachment: &Shared,
     name: &str,
     current: &OperationId,
-) -> garnet_repo::Result<Option<(OperationId, MergedTree)>> {
+) -> garnet_repo::Result<Option<(OperationId, Commit)>> {
     let ids = attachment.heads.get_op_heads().await?;
     let selected = select_head(attachment.op_store.as_ref(), &ids).await?;
     let Some(id) = selected.filter(|id| *id != current) else {
@@ -583,7 +585,7 @@ async fn read_follow_target(
         attachment.op_store.read_operation(id).await?,
     );
     if let Some(commit) = op.view().await?.get_wc_commit_id(WorkspaceName::new(name)) {
-        let tree = attachment.store.get_commit_async(commit).await?.tree();
+        let tree = attachment.store.get_commit_async(commit).await?;
         Ok(Some((id.clone(), tree)))
     } else {
         Ok(None)

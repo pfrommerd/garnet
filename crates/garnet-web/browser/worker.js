@@ -8,6 +8,38 @@ setConfig({
 });
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
+const extensions = {
+  rs:'rust', toml:'toml', md:'markdown', markdown:'markdown', mdown:'markdown', mkd:'markdown',
+  html:'html', htm:'html', css:'css', js:'javascript', mjs:'javascript', cjs:'javascript', jsx:'javascript',
+  ts:'typescript', tsx:'typescript', py:'python', yaml:'yaml', yml:'yaml', sql:'sql', sh:'bash', bash:'bash', json:'json',
+};
+const supported = new Set(Object.values(extensions));
+function fileLanguage(path) {
+  const name = path.split('/').pop().toLowerCase();
+  if (name === 'cargo.lock') return 'toml';
+  if (['.bashrc','.bash_profile','.profile'].includes(name)) return 'bash';
+  const ext = name.match(/\.([^.]+)$/)?.[1];
+  return Object.hasOwn(extensions,ext) ? extensions[ext] : null;
+}
+// Arborium emits escaped text and fixed <a-*> tags. Balance tags at line
+// boundaries so each row is independently paintable, even inside a comment.
+function splitLines(html) {
+  const lines = [], open = [];
+  let line = '', pos = 0;
+  for (const match of html.matchAll(/<\/?(a-[a-z0-9]+)>|\n/g)) {
+    line += html.slice(pos,match.index);
+    pos = match.index + match[0].length;
+    if (match[1]) {
+      if (match[0][1] === '/') open.pop(); else open.push(match[1]);
+      line += match[0];
+    } else {
+      lines.push(line + open.slice().reverse().map(t=>`</${t}>`).join(''));
+      line = open.map(t=>`<${t}>`).join('');
+    }
+  }
+  lines.push(line + html.slice(pos));
+  return lines;
+}
 let renderer;
 async function loadMarkdown() {
   let draft, html, fences;
@@ -33,13 +65,20 @@ async function loadMarkdown() {
     return body.replace(/<!--garnet-fence:(\d+)-->/g, (_,i)=>rendered[i]);
   };
 }
-self.onmessage = async ({data:{id, kind, language, text}}) => {
+self.onmessage = async ({data:{id, kind, path, language, text}}) => {
   try {
     let html;
     if (kind === 'markdown') {
       renderer ??= loadMarkdown().catch(err => { renderer=null; throw err; });
       html = await (await renderer)(text);
-    } else html = await highlight(language,text);
+    } else {
+      const lang = path ? fileLanguage(path) : normalizeLanguage(language || '');
+      if (supported.has(lang)) {
+        html = await highlight(lang,text);
+        if (kind === 'lines') { self.postMessage({id,lines:splitLines(html)}); return; }
+        if (kind === 'fence') html = html.replace(/\n+$/,'') + text.match(/\n*$/)[0];
+      }
+    }
     self.postMessage({id, html});
   } catch (err) { self.postMessage({id, error:err.message || 'Could not render draft.'}); }
 };

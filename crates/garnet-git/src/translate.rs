@@ -7,7 +7,7 @@ use crate::{
 use garnet_store::git_projection::{ALIASES, render};
 use garnet_store::{
     gitfmt::{self, Oid},
-    native::NativeCommit,
+    native::{Metadata, Revision},
 };
 use gix::{
     ObjectId as GitId, Repository,
@@ -252,8 +252,20 @@ impl Import<'_> {
             secure_sig: None,
         };
         self.restore_conflict(git.tree_id()?.detach(), &mut c)?;
-        let mut native = NativeCommit::from_jj(&c)?;
-        crate::import_metadata::attach(&mut native, &raw[..end], self.git.object_hash())?;
+        let metadata = Metadata::from(&c);
+        let roots = block_on(garnet_repo::history::prepare(
+            self.bridge.store.backend(),
+            self.bridge.aliases.as_ref(),
+            &c,
+        ))
+        .map_err(other)?;
+        let mut native = Revision::from_jj(&c, roots, Metadata::id(&metadata.encode()?))?;
+        crate::import_metadata::attach(
+            &mut native,
+            &c.author,
+            &raw[..end],
+            self.git.object_hash(),
+        )?;
         let signer = self.bridge.store.signer();
         if !signer.can_sign() {
             return Err(other(
@@ -265,9 +277,14 @@ impl Import<'_> {
             return Err(other("native signer returned an empty signature"));
         }
         native.signature = Some(sig);
-        let written =
-            block_on(self.bridge.store.write_commit(native.to_jj()?, None)).map_err(other)?;
+        let written = block_on(
+            self.bridge
+                .store
+                .write_commit(native.to_jj(&metadata)?, None),
+        )
+        .map_err(other)?;
         if render(
+            self.bridge.aliases.as_ref(),
             written.store_commit(),
             git.tree_id()?.detach(),
             gp,

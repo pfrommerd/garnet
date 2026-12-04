@@ -2,8 +2,10 @@
 
 pub mod checkout_edit;
 pub mod file_edit;
+pub mod history;
 pub mod index;
 mod jj;
+pub mod native;
 mod raw;
 pub mod records;
 pub mod search;
@@ -25,7 +27,7 @@ use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_store::OpStore;
 use jj_lib::submodule_store::SubmoduleStore;
 
-pub use jj::{LoaderStores, checkout_path, repo_loader};
+pub use jj::{LoaderStores, checkout_path, repo_loader, revision_settings};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -100,7 +102,11 @@ pub struct InvalidWorkspaceId;
 
 impl std::fmt::Display for WorkspaceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&jj_lib::backend::ChangeId::from(*self).reverse_hex().to_ascii_uppercase())
+        f.write_str(
+            &jj_lib::backend::ChangeId::from(*self)
+                .reverse_hex()
+                .to_ascii_uppercase(),
+        )
     }
 }
 

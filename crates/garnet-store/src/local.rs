@@ -38,7 +38,9 @@ const LOG_FILE: &str = "garnet_log";
 pub enum LocalError {
     #[error("Invalid workspace id '{0}': use letters, digits, '-' and '_'")]
     InvalidWorkspaceId(String),
-    #[error("Invalid workspace name '{0}': use up to 64 letters, digits, '-', '_' or '/', with no empty slash-separated segments")]
+    #[error(
+        "Invalid workspace name '{0}': use up to 64 letters, digits, '-', '_' or '/', with no empty slash-separated segments"
+    )]
     InvalidWorkspaceName(String),
     #[error("Workspace '{0}' does not exist in the store")]
     NoSuchWorkspace(String),
@@ -115,7 +117,14 @@ pub fn new_workspace_id() -> String {
 
 /// Validate a display name independently of filesystem IDs and operation logs.
 pub fn validate_workspace_name(name: &str) -> Result<(), LocalError> {
-    if name.len() <= 64 && name.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))) {
+    if name.len() <= 64
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    {
         Ok(())
     } else {
         Err(LocalError::InvalidWorkspaceName(name.to_owned()))
@@ -168,7 +177,12 @@ pub fn load_repo_loader(
     settings: &UserSettings,
     repo_dir: &Path,
 ) -> Result<RepoLoader, LocalError> {
-    RepoLoader::init_from_file_system(settings, repo_dir, &all_store_factories()).map_err(other)
+    RepoLoader::init_from_file_system(
+        &garnet_repo::revision_settings(settings).map_err(other)?,
+        repo_dir,
+        &all_store_factories(),
+    )
+    .map_err(other)
 }
 
 /// How to choose the workspace when setting up a local directory.

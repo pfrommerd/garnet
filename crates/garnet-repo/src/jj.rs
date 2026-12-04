@@ -90,7 +90,7 @@ impl LoaderStores {
             settings.merge_options()?,
         );
         Ok(RepoLoader::new(
-            settings.clone(),
+            revision_settings(settings)?,
             store,
             checkout_path(checkout),
             self.ops,
@@ -115,4 +115,19 @@ pub fn blob_reference(id: &jj_lib::backend::FileId) -> Option<(crate::BlobId, u6
         oid.try_into().ok()?,
         u64::from_be_bytes(size.try_into().ok()?),
     ))
+}
+
+/// Rewrites pass the predecessor to the backend so it can inherit the signed metadata.
+/// This input is consumed when writing the revision, not stored as a parent.
+pub fn revision_settings(settings: &UserSettings) -> Result<UserSettings> {
+    const KEY: &str = "experimental.record-predecessors-in-commit";
+    if settings.get_bool(KEY)? {
+        return Ok(settings.clone());
+    }
+    use jj_lib::config::{ConfigLayer, ConfigSource};
+    let mut cfg = settings.config().clone();
+    let mut layer = ConfigLayer::empty(ConfigSource::CommandArg);
+    layer.set_value(KEY, true)?;
+    cfg.add_layer(layer);
+    Ok(settings.with_new_config(cfg)?)
 }

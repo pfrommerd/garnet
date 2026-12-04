@@ -211,7 +211,342 @@ fn conflicted_commit_roundtrips() {
             .unwrap();
         assert_eq!(read.tree().tree_ids(), merged_tree.tree_ids());
         assert_eq!(read.parent_ids(), conflicted.parent_ids());
+        let native = garnet_store::native::Revision::decode(
+            &read.store_commit().secure_sig.as_ref().unwrap().data,
+        )
+        .unwrap();
+        assert_eq!(native.history.terms.len(), 3);
+        let path = jj_lib::repo_path::RepoPath::from_internal_string("f.txt").unwrap();
+        let value = read.tree().path_value(path).await.unwrap();
+        let origins = garnet_repo::history::last_changes(
+            Some(
+                other
+                    .repo
+                    .store()
+                    .backend_impl::<garnet_store::S3Backend>()
+                    .unwrap(),
+            ),
+            &read,
+            jj_lib::repo_path::RepoPath::root(),
+            &[("f.txt", &value)],
+            garnet_repo::history::Origin::Path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(origins[0].id(), read.id());
         drop(repo);
+    });
+}
+
+#[test]
+fn history_rebinds_self_and_attributes_reverts_to_the_reverting_commit() {
+    block_on(async {
+        use jj_lib::repo_path::RepoPath;
+        let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let repo = amend(
+            &ws.repo,
+            &[("dir/file", "initial"), ("old", "old")],
+            "initial",
+        )
+        .await;
+        let a = wc_commit(&repo).await;
+        let mut tx = repo.start_transaction();
+        let tree = tree_with_files(&repo, &a.tree(), &[("dir/file", "edit")]).await;
+        let b = tx
+            .repo_mut()
+            .new_commit(vec![a.id().clone()], tree)
+            .write()
+            .await
+            .unwrap();
+        let c = tx
+            .repo_mut()
+            .new_commit(vec![b.id().clone()], a.tree())
+            .write()
+            .await
+            .unwrap();
+        let d = tx
+            .repo_mut()
+            .new_commit(vec![c.id().clone()], c.tree())
+            .write()
+            .await
+            .unwrap();
+        use garnet_repo::history::{Origin, indexed_origins};
+        let top = indexed_origins(
+            Some(d.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+            &d,
+            RepoPath::root(),
+            Origin::Path,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(top["dir"], *c.id());
+        assert_eq!(top["old"], *a.id());
+        let inner = indexed_origins(
+            Some(d.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+            &d,
+            RepoPath::from_internal_string("dir").unwrap(),
+            Origin::Path,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(inner["file"], *c.id());
+        assert_eq!(
+            garnet_repo::history::root_change(&d).await.unwrap().id(),
+            c.id()
+        );
+        let mut unsigned = d.store_commit().as_ref().clone();
+        unsigned.secure_sig = None;
+        assert!(
+            repo.store()
+                .backend()
+                .write_commit(unsigned, None)
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
+fn paths_and_contents_have_independent_origins() {
+    use garnet_repo::history::{Origin, indexed_origins};
+    use jj_lib::repo_path::RepoPath;
+    block_on(async {
+        let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let repo = &ws.repo;
+        let empty = repo.store().root_commit();
+        let before = tree_with_files(
+            repo,
+            &empty.tree(),
+            &[
+                ("dir/a", "same"),
+                ("dir/b", "same"),
+                ("keep", "source"),
+                ("dup1", "?"),
+                ("dup2", "?"),
+                ("before", "old"),
+                ("dest", "original"),
+                ("replacement", "replacement"),
+                ("mode", "x"),
+            ],
+        )
+        .await;
+        let mut tx = repo.start_transaction();
+        let a = tx
+            .repo_mut()
+            .new_commit(vec![empty.id().clone()], before)
+            .write()
+            .await
+            .unwrap();
+        let after = tree_with_files(
+            repo,
+            &empty.tree(),
+            &[
+                ("moved/a", "same"),
+                ("moved/b", "same"),
+                ("keep", "source"),
+                ("copy", "source"),
+                ("ambiguous", "?"),
+                ("after", "edited"),
+                ("dest", "replacement"),
+                ("mode", "x"),
+            ],
+        )
+        .await;
+        let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(after.clone());
+        let mode = RepoPath::from_internal_string("mode").unwrap();
+        let mut v = after
+            .path_value(mode)
+            .await
+            .unwrap()
+            .into_resolved()
+            .unwrap()
+            .unwrap();
+        if let jj_lib::backend::TreeValue::File { executable, .. } = &mut v {
+            *executable = true;
+        } else {
+            panic!("not a file")
+        }
+        builder.set_or_remove(mode.to_owned(), Some(v));
+        let b = tx
+            .repo_mut()
+            .new_commit(vec![a.id().clone()], builder.write_tree().await.unwrap())
+            .write()
+            .await
+            .unwrap();
+        let content = indexed_origins(
+            Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+            &b,
+            RepoPath::root(),
+            Origin::Content,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for name in ["mode", "keep", "moved", "dest"] {
+            assert_eq!(&content[name], a.id(), "{name}");
+        }
+        for name in ["copy", "ambiguous", "after"] {
+            assert_eq!(&content[name], b.id(), "{name}");
+        }
+        let path = indexed_origins(
+            Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+            &b,
+            RepoPath::root(),
+            Origin::Path,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for name in ["mode", "moved", "copy", "ambiguous", "after", "dest"] {
+            assert_eq!(&path[name], b.id(), "{name}");
+        }
+        let moved = RepoPath::from_internal_string("moved").unwrap();
+        for (kind, id) in [(Origin::Path, b.id()), (Origin::Content, a.id())] {
+            let rows = indexed_origins(
+                Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+                &b,
+                moved,
+                kind,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&rows["a"], id);
+            assert_eq!(&rows["b"], id);
+        }
+    });
+}
+
+#[test]
+fn amendments_share_metadata_and_keep_distinct_authors() {
+    use garnet_store::{
+        S3Backend,
+        native::{MetaId, Revision},
+    };
+    block_on(async {
+        let url = common::memory_url();
+        let ws = attach(&url, WorkspaceChoice::New).await;
+        let repo = amend(&ws.repo, &[("src/a", "first")], "shared long description").await;
+        let mut previous = wc_commit(&repo).await;
+        let original = previous.author().clone();
+        let parents = previous.parent_ids().to_vec();
+        let change = previous.change_id().clone();
+        let rev = |c: &jj_lib::commit::Commit| {
+            Revision::decode(&c.store_commit().secure_sig.as_ref().unwrap().data).unwrap()
+        };
+        let initial = rev(&previous).metadata_id;
+        let mut bob_id = None;
+        for (i, name) in ["Bob", "Bob", "Carol"].iter().enumerate() {
+            let tree = tree_with_files(&repo, &previous.tree(), &[("src/a", &i.to_string())]).await;
+            let mut tx = repo.start_transaction();
+            let mut editor = original.clone();
+            editor.name = name.to_string();
+            editor.email = format!("{name}@example.org");
+            previous = tx
+                .repo_mut()
+                .rewrite_commit(&previous)
+                .set_committer(editor)
+                .set_tree(tree)
+                .write()
+                .await
+                .unwrap();
+            let id = rev(&previous).metadata_id;
+            assert_ne!(id, initial);
+            assert_eq!(previous.author(), &original);
+            assert_eq!(previous.parent_ids(), parents);
+            assert_eq!(previous.change_id(), &change);
+            if i == 0 {
+                bob_id = Some(id)
+            } else if i == 1 {
+                assert_eq!(bob_id, Some(id))
+            } else {
+                assert_ne!(bob_id, Some(id))
+            }
+        }
+        let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+        let id = rev(&previous).metadata_id;
+        let cold = garnet_store::odb::Odb::new(backend.odb().remote().clone());
+        let meta = cold.metadata(id).await.unwrap();
+        assert_eq!(meta.message, b"shared long description");
+        assert_eq!(
+            meta.additional_authors
+                .iter()
+                .map(|p| p.name.as_slice())
+                .collect::<Vec<_>>(),
+            [b"Bob".as_slice(), b"Carol"]
+        );
+        let text = id.to_string();
+        assert_eq!(text.parse::<MetaId>().unwrap(), id);
+        let hash = &text[5..];
+        assert!(
+            cold.remote()
+                .exists(&format!("content/meta/{}/{}", &hash[..2], &hash[2..]))
+                .await
+                .unwrap()
+        );
+        let raw = cold
+            .map_commit(previous.id().as_bytes().try_into().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!raw.windows(meta.message.len()).any(|s| s == meta.message));
+        assert_eq!(bincode::serialize(&id).unwrap(), id.0);
+        assert!(
+            !cold
+                .remote()
+                .list("content/history")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Moving the same change to a new parent must not credit the rebaser.
+        let mut tx = repo.start_transaction();
+        let root = repo.store().root_commit();
+        let new_base = tx
+            .repo_mut()
+            .new_commit(vec![root.id().clone()], root.tree())
+            .set_description("New base")
+            .write()
+            .await
+            .unwrap();
+        let mut integrator = original.clone();
+        integrator.email = "integrator@example.org".into();
+        let rebased = tx
+            .repo_mut()
+            .rewrite_commit(&previous)
+            .set_parents(vec![new_base.id().clone()])
+            .set_committer(integrator)
+            .write()
+            .await
+            .unwrap();
+        assert_eq!(rev(&rebased).metadata_id, id);
+
+        let described = tx
+            .repo_mut()
+            .rewrite_commit(&rebased)
+            .set_description("Revised description")
+            .write()
+            .await
+            .unwrap();
+        let changed = rev(&described).metadata_id;
+        assert_ne!(changed, id);
+        let new_meta = cold.metadata(changed).await.unwrap();
+        assert_eq!(new_meta.additional_authors, meta.additional_authors);
+        assert_eq!(new_meta.message, b"Revised description");
+        let format = gix_hash::Kind::Sha1;
+        let git = garnet_store::git_projection::render(
+            backend,
+            described.store_commit(),
+            gix_hash::ObjectId::null(format),
+            &[],
+            format,
+            None,
+        )
+        .unwrap();
+        assert!(git.ends_with(b"Revised description\n\nCo-authored-by: Bob <Bob@example.org>\nCo-authored-by: Carol <Carol@example.org>\n"));
     });
 }
 

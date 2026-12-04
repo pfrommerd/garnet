@@ -167,6 +167,12 @@ pub(crate) fn value_kind(value: &MergedTreeValue) -> NodeKind {
 }
 
 pub(crate) struct State {
+    pub history: Option<jj_lib::commit::Commit>,
+    pub root_time: Option<Duration>,
+    pub directory_times: HashMap<RepoPathBuf, BTreeMap<String, Duration>>,
+    pub explicit_times: HashMap<RepoPathBuf, Duration>,
+    /// Pending mount renames, until the new signed snapshot takes over.
+    pub time_renames: Vec<(RepoPathBuf, RepoPathBuf, bool)>,
     pub raw: Arc<dyn garnet_repo::RawBackend>,
     /// Bumped when the mount is pointed at another workspace; inodes from
     /// before are gone.
@@ -183,8 +189,36 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn select_history(&mut self, commit: Option<jj_lib::commit::Commit>) {
+        if self.history.as_ref().map(|c| c.id()) != commit.as_ref().map(|c| c.id()) {
+            self.directory_times.clear();
+            self.root_time = None;
+            self.explicit_times.clear();
+            self.time_renames.clear();
+        }
+        self.history = commit;
+    }
+
+    pub fn history_path(&self, mut path: RepoPathBuf) -> Option<RepoPathBuf> {
+        for (from, to, exchange) in self.time_renames.iter().rev() {
+            if let Some(tail) = path.strip_prefix(to) {
+                path = tail.components().fold(from.clone(), |p, n| p.join(n));
+            } else if let Some(tail) = path.strip_prefix(from) {
+                if !exchange {
+                    return None;
+                }
+                path = tail.components().fold(to.clone(), |p, n| p.join(n));
+            }
+        }
+        Some(path)
+    }
     pub fn new(tree: MergedTree, raw: Arc<dyn garnet_repo::RawBackend>, read_only: bool) -> Self {
         let mut state = Self {
+            history: None,
+            root_time: None,
+            directory_times: HashMap::new(),
+            explicit_times: HashMap::new(),
+            time_renames: vec![],
             generation: 0,
             raw,
             read_only,
@@ -314,6 +348,11 @@ impl State {
 
     /// Records a change to a node.
     pub fn touch(&mut self, ino: Ino) {
+        if !self.explicit_times.is_empty()
+            && let Some(path) = self.path(ino)
+        {
+            self.explicit_times.remove(&path);
+        }
         if let Some(node) = self.inodes.get_mut(&ino) {
             node.version += 1;
             node.mtime = now();

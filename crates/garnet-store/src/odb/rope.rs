@@ -366,11 +366,11 @@ impl Editor {
         let mut link = Vec::new();
         root.encode(&mut link);
         db.put(
-            &key("content", &id),
-            record(Kind::Blob, ENCODING, root.len, &link).into(),
+            &Kind::Blob.key(&id),
+            record(ENCODING, root.len, &link).into(),
         )
         .await?;
-        db.known.lock().unwrap().insert(id);
+        db.known.lock().unwrap().insert((Kind::Blob, id));
         Ok(())
     }
 }

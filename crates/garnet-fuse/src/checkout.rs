@@ -62,6 +62,22 @@ impl Filesystem {
     /// with changes that are not in a snapshot keep them and are counted as
     /// skipped, as jj does for a working copy on disk.
     pub async fn check_out(&self, new_tree: MergedTree) -> BackendResult<CheckoutCounts> {
+        self.check_out_with_history(new_tree, None).await
+    }
+
+    pub async fn check_out_commit(
+        &self,
+        commit: jj_lib::commit::Commit,
+    ) -> BackendResult<CheckoutCounts> {
+        self.check_out_with_history(commit.tree(), Some(commit))
+            .await
+    }
+
+    async fn check_out_with_history(
+        &self,
+        new_tree: MergedTree,
+        history: Option<jj_lib::commit::Commit>,
+    ) -> BackendResult<CheckoutCounts> {
         let _serial = self.serial.lock().await;
         let old_tree = self.state.lock().unwrap().visible.clone();
         let mut counts = count_changes(old_tree, new_tree.clone()).await?;
@@ -69,6 +85,7 @@ impl Filesystem {
         let mut state = self.state.lock().unwrap();
         state.base = new_tree.clone();
         state.visible = new_tree;
+        state.select_history(history);
         Ok(counts)
     }
 

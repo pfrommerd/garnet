@@ -20,16 +20,27 @@ const RENAME_EXCHANGE: u32 = 2;
 
 fn settings() -> UserSettings {
     let mut config = StackedConfig::with_defaults();
-    let layer = ConfigLayer::parse(
+    let mut layer = ConfigLayer::parse(
         ConfigSource::User,
         r#"
         user.name = "Test User"
         user.email = "test@example.com"
+        signing.backend = "gpg"
+        signing.behavior = "force"
         operation.hostname = "host"
         operation.username = "user"
         "#,
     )
     .unwrap();
+    layer
+        .set_value(
+            "signing.backends.gpg.program",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../garnet-store/tests/common/sign"
+            ),
+        )
+        .unwrap();
     config.add_layer(layer);
     UserSettings::from_config_and_home_dir(config, None).unwrap()
 }
@@ -138,6 +149,90 @@ impl Fixture {
         builder.set_or_remove(path.to_owned(), value);
         builder.write_tree().await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn clean_mtimes_follow_history_even_when_checkout_bytes_do_not_change() {
+    use jj_lib::commit::Commit;
+    use std::time::Duration;
+    async fn version(parent: &Commit, tree: MergedTree, time: i64) -> Commit {
+        let mut data = parent.store_commit().as_ref().clone();
+        data.parents = vec![parent.id().clone()];
+        data.root_tree = tree.tree_ids().clone();
+        data.committer.timestamp.timestamp.0 = time;
+        data.secure_sig = None;
+        parent
+            .store()
+            .write_commit(data, Some(&mut |_| Ok(b"test".to_vec())))
+            .await
+            .unwrap()
+    }
+    let f = fixture().await;
+    let root = f.store.root_commit();
+    let a = version(
+        &root,
+        f.with_file(&root.tree(), "src/a", Some("a")).await,
+        1000,
+    )
+    .await;
+    let b = version(&a, f.with_file(&a.tree(), "README", Some("b")).await, 2000).await;
+    f.fs.check_out_commit(b.clone()).await.unwrap();
+    let src = f.fs.lookup(ROOT_INO, "src").await.unwrap();
+    let file = f.fs.lookup(src.ino, "a").await.unwrap();
+    assert_eq!(src.mtime, Duration::from_secs(1));
+    assert_eq!(file.mtime, src.mtime);
+    assert_eq!(
+        f.fs.lookup(ROOT_INO, "README").await.unwrap().mtime,
+        Duration::from_secs(2)
+    );
+    let renamed = f.with_file(&b.tree(), "src/a", None).await;
+    let renamed = version(&b, f.with_file(&renamed, "lib/a", Some("a")).await, 2500).await;
+    f.fs.check_out_commit(renamed.clone()).await.unwrap();
+    let lib = f.fs.lookup(ROOT_INO, "lib").await.unwrap();
+    assert_eq!(lib.mtime, Duration::from_secs(1));
+    assert_eq!(
+        f.fs.lookup(lib.ino, "a").await.unwrap().mtime,
+        Duration::from_secs(1)
+    );
+    let paths = garnet_repo::history::indexed_origins(
+        Some(f.store.backend_impl::<garnet_store::S3Backend>().unwrap()),
+        &renamed,
+        RepoPath::from_internal_string("lib").unwrap(),
+        garnet_repo::history::Origin::Path,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&paths["a"], renamed.id());
+    f.fs.check_out_commit(b.clone()).await.unwrap();
+    let dir = f.fs.lookup(ROOT_INO, "src").await.unwrap();
+    let file = f.fs.lookup(dir.ino, "a").await.unwrap();
+    let independent = version(&root, b.tree(), 3000).await;
+    f.fs.check_out_commit(independent).await.unwrap();
+    f.fs.rename(ROOT_INO, "src", ROOT_INO, "local-move", 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.fs.getattr(file.ino).await.unwrap().mtime,
+        Duration::from_secs(3)
+    );
+    f.fs.rename(ROOT_INO, "local-move", ROOT_INO, "src", 0)
+        .await
+        .unwrap();
+    let chmod =
+        f.fs.setattr(
+            file.ino,
+            SetAttr {
+                mode: Some(0o755),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(chmod.mtime, Duration::from_secs(3));
+    f.fs.write(file.ino, 0, b"edited").await.unwrap();
+    f.fs.check_out_commit(b).await.unwrap();
+    assert!(f.fs.getattr(file.ino).await.unwrap().mtime > Duration::from_secs(3));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,11 +28,11 @@ pub(crate) async fn tree(
 /// a snapshot.
 pub(crate) async fn check_out(
     filesystem: Arc<garnet_fuse::Filesystem>,
-    tree: jj_lib::merged_tree::MergedTree,
+    commit: jj_lib::commit::Commit,
 ) -> garnet_repo::Result<garnet_fuse::CheckoutCounts> {
     // jj-lib's futures are not `Send`, so drive them on a blocking thread.
     tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(filesystem.check_out(tree))
+        tokio::runtime::Handle::current().block_on(filesystem.check_out_commit(commit))
     })
     .await?
     .map_err(Into::into)
@@ -55,8 +55,8 @@ pub(crate) async fn commit(shared: Arc<Shared>) -> garnet_repo::Result<()> {
             let repo = shared.loader.load_at_head(Some(name)).await?;
             if repo.op_id() != &shown {
                 if let Some(id) = repo.view().get_wc_commit_id(name) {
-                    let tree = repo.store().get_commit_async(id).await?.tree();
-                    shared.filesystem.check_out(tree).await?;
+                    let commit = repo.store().get_commit_async(id).await?;
+                    shared.filesystem.check_out_commit(commit).await?;
                 }
                 shared.working_copy.set_operation_id(repo.op_id().clone());
             }
@@ -73,6 +73,7 @@ pub(crate) async fn commit(shared: Arc<Shared>) -> garnet_repo::Result<()> {
             let amended = tx
                 .repo_mut()
                 .rewrite_commit(&commit)
+                .set_author(commit.author().clone())
                 .set_tree(tree)
                 .write()
                 .await?;
@@ -81,6 +82,7 @@ pub(crate) async fn commit(shared: Arc<Shared>) -> garnet_repo::Result<()> {
             }
             tx.repo_mut().rebase_descendants().await?;
             let repo = tx.commit("snapshot working copy").await?;
+            shared.filesystem.set_history(amended);
             shared.working_copy.set_operation_id(repo.op_id().clone());
             Ok(())
         })

@@ -1,5 +1,9 @@
 //! jj commit backend stored in an object store.
 
+use garnet_repo::{
+    native::{HistoryId, MetaId, Metadata},
+    records::NativeObjects,
+};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -104,6 +108,80 @@ impl S3Backend {
         }
     }
 
+    async fn prepare_metadata(
+        &self,
+        c: &Commit,
+        signed: Option<MetaId>,
+    ) -> BackendResult<crate::odb::PreparedMetadata> {
+        use crate::{native::Identity, odb::PreparedMetadata};
+        let author = Identity::from(&c.author);
+        let editor = Identity::from(&c.committer).person();
+        let mut inherited = Vec::new();
+        let mut direct = false;
+        for id in &c.predecessors {
+            if id == self.root_commit_id() {
+                continue;
+            }
+            let r = self
+                .odb
+                .revision(&oid_of(id)?)
+                .await
+                .map_err(|e| read_err(id, e))?;
+            if r.change_id != c.change_id.as_bytes() {
+                continue;
+            }
+            direct |= r
+                .parents
+                .iter()
+                .map(|id| id.0.as_slice())
+                .eq(c.parents.iter().map(|id| id.as_bytes()));
+            let meta = self
+                .odb
+                .metadata(r.metadata_id)
+                .await
+                .map_err(|e| read_err(id, e))?;
+            // The common snapshot path neither copies nor re-encodes the description.
+            if c.predecessors.len() == 1
+                && meta.author == author
+                && meta.message == c.description.as_bytes()
+                && (!direct
+                    || editor == author.person()
+                    || meta.additional_authors.contains(&editor))
+            {
+                return Ok(PreparedMetadata::reuse(r.metadata_id));
+            }
+            inherited.push(meta);
+        }
+        let mut meta = Metadata::from(c);
+        for previous in inherited {
+            for p in &previous.additional_authors {
+                meta.credit(p.clone())
+            }
+        }
+        if direct {
+            meta.credit(editor)
+        }
+        let prepared = PreparedMetadata::new(meta).map_err(|e| write_err("meta", e))?;
+        if let Some(expected) = signed
+            && expected != prepared.id
+        {
+            // A previously signed revision can be submitted without jj predecessors.
+            // Co-authors live in its signed metadata, not in jj's Commit struct.
+            let stored = self
+                .odb
+                .metadata(expected)
+                .await
+                .map_err(|e| write_err("meta", e))?;
+            if stored.message != c.description.as_bytes() || stored.author != author {
+                return Err(write_err(
+                    "commit",
+                    "signed metadata differs from supplied contents",
+                ));
+            }
+            return Ok(PreparedMetadata::reuse(expected));
+        }
+        Ok(prepared)
+    }
     /// The underlying object database.
     pub fn odb(&self) -> &Arc<Odb> {
         &self.odb
@@ -258,17 +336,17 @@ impl Backend for S3Backend {
                 self.empty_tree_id.clone(),
             ));
         }
-        let data = self
+        let rev = self.odb.revision(&oid_of(id)?).await.map_err(|e| match e {
+            crate::odb::OdbError::MissingRevision => not_found(id),
+            other => read_err(id, other),
+        })?;
+        let meta = self
             .odb
-            .map_commit(&oid_of(id)?)
+            .metadata(rev.metadata_id)
             .await
-            .map_err(|err| read_err(id, err))?
-            .ok_or_else(|| not_found(id))?;
-        crate::native::NativeCommit::decode(&data)
-            .and_then(|c| c.to_jj())
-            .map_err(|err| read_err(id, err))
+            .map_err(|e| read_err(id, e))?;
+        rev.to_jj(&meta).map_err(|e| read_err(id, e))
     }
-
     async fn write_commit(
         &self,
         mut contents: Commit,
@@ -282,21 +360,59 @@ impl Backend for S3Backend {
                 "Cannot write a commit with no parents".into(),
             ));
         }
+        use crate::native::Revision;
+        if sign_with.is_none()
+            && contents
+                .secure_sig
+                .as_ref()
+                .is_none_or(|s| s.sig.is_empty())
+        {
+            return Err(write_err(
+                "commit",
+                "Garnet commits require a native signature",
+            ));
+        }
+        let signed = contents
+            .secure_sig
+            .as_ref()
+            .map(|s| Revision::decode(&s.data))
+            .transpose()
+            .map_err(|e| write_err("commit", e))?;
+        let prepared = self
+            .prepare_metadata(&contents, signed.as_ref().map(|s| s.metadata_id))
+            .await?;
+        let roots = garnet_repo::history::prepare(self, self, &contents).await?;
         let mut native =
-            crate::native::NativeCommit::from_jj(&contents).map_err(|e| write_err("commit", e))?;
+            Revision::from_jj(&contents, roots, prepared.id).map_err(|e| write_err("commit", e))?;
+        if let (Some(sig), Some(signed)) = (&contents.secure_sig, signed) {
+            native.headers = signed.headers;
+            if native.signing_bytes().map_err(|e| write_err("commit", e))? != sig.data {
+                return Err(write_err(
+                    "commit",
+                    "signed revision differs from supplied contents",
+                ));
+            }
+            native.signature = Some(sig.sig.clone());
+        }
         if let Some(sign) = sign_with {
             let data = native.signing_bytes().map_err(|e| write_err("commit", e))?;
             let sig = sign(&data).map_err(|e| write_err("commit", e))?;
+            if sig.is_empty() {
+                return Err(write_err("commit", "empty native signature"));
+            }
             native.signature = Some(sig.clone());
             contents.secure_sig = Some(SecureSig { data, sig });
-        } else if native.signature.is_none() {
-            contents.secure_sig = None;
         }
+        self.odb
+            .publish_metadata(prepared)
+            .await
+            .map_err(|e| write_err("meta", e))?;
         let oid = self
             .odb
             .write_native(&native)
             .await
             .map_err(|e| write_err("commit", e))?;
+        contents.predecessors.clear();
         Ok((CommitId::from_bytes(&oid), contents))
     }
 
@@ -350,4 +466,37 @@ impl garnet_repo::RawBlob for crate::odb::BlobReader {
     async fn map_range(&self, range: std::ops::Range<u64>) -> std::io::Result<Vec<bytes::Bytes>> {
         self.read_range(range).await.map_err(std::io::Error::other)
     }
+}
+#[async_trait]
+impl NativeObjects for S3Backend {
+    async fn read_history(&self, id: HistoryId) -> std::io::Result<Vec<u8>> {
+        let bytes = self
+            .odb
+            .read_kind(&id.0, Kind::History)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        if history_id(&bytes) != id {
+            return Err(std::io::Error::other("history hash mismatch"));
+        }
+        Ok(bytes.into())
+    }
+    async fn write_history(&self, bytes: Vec<u8>) -> std::io::Result<HistoryId> {
+        let id = history_id(&bytes);
+        self.odb
+            .write(Kind::History, &id.0, bytes.len() as u64, &bytes)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(id)
+    }
+    async fn read_meta(&self, id: MetaId) -> std::io::Result<Metadata> {
+        self.odb
+            .metadata(id)
+            .await
+            .map(|m| m.as_ref().clone())
+            .map_err(std::io::Error::other)
+    }
+}
+fn history_id(bytes: &[u8]) -> HistoryId {
+    HistoryId(crate::native::hash(b"garnet:history\0\x01", bytes))
 }

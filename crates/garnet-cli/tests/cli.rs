@@ -419,7 +419,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                 assert!(
                     result.contains("Parser glitch")
                         && result.contains("#comment-1")
-                        && result.contains("<mark>needle</mark>"),
+                        && result.contains("data-search-runs=\"11:6\">Discussion needle"),
                     "{result}"
                 );
                 let files = web_get(
@@ -1650,6 +1650,12 @@ fn git_sync_uses_direct_urls_and_independent_tracking() {
         let path = env.root.path().join(name);
         std::fs::create_dir(&path).unwrap();
         git(&path, &["init", "-q", "-b", name]);
+        if name == "one" {
+            std::fs::write(path.join("original"), "content").unwrap();
+            git(&path, &["add", "original"]);
+            git(&path, &["commit", "-qm", "introduce file"]);
+            git(&path, &["mv", "original", "moved"]);
+        }
         git(&path, &["commit", "-qm", name, "--allow-empty"]);
         env.run(
             &mount,
@@ -1666,6 +1672,9 @@ fn git_sync_uses_direct_urls_and_independent_tracking() {
         bookmarks.contains("one:") && bookmarks.contains("two:"),
         "{bookmarks}"
     );
+    let revision_id = |rev: &str| env.run(&mount, &["log", "-r", rev, "--no-graph", "-T", "commit_id"]);
+    assert_eq!(env.run(&mount, &["file", "last-change", "-r", "one", "moved"]).trim(), revision_id("one").trim());
+    assert_eq!(env.run(&mount, &["file", "last-change", "--content", "-r", "one", "moved"]).trim(), revision_id("one-").trim());
     let dest = env.root.path().join("destination.git");
     git(
         env.root.path(),

@@ -94,8 +94,26 @@ a git remote for archival and restoration.
 
 - Commit IDs hash the versioned native encoding, including ordered parents, tree
   merge terms and labels, change ID, identities, message bytes, ordered extension
-  headers and optional signature. Garnet signatures cover the unsigned native record;
+  headers and required native signature. In v2 each ordered root term is a
+  (content-tree ID, history-tree reference) pair. Garnet signatures cover the unsigned native record;
   imported Git signatures are separate, opaque metadata.
+- A history directory is a versioned, name-sorted immutable record transported by
+  the existing blob backend. Each entry stores two origins: the commit that changed
+  this path (web), and the commit that changed its contents (FUSE mtime). Changing
+  executable mode or moving unchanged bytes preserves the latter. Writers match
+  unique removals and additions per parent, including whole directory moves;
+  copies and ambiguous identical files start a new origin. Directories additionally store a child history
+  reference. Each reference carries an owner: `Here` binds to
+  its enclosing owner (the commit at the root), or an explicit ancestor ID.
+  Reusing a subtree binds its old owner; rewriting a directory makes only new
+  values `Here`. This covers provenance in the signature without a hash cycle.
+  V1 commit IDs and signature preimages remain readable. Their path queries
+  use ancestry, and a new child reconstructs any missing parent history roots
+  without rewriting the parent. Conflicted commits also sign a history root for
+  the combined logical directory (canonical jj `same-change=accept`), so dating
+  a conflict does not require a read-time history walk. `gn file last-change
+  [--content] [-r REV] PATH`, web directory attribution, and clean FUSE inode
+  mtimes all use the same repository query.
 - Tree IDs hash sorted entries including modes, native references and file sizes.
   Raw files retain SHA-256 Git blob IDs. Larger files are identified by the
   SHA-256 of a versioned manifest of cumulative end offsets and chunk hashes.

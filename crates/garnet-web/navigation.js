@@ -1,3 +1,15 @@
+for (const snippet of document.querySelectorAll('[data-search-runs]:not([data-search-runs=""])')) {
+    const text = snippet.textContent, parts = document.createDocumentFragment();
+    let offset = 0;
+    for (const run of snippet.dataset.searchRuns.split(',')) {
+        const [skip,take] = run.split(':').map(Number);
+        parts.append(text.slice(offset,offset+skip)); offset += skip;
+        const mark = document.createElement('mark'); mark.textContent = text.slice(offset,offset+take);
+        parts.append(mark); offset += take;
+    }
+    parts.append(text.slice(offset)); snippet.replaceChildren(parts);
+}
+
 const divider = document.querySelector('.tree-divider');
 const treeWidthKey = 'garnet.fileViewer.width';
 if (divider) {
@@ -472,6 +484,7 @@ if (issueFilter) {
                 if (!next) throw Error();
                 if (controller.signal.aborted) return;
                 results.replaceWith(next);
+                highlightPreviews(next);
                 results = next;
                 history.replaceState(null, '', url);
                 status.textContent = '';

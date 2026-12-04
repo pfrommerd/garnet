@@ -404,30 +404,23 @@ pub(crate) struct Entry {
     value: MergedTreeValue,
 }
 
-/// Trace all visible directory entries together. At a merge, follow a parent
-/// that supplied the exact entry; attribute a new merge result to the merge.
-/// Tree values include file mode and subtree IDs, so directory rows also pick
-/// up edits below them without reading file contents.
-pub(crate) async fn last_changes(commit: &Commit, path: &RepoPath, entries: &[Entry]) -> Result<Vec<Commit>> {
-    let mut changes = vec![commit.clone(); entries.len()];
-    let mut pending = vec![(commit.clone(), (0..entries.len()).collect::<Vec<_>>() )];
-    while let Some((current, mut remaining)) = pending.pop() {
-        if remaining.is_empty() { continue; }
-        for parent in current.parents().await.map_err(read_error)? {
-            let tree = parent.tree();
-            let trees = tree.trees().await.map_err(read_error)?;
-            let Some(dir) = trees.sub_tree_recursive(path).await.map_err(read_error)? else { continue; };
-            let (unchanged, changed): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|&i| {
-                let name = jj_lib::repo_path::RepoPathComponent::new(&entries[i].name).expect("directory child");
-                dir.value(name).iter().copied().eq(entries[i].value.iter().map(Option::as_ref))
-            });
-            if !unchanged.is_empty() { pending.push((parent, unchanged)); }
-            remaining = changed;
-            if remaining.is_empty() { break; }
-        }
-        for i in remaining { changes[i] = current.clone(); }
-    }
-    Ok(changes)
+/// Read the same path origins used by CLI queries and mount timestamps.
+pub(crate) async fn last_changes(
+    sources: &Sources,
+    commit: &Commit,
+    path: &RepoPath,
+    entries: &[Entry],
+) -> Result<Vec<Commit>> {
+    let rows: Vec<_> = entries.iter().map(|e| (e.name.as_str(), &e.value)).collect();
+    let objects = match sources {
+        Sources::Catalog { repository, .. } => Some(repository.aliases()),
+        #[cfg(test)]
+        Sources::Single(..) => None,
+    };
+    garnet_repo::history::last_changes(
+        objects.as_deref().map(|o| o as &dyn garnet_repo::records::NativeObjects),
+        commit, path, &rows, garnet_repo::history::Origin::Path,
+    ).await.map_err(read_error)
 }
 
 pub(crate) enum Content {

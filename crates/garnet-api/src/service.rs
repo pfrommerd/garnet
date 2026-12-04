@@ -1,5 +1,6 @@
 //! The RPC service a mount daemon exposes.
 
+use garnet_repo::native::{HistoryId, MetaId, Metadata};
 use garnet_repo::records::RecordId;
 use serde_bytes::ByteBuf;
 
@@ -100,6 +101,9 @@ pub trait Daemon {
     async fn create_workspace(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
     async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
 
+    async fn read_history(id: HistoryId) -> ApiResult<Vec<u8>>;
+    async fn write_history(bytes: Vec<u8>) -> ApiResult<HistoryId>;
+    async fn read_meta(id: MetaId) -> ApiResult<Metadata>;
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
     async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
     async fn register_alias(

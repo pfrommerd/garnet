@@ -88,8 +88,7 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
                 button(attrs: attributes! { class=(if doc.closed {""} else {"issue-positive"}) form="issue-state-form" name="action" value=(state_action) }, (state_label))
                 button(attrs: attributes! { class="primary" name="action" value="comment" }, "Comment")
             </div>
-        </form>
-        <div class="issue-actions"><details><summary class="button issue-danger">"Delete issue"</summary><form method="post" action="/issues">(hidden(cx,links,&id).await?)<p>"Delete this issue and its comments?"</p>button(attrs: attributes! { class="issue-danger" name="action" value="delete" }, "Confirm deletion")</form></details></div>};
+        </form>};
     }
     let text = query(cx, "q").unwrap_or_default();
     let text = match query(cx, "tag").filter(|tag| !tag.is_empty()) {

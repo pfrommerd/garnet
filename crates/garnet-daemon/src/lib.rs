@@ -226,12 +226,13 @@ impl RunningDaemon {
         .map_err(DaemonError::Open)?;
         let info = prepared.info.clone();
         let filesystem = Arc::new(garnet_fuse::Filesystem::new(
-            prepared.tree.clone(),
+            prepared.commit.tree(),
             prepared.workspaces.repository.clone(),
             root.join("scratch"),
             prepared.info.detached,
         ));
 
+        filesystem.set_history(prepared.commit.clone());
         let socket_path = garnet_api::socket_path(&config.mount_point);
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let (listener, mount) = if mount_filesystem {

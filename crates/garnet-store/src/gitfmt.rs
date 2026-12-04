@@ -464,10 +464,10 @@ impl GitCommit {
     }
 }
 
-fn sanitize_ident(value: &str) -> String {
+pub(crate) fn sanitize_ident(value: &str) -> String {
     let cleaned: String = value
         .chars()
-        .filter(|c| !matches!(c, '<' | '>' | '\n' | '\0'))
+        .filter(|c| !matches!(c, '<' | '>' | '\r' | '\n' | '\0'))
         .collect();
     if cleaned.is_empty() {
         EMPTY_STRING_PLACEHOLDER.to_owned()

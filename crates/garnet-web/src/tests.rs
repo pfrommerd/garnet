@@ -319,12 +319,13 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     }
     let home = request(&app, "/", StatusCode::OK).await;
     assert!(home.contains("<h1>Welcome</h1>"), "{home}");
-    assert!(home.contains("type=\"checkbox\"") && home.contains("<a-k>fn</a-k>"));
+    assert!(home.contains("type=\"checkbox\"") && home.contains("data-fence-language=\"rs\">fn main()"));
     let source = request(&app, &format!("/tree/{id}/src/demo.rs"), StatusCode::OK).await;
     let patch = request(&app, &format!("/commit/{id}?path=src/demo.rs"), StatusCode::OK).await;
-    let continued = "<a-c>&lt;continued&gt; */</a-c>";
+    let continued = "&lt;continued&gt; */";
     assert!(source.contains("id=\"L2\"") && source.contains(continued));
-    assert!(patch.contains(&format!("class=\"addition\">+{continued}")));
+    assert!(patch.contains(&format!("data-new=\"1\">{continued}</span>")));
+    for page in [&home,&source,&patch] { assert!(!page.contains("<a-k>") && !page.contains("<a-c>")); }
     assert!(patch.contains("\\ No newline at end of file"));
     assert!(home.contains("&lt;script&gt;"), "{home}");
     assert!(
@@ -384,7 +385,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let md_code = request(&app, &format!("/tree/{id}/src/README.md?view=code"), StatusCode::OK).await;
     let md_patch = request(&app, &format!("/commit/{id}?path=src/README.md"), StatusCode::OK).await;
     for page in [&md_code, &md_patch] {
-        assert!(page.contains("<a-tt>Source layout</a-tt>"), "{page}");
+        assert!(page.contains("# Source layout") && !page.contains("<a-tt>"), "{page}");
     }
     let edit = request(&app, &format!("/tree/{id}/src/README.md?workspace={ws}&view=edit"), StatusCode::OK).await;
     assert!(edit.contains("Rendered preview") && edit.contains("/files/save"));
@@ -422,7 +423,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     )
     .await;
     assert!(
-        diff.contains("Comparing against parent") && diff.contains("+&lt;example&gt;"),
+        diff.contains("Comparing against parent") && diff.contains("+<span data-new=\"0\">&lt;example&gt;</span>"),
         "{diff}"
     );
     request(

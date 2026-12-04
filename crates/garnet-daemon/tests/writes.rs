@@ -236,6 +236,84 @@ fn add_file_with_jj(daemon: &TestDaemon, path: &str, content: &str) {
 
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
+fn mount_and_web_edits_share_authorship() {
+    use garnet_repo::{
+        checkout_edit::{Action, Edit},
+        file_edit::FileEdit,
+        native::Revision,
+    };
+    use jj_lib::object_id::ObjectId as _;
+    let root = Arc::new(tempfile::tempdir().unwrap());
+    let daemon = TestDaemon::start(&root, "mount", true);
+    let session = garnet_api::client::workspace_loader_factory()
+        .create(&daemon.mount())
+        .unwrap();
+    let workspace = session.selected().unwrap();
+    let records = session.repository();
+    let repo = daemon.workspace().load_at_head().block_on().unwrap();
+    let base = repo.store().root_commit();
+    let mut author = settings(root.path(), "").signature();
+    author.name = "Alice".into();
+    author.email = "alice@example.org".into();
+    let mut tx = repo.start_transaction();
+    let seed = tx
+        .repo_mut()
+        .new_commit(vec![base.id().clone()], base.tree())
+        .set_description("A shared change")
+        .set_author(author.clone())
+        .write()
+        .block_on()
+        .unwrap();
+    tx.commit("create authored change").block_on().unwrap();
+    records
+        .edit_checkout(
+            workspace,
+            Edit {
+                action: Action::Switch,
+                target: seed.id().hex(),
+                expected: daemon.head().id().hex(),
+            },
+        )
+        .block_on()
+        .unwrap();
+    let mut file = std::fs::File::create(daemon.mount().join("notes")).unwrap();
+    file.write_all(b"mount\n").unwrap();
+    file.sync_all().unwrap();
+    let snapshot = daemon.head();
+    records
+        .edit_file(
+            workspace,
+            FileEdit {
+                path: "notes".into(),
+                base: snapshot.id().hex(),
+                content: "web\n".into(),
+                ..Default::default()
+            },
+        )
+        .block_on()
+        .unwrap();
+    let saved = daemon.head();
+    let meta_id = |c: &Commit| {
+        Revision::decode(&c.store_commit().secure_sig.as_ref().unwrap().data)
+            .unwrap()
+            .metadata_id
+    };
+    assert_ne!(meta_id(&seed), meta_id(&snapshot));
+    assert_eq!(meta_id(&snapshot), meta_id(&saved));
+    assert_eq!(saved.author(), &author);
+    assert_eq!(saved.change_id(), seed.change_id());
+    let metadata = records
+        .aliases()
+        .read_meta(meta_id(&saved))
+        .block_on()
+        .unwrap();
+    assert_eq!(metadata.additional_authors.len(), 1);
+    assert_eq!(metadata.additional_authors[0].email, b"test@example.com");
+    assert_eq!(metadata.message, b"A shared change");
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
 fn kernel_mount_records_what_is_written() {
     let root = Arc::new(tempfile::tempdir().unwrap());
     let daemon = TestDaemon::start(&root, "mount", true);

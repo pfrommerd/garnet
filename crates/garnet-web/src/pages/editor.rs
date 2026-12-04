@@ -57,7 +57,7 @@ pub(super) async fn file(
     } else {
         &links.reference
     };
-    view! {cx => <form id="file-editor" class="file-editor" data-language=(arborium::detect_language(path.as_internal_file_string()).unwrap_or("")) method="post" action="/files/save">
+    view! {cx => <form id="file-editor" class="file-editor" method="post" action="/files/save">
         <input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="base" value=(&links.id)>
         <input type="hidden" name="reference" value=(reference)><input type="hidden" name="path" value=(path.as_internal_file_string())>
         if create { <input type="hidden" name="action" value="create"> }

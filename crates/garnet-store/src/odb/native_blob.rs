@@ -126,7 +126,7 @@ impl Odb {
             sequence.push((len, id));
         }
         let id = hash.finalize().into();
-        if !self.known.lock().unwrap().contains(&id) {
+        if !self.known.lock().unwrap().contains(&(Kind::Blob, id)) {
             editor.publish(self, id, &sequence).await?;
         }
         Ok((id, size))
@@ -154,11 +154,11 @@ impl Odb {
             (INDIRECT, index.encode_record()?)
         };
         self.put(
-            &key("content", &id),
-            record(Kind::Blob, encoding, size, &payload).into(),
+            &Kind::Blob.key(&id),
+            record(encoding, size, &payload).into(),
         )
         .await?;
-        self.known.lock().unwrap().insert(id);
+        self.known.lock().unwrap().insert((Kind::Blob, id));
         Ok(id)
     }
 }

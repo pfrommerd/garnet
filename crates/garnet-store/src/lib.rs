@@ -6,7 +6,7 @@ pub mod backend;
 mod catalog;
 pub mod local;
 pub mod mmap_store;
-pub mod native;
+pub use garnet_repo::native;
 pub mod odb;
 pub mod op_heads;
 pub mod op_store;

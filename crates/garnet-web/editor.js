@@ -4,11 +4,11 @@ const renderJobs = new Map();
 function renderLocal(data) {
     if (!renderWorker) {
         renderWorker = new Worker('/editor-asset?name=worker.js', {type:'module'});
-        renderWorker.onmessage = ({data:{id, html, error}}) => {
+        renderWorker.onmessage = ({data:{id, html, lines, error}}) => {
             const job = renderJobs.get(id);
             if (!job) return;
             renderJobs.delete(id);
-            if (error) job.reject(Error(error)); else job.resolve(html);
+            if (error) job.reject(Error(error)); else job.resolve(lines ?? html);
         };
         renderWorker.onerror = () => {
             for (const job of renderJobs.values()) job.reject(Error('Could not load the local renderer.'));
@@ -20,6 +20,49 @@ function renderLocal(data) {
         renderJobs.set(id,{resolve,reject}); renderWorker.postMessage({...data,id});
     });
 }
+
+// The plain response is already readable. Highlight full source versions in the
+// worker for multiline context, but only insert token elements near the viewport.
+const pendingPaint = new WeakMap();
+const paintObserver = new IntersectionObserver(entries => {
+    for (const {target,isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        paintObserver.unobserve(target);
+        pendingPaint.get(target)?.(); pendingPaint.delete(target);
+    }
+}, {rootMargin:'250px'});
+function nearViewport(element, paint) {
+    pendingPaint.set(element,paint); paintObserver.observe(element);
+}
+async function paintLines(path,text,cells,lineNumber) {
+    const lines = await renderLocal({kind:'lines',path,text});
+    if (!lines) return;
+    cells.forEach((cell,i) => {
+        const html = lines[lineNumber(cell,i)];
+        if (html?.includes('<a-')) nearViewport(cell, () => { cell.innerHTML = html; });
+    });
+}
+function highlightPreviews(root) {
+    for (const block of root.querySelectorAll('[data-source-path], code[data-fence-language]')) {
+        nearViewport(block, () => {
+            const path = block.dataset.sourcePath;
+            if (block.matches('code')) {
+                renderLocal({kind:'fence',language:block.dataset.fenceLanguage,text:block.textContent})
+                    .then(html => { if (html) block.innerHTML = html; }).catch(()=>{});
+            } else if (block.matches('.source')) {
+                const cells = [...block.querySelectorAll('li > code')];
+                paintLines(path,cells.map(cell=>cell.textContent).join('\n'),cells,(_,i)=>i).catch(()=>{});
+            } else {
+                for (const version of block.querySelectorAll('template[data-version]')) {
+                    const side = version.dataset.version;
+                    const cells = block.querySelectorAll(`[data-${side}]`);
+                    if (cells.length) paintLines(path,version.content.textContent,cells,cell=>Number(cell.dataset[side])).catch(()=>{});
+                }
+            }
+        });
+    }
+}
+requestAnimationFrame(() => highlightPreviews(document));
 
 // Keep the write panel mounted so switching tabs preserves the selection and undo history.
 for (const [i, header] of [...document.querySelectorAll('.composer-header')].entries()) {

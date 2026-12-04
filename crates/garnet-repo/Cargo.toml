@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bincode = "1.3"
+sha2.workspace = true
 bytes.workspace = true
 rand.workspace = true
 async-stream = "0.3"

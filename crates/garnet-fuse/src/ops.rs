@@ -22,6 +22,12 @@ pub const RENAME_EXCHANGE: u32 = 2;
 /// The most of a `.gitignore` that is read.
 const MAX_IGNORE_FILE: usize = 1 << 20;
 
+fn commit_time(commit: &jj_lib::commit::Commit) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        garnet_repo::history::change_time(commit).timestamp.0.max(0) as u64
+    )
+}
+
 pub(crate) fn errno(err: io::Error) -> i32 {
     err.raw_os_error().unwrap_or_else(|| {
         tracing::warn!(%err, "mount I/O failed");
@@ -105,7 +111,95 @@ impl Filesystem {
 
     pub async fn getattr(&self, ino: Ino) -> FsResult<Attr> {
         self.link_target(ino).await?;
-        self.state.lock().unwrap().attr(ino)
+        loop {
+            let (commit, parent) = {
+                let state = self.state.lock().unwrap();
+                let mut attr = state.attr(ino)?;
+                let Some(commit) = &state.history else {
+                    return Ok(attr);
+                };
+                let Some(path) = state.path(ino) else {
+                    return Ok(attr);
+                };
+                if state.is_local(ino) || state.dirty.contains(&ino) {
+                    return Ok(attr);
+                }
+                if let Some(time) = state.explicit_times.get(&path) {
+                    attr.mtime = *time;
+                    return Ok(attr);
+                }
+                let Some(path) = state.history_path(path) else {
+                    return Ok(attr);
+                };
+                let parent = path.parent();
+                if parent.is_none()
+                    && let Some(time) = state.root_time
+                {
+                    attr.mtime = time;
+                    return Ok(attr);
+                }
+                if let Some(times) = parent.and_then(|p| state.directory_times.get(p)) {
+                    if let Some(time) = path
+                        .split()
+                        .and_then(|(_, name)| times.get(name.as_internal_str()))
+                    {
+                        attr.mtime = *time;
+                    }
+                    return Ok(attr);
+                }
+                (commit.clone(), parent.map(ToOwned::to_owned))
+            };
+            let Some(parent) = parent else {
+                let time = commit_time(
+                    &garnet_repo::history::root_change(&commit)
+                        .await
+                        .map_err(eio)?,
+                );
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .history
+                    .as_ref()
+                    .is_some_and(|c| c.id() == commit.id())
+                {
+                    state.root_time = Some(time);
+                }
+                continue;
+            };
+            let tree = commit.tree();
+            let value = tree.path_value(&parent).await.map_err(eio)?;
+            let entries = load_entries(tree.store(), &parent, &value)
+                .await
+                .map_err(eio)?;
+            let rows: Vec<_> = entries
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect();
+            let objects = self.state.lock().unwrap().raw.clone();
+            let changes = garnet_repo::history::last_changes(
+                Some(objects.as_ref()),
+                &commit,
+                &parent,
+                &rows,
+                garnet_repo::history::Origin::Content,
+            )
+            .await
+            .map_err(eio)?;
+            let times = entries
+                .into_keys()
+                .zip(changes.iter().map(commit_time))
+                .collect();
+            let mut state = self.state.lock().unwrap();
+            if state
+                .history
+                .as_ref()
+                .is_some_and(|c| c.id() == commit.id())
+            {
+                if state.directory_times.len() >= 256 {
+                    state.directory_times.clear();
+                }
+                state.directory_times.insert(parent, times);
+            }
+        }
     }
 
     /// Loads a symlink's target, which also gives its size. Returns `None`
@@ -261,6 +355,11 @@ impl Filesystem {
     }
 
     pub async fn setattr(&self, ino: Ino, set: SetAttr) -> FsResult<Attr> {
+        let previous_time = if set.mode.is_some() && set.size.is_none() {
+            Some(self.getattr(ino).await?.mtime)
+        } else {
+            None
+        };
         if let Some(size) = set.size {
             let writer = self.writer(ino)?;
             writer.truncate(size).await.map_err(errno)?;
@@ -277,10 +376,18 @@ impl Filesystem {
                 {
                     file.executable = executable;
                     state.touch(ino);
+                    if let Some(time) = previous_time {
+                        state.node_mut(ino)?.mtime = time;
+                    }
                 }
             }
             if let Some(mtime) = set.mtime {
                 state.node_mut(ino)?.mtime = mtime;
+                if state.history.is_some()
+                    && let Some(path) = state.path(ino)
+                {
+                    state.explicit_times.insert(path, mtime);
+                }
             }
         }
         self.changed();
@@ -626,6 +733,30 @@ impl Filesystem {
             }
             state.touch(parent);
             state.touch(new_parent);
+            if state.history.is_some()
+                && let (Some(a), Some(b)) = (state.path(parent), state.path(new_parent))
+            {
+                let from = a.join(component(name)?);
+                let to = b.join(component(new_name)?);
+                let old = std::mem::take(&mut state.explicit_times);
+                for (p, time) in old {
+                    if let Some(tail) = p.strip_prefix(&from) {
+                        state
+                            .explicit_times
+                            .insert(tail.components().fold(to.clone(), |p, n| p.join(n)), time);
+                    } else if let Some(tail) = p.strip_prefix(&to) {
+                        if exchange {
+                            state.explicit_times.insert(
+                                tail.components().fold(from.clone(), |p, n| p.join(n)),
+                                time,
+                            );
+                        }
+                    } else {
+                        state.explicit_times.insert(p, time);
+                    }
+                }
+                state.time_renames.push((from, to, exchange));
+            }
         }
         self.changed();
         Ok(())

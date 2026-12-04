@@ -74,10 +74,7 @@ async fn cold_reader_discovers_packs_and_packs_respect_cap() {
     let reader = Odb::new(remote);
     for i in [0, 2, 10] {
         let (_, id, size, body) = make(i);
-        assert_eq!(
-            reader.read_header(&id).await.unwrap(),
-            Some((Kind::Blob, size))
-        );
+        assert_eq!(reader.read_size(&id, Kind::Blob).await.unwrap(), Some(size));
         assert_eq!(
             reader.read_kind(&id, Kind::Blob).await.unwrap().unwrap(),
             body

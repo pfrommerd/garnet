@@ -254,10 +254,8 @@ button.wc-control[popovertarget]:hover { background: color-mix(in srgb, var(--is
 .commit-summary .revision-identity { margin-inline-start: auto; }
 .button.directory-history { display: inline-flex; align-items: center; gap: .35rem; border: 0; background: transparent; padding: 2px 6px; font-size: .87rem; }
 .directory-history:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--foreground) 12%, var(--muted)); }
-.button.issue-positive, .button.issue-danger { color: white; border-color: transparent; }
-.button.issue-positive { background: var(--issue-open); }
-.button.issue-danger { background: #b42328; }
-.button:is(.issue-positive,.issue-danger):hover { filter: brightness(.9); }
+.button.issue-positive { color: white; border-color: transparent; background: var(--issue-open); }
+.button.issue-positive:hover { filter: brightness(.9); }
 .file-tree { --marker-width: 4px; --marker-gutter: calc(var(--marker-width) + .25rem); align-self: start; display: flex; flex-direction: column; padding: 1rem .75rem; padding-inline-start: .5rem; background: var(--page-background); }
 /* The tree extends 12px into the grid's outer padding. */
 .page-grid:has(> .file-tree) { --tree-track: var(--file-tree-track); }
@@ -336,8 +334,12 @@ li:has(> .tree-branch[hidden] a[aria-current=page]) > .tree-row::after { content
 .rename-form .text-input:focus { outline: 1px solid var(--ring); outline-offset: 0; }
 .file-editor textarea[hidden] { display: none; }
 .cm-editor { font-family: var(--mono); }
-.cm-editor .cm-scroller { min-height: 24em; max-height: 70vh; font-family: inherit; }
-.cm-editor .cm-content { padding: 14px; caret-color: var(--foreground); }
+/* Override CodeMirror's injected dotted focus outline regardless of stylesheet order. */
+.cm-editor.cm-focused { outline: none !important; }
+.cm-editor .cm-content:focus { outline: none; }
+.cm-editor .cm-scroller { min-height: 24em; max-height: 70vh; font-family: inherit; line-height: 1.5; }
+.cm-editor .cm-scroller .cm-gutters { background: var(--card); border: 0; }
+.cm-editor .cm-content { padding: 0; caret-color: var(--foreground); }
 .entry-icon { flex: 0 0 16px; display: grid; place-items: center; color: var(--muted-foreground); }
 .entry-icon .file-icon { margin: 0; }
 .entry-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -396,10 +398,10 @@ a-dd, a-er { color: light-dark(#a40e26, #ff7b72); }
 .source li { display: flex; min-height: 1.5em; }
 .source li:target { background: var(--accent); color: var(--accent-foreground); }
 .source code, .patch-lines { white-space: pre; tab-size: 4; }
-.source code { padding: 0 16px; }
-.source .line-number { width: 5em; flex-shrink: 0; padding-inline: .75em; text-align: right; color: color-mix(in srgb, var(--link) 60%, var(--muted-foreground)); background: var(--card); border-inline-end: 1px solid var(--border); user-select: none; font-family: var(--mono); }
-.source li:nth-child(even) .line-number { background: var(--muted); }
-.source li:target .line-number, .source .line-number:is(:hover, :focus-visible) { color: var(--link); background: color-mix(in srgb, var(--link) 12%, var(--card)); }
+.source code, .cm-editor .cm-line { padding: 0 16px; }
+.source .line-number, .file-line-numbers .line-number { width: 5em; flex-shrink: 0; padding-inline: .75em; text-align: right; color: color-mix(in srgb, var(--link) 60%, var(--muted-foreground)); background: var(--card); border-inline-end: 1px solid var(--border); user-select: none; font-family: var(--mono); }
+.source li:nth-child(even) .line-number, .file-line-numbers .line-number.even { background: var(--muted); }
+.source li:target .line-number, .source .line-number:is(:hover, :focus-visible), .cm-editor .file-line-numbers .line-number:hover { color: var(--link); background: color-mix(in srgb, var(--link) 12%, var(--card)); }
 .history-list li { padding-block: 13px; }
 .history-detail { min-width: 0; overflow-wrap: anywhere; }
 .history-detail .badge { margin-inline-start: 6px; }

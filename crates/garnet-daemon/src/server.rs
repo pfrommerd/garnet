@@ -1,5 +1,6 @@
 //! The daemon's implementation of the `garnet-api` service.
 
+use garnet_repo::native::{HistoryId, MetaId, Metadata};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -209,7 +210,7 @@ impl Session {
                                         .ok_or("invalid saved commit")?,
                                 )
                                 .await?;
-                            shared.filesystem.check_out(commit.tree()).await?;
+                            shared.filesystem.check_out_commit(commit).await?;
                         }
                         shared.working_copy.set_operation_id(
                             jj_lib::op_store::OperationId::try_from_hex(&operation)
@@ -639,6 +640,22 @@ impl Daemon for Session {
         self.mount.abandon(&self.shared, target).await
     }
 
+    async fn read_history(self, _: Context, id: HistoryId) -> ApiResult<Vec<u8>> {
+        self.records()
+            .read_history(id)
+            .await
+            .map_err(ApiError::other)
+    }
+    async fn write_history(self, _: Context, bytes: Vec<u8>) -> ApiResult<HistoryId> {
+        let _gate = self.repository_guard().await?;
+        self.records()
+            .write_history(bytes)
+            .await
+            .map_err(ApiError::other)
+    }
+    async fn read_meta(self, _: Context, id: MetaId) -> ApiResult<Metadata> {
+        self.records().read_meta(id).await.map_err(ApiError::other)
+    }
     async fn resolve_alias(
         self,
         _: Context,
@@ -699,7 +716,7 @@ impl Daemon for Session {
             .store
             .get_commit_async(&commit_id.commit())
             .await?;
-        let counts = crate::snapshot::check_out(self.shared.filesystem.clone(), commit.tree())
+        let counts = crate::snapshot::check_out(self.shared.filesystem.clone(), commit)
             .await
             .map_err(|err| ApiError::Other(wire::error_chain(err.as_ref())))?;
         Ok(CheckoutCounts {
@@ -719,6 +736,7 @@ impl Daemon for Session {
             .get_commit_async(&commit_id.commit())
             .await?;
         self.shared.filesystem.reset(commit.tree());
+        self.shared.filesystem.set_history(commit);
         Ok(())
     }
 

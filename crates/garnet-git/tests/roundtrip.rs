@@ -198,7 +198,23 @@ fn fetch_requires_an_import_signer_before_publishing() {
     block_on(async {
         let remote = GitRemote::new();
         remote.commit(&[("file", "content")], "unsigned Git source");
-        let ws = common::attach(&common::memory_url(), WorkspaceChoice::New).await;
+        let url = common::memory_url();
+        let created = common::attach(&url, WorkspaceChoice::New).await;
+        let settings = common::settings();
+        let mut config = settings.config().clone();
+        config.add_layer(
+            jj_lib::config::ConfigLayer::parse(
+                jj_lib::config::ConfigSource::User,
+                "signing.backend='none'\nsigning.behavior='drop'",
+            )
+            .unwrap(),
+        );
+        let ws = common::attach_with_settings(
+            &url,
+            WorkspaceChoice::Existing(created.id),
+            &settings.with_new_config(config).unwrap(),
+        )
+        .await;
         let scratch = tempfile::tempdir().unwrap();
         let bridge = bridge_for(&ws.repo, scratch.path());
         let err = fetch(&bridge, &ws.repo, &remote.url()).await.unwrap_err();
@@ -537,10 +553,13 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
                 .await
                 .unwrap()
                 .unwrap();
-            let record = garnet_store::native::NativeCommit::decode(&bytes).unwrap();
+            let record = garnet_store::native::Revision::decode(&bytes).unwrap();
             use garnet_store::git_metadata as meta;
             assert_eq!(record.committer.name, b"Test User");
-            assert_eq!(record.author.name, b"A");
+            assert_eq!(backend.odb().metadata(record.metadata_id).await.unwrap().author.name, b"A");
+            let origin = repo.store().get_commit_async(&native).await.unwrap();
+            let time = garnet_repo::history::change_time(&origin);
+            assert_eq!((time.timestamp.0,time.tz_offset),(124_000,90));
             assert_eq!(
                 meta::get(&record, meta::COMMITTER).unwrap(),
                 b"B <b@b> 124 +0130"
@@ -675,7 +694,7 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
                     .detach(),
                 bare_child
             );
-            assert!(garnet_store::native::NativeCommit::is_native(&signed_bytes));
+            assert!(garnet_store::native::Revision::is_native(&signed_bytes));
             let fresh_ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
             let bridge = bridge_for(&fresh_ws.repo, fresh.path());
             let (restored, _) = fetch(&bridge, &fresh_ws.repo, dst.git_dir().to_str().unwrap())

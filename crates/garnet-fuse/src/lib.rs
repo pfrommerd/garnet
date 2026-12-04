@@ -120,6 +120,15 @@ impl Filesystem {
         self.state.lock().unwrap().base.clone()
     }
 
+    /// Select the signed snapshot that supplies clean inode timestamps. Tree
+    /// IDs alone are insufficient: two revisions can contain identical files.
+    pub fn set_history(&self, commit: jj_lib::commit::Commit) {
+        let mut state = self.state.lock().unwrap();
+        if state.visible.tree_ids() == commit.tree().tree_ids() {
+            state.select_history(Some(commit));
+        }
+    }
+
     /// Whether there are changes a snapshot would record.
     pub fn is_dirty(&self) -> bool {
         !self.state.lock().unwrap().dirty.is_empty()
@@ -161,6 +170,7 @@ impl Filesystem {
             state.raw = raw;
         }
         state.read_only = read_only;
+        state.select_history(None);
         state.base = tree.clone();
         state.visible = tree;
         state.reset_inodes();

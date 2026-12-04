@@ -1,5 +1,9 @@
 //! Object-store repository and per-workspace head handles.
 
+use garnet_repo::{
+    native::{HistoryId, MetaId, Metadata},
+    records::NativeObjects,
+};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -375,5 +379,17 @@ impl garnet_repo::RawBackend for ObjectStoreRepository {
         id: &garnet_repo::BlobId,
     ) -> std::io::Result<Arc<dyn garnet_repo::RawBlob>> {
         self.backend.open_blob(id).await
+    }
+}
+#[async_trait]
+impl NativeObjects for ObjectStoreRepository {
+    async fn read_history(&self, id: HistoryId) -> std::io::Result<Vec<u8>> {
+        self.backend.read_history(id).await
+    }
+    async fn write_history(&self, bytes: Vec<u8>) -> std::io::Result<HistoryId> {
+        self.backend.write_history(bytes).await
+    }
+    async fn read_meta(&self, id: MetaId) -> std::io::Result<Metadata> {
+        self.backend.read_meta(id).await
     }
 }

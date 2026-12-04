@@ -25,7 +25,10 @@ for (const [i, header] of [...document.querySelectorAll('.composer-header')].ent
         if (index === 0) { field.scrollTop = scroll; return; }
         if (!field.value.trim()) { preview.textContent = 'Nothing to preview.'; return; }
         const controller = request = new AbortController();
-        preview.textContent = 'Loading preview…'; preview.setAttribute('aria-busy', 'true');
+        preview.replaceChildren(); preview.setAttribute('aria-busy', 'true');
+        const loadingTimer = setTimeout(() => {
+            if (!controller.signal.aborted) preview.textContent = 'Loading preview…';
+        }, 300);
         try {
             const res = await fetch('/markdown/preview', {method: 'POST', body: new URLSearchParams({markdown:field.value}), signal: controller.signal});
             if (!res.ok) throw Error('Could not render preview.');
@@ -33,7 +36,10 @@ for (const [i, header] of [...document.querySelectorAll('.composer-header')].ent
             if (!controller.signal.aborted) preview.innerHTML = html; // Same sanitized HTML as the saved page.
         } catch (err) {
             if (!controller.signal.aborted) preview.textContent = err.message;
-        } finally { if (request === controller) preview.removeAttribute('aria-busy'); }
+        } finally {
+            clearTimeout(loadingTimer);
+            if (request === controller) preview.removeAttribute('aria-busy');
+        }
     }
     tabs.forEach((tab, index) => {
         tab.addEventListener('click', () => select(index));

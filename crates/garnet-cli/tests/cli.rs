@@ -324,7 +324,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             home.contains("Trunk content") && home.contains("Working copy"),
             "{home}"
         );
-        let text = web_get(&addr, &format!("/tree/{id}?path=docs%2Fexample.txt"));
+        let text = web_get(&addr, &format!("/tree/{id}/docs/example.txt"));
         assert!(text.contains("Shared content"), "{text}");
         // A pinned edit amends main; the previous commit object stays readable.
         let saved = post_form(
@@ -340,7 +340,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         );
         assert!(web_get(&addr, &saved).contains("Updated in browser"));
         assert!(
-            web_get(&addr, &format!("/tree/{id}?path=docs%2Fexample.txt"))
+            web_get(&addr, &format!("/tree/{id}/docs/example.txt"))
                 .contains("Shared content")
         );
         let rendered = post_response(
@@ -350,8 +350,8 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         );
         assert!(rendered.contains("<h1>Unsaved</h1>") && !rendered.contains("<script>bad()"));
         let updated = url::Url::parse(&format!("http://{addr}{saved}")).unwrap();
-        let pinned = updated.path().strip_prefix("/tree/").unwrap();
-        assert!(web_get(&addr, &format!("/tree/{pinned}?path=docs%2Fexample.txt")).contains("Updated in browser"));
+        let pinned = updated.path_segments().unwrap().nth(1).unwrap();
+        assert!(web_get(&addr, &format!("/tree/{pinned}/docs/example.txt")).contains("Updated in browser"));
         let issue_cmd = |args: &[&str]| {
             let mut argv = vec!["--store", url.as_str(), "-W", ws, "i"];
             argv.extend_from_slice(args);
@@ -371,13 +371,13 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         let first = fields.next().unwrap();
         let edited = issue_cmd(&["e", "-r", first, &issue[..8], "--body", "Description"]);
         let base = edited.split_whitespace().nth(1).unwrap();
-        let mut detail = format!("/issues?workspace={ws}&ref={base}&id={issue}");
+        let mut detail = format!("/issues/{base}?workspace={ws}&id={issue}");
         let mut revision = String::new();
         for action in ["comment", "edit-comment", "close", "delete"] {
             let page = web_get(&addr, &detail);
             let url = url::Url::parse(&format!("http://{addr}{detail}")).unwrap();
             let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
-            let base = &params["ref"];
+            let base = url.path_segments().unwrap().nth(1).unwrap();
             let issue = &params["id"];
             assert_ne!(base, &id);
             if action == "close" {
@@ -504,17 +504,17 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         ],
     );
     assert!(duplicate.starts_with("HTTP/1.1 400") && duplicate.contains("Bookmark already exists"));
-    assert!(bookmarked.contains("local%3Ahistorical"));
+    assert!(bookmarked.contains("/historical"));
     assert!(
         web_get(
             &addr,
             &format!("/workspace-revisions?workspace={mounted_key}")
         )
-        .contains("local%3Ahistorical")
+        .contains("/historical")
     );
     assert!(
         !web_get(&addr, &format!("/workspace-revisions?workspace={ws}"))
-            .contains("local%3Ahistorical")
+            .contains("/historical")
     );
     assert!(web_get(&addr, &bookmarked).contains("Trunk content"));
     let forked = post_form(
@@ -561,7 +561,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         .split('"')
         .next()
         .unwrap();
-    assert!(other_url.starts_with("/?workspace="));
+    assert!(other_url.starts_with("/tree/"));
     assert!(web_get(&addr, &other_url).contains("Different workspace contents"));
     let (_direct, direct_addr) = start_web(&env, env.root.path(), &["web", "--store", &url]);
     assert!(web_get(&direct_addr, &other_url).contains("Different workspace contents"));
@@ -569,7 +569,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         home.contains("Local working copy") && home.contains("Working copy"),
         "{home}"
     );
-    let text = web_get(&addr, &format!("/tree/{id}?path=docs%2Fexample.txt"));
+    let text = web_get(&addr, &format!("/tree/{id}/docs/example.txt"));
     assert!(text.contains("Shared content"), "{text}");
 
     env.run(&mount, &["describe", "-m", "New recorded snapshot"]);
@@ -628,13 +628,13 @@ fn web_working_copy_actions_and_empty_history() {
         };
         let working = log("@", "commit_id");
         let root = log("root()", "commit_id");
-        let history = web_get(&addr, &format!("/history/{working}"));
+        let history = web_get(&addr, &format!("/history/{ws}"));
         assert!(
             history.contains("Working copy")
                 && history.contains(&format!("/commit/{working}"))
                 && history.contains("Beginning of history")
         );
-        let badge = web_get(&addr, &format!("/tree/{working}"));
+        let badge = web_get(&addr, &format!("/tree/{ws}"));
         assert!(badge.contains("wc-badge") && !badge.contains("action=\"/working-copy\""));
         let action = |action, expected, target| {
             post_response(
@@ -648,7 +648,7 @@ fn web_working_copy_actions_and_empty_history() {
                 ],
             )
         };
-        assert!(web_get(&addr, &format!("/tree/{root}")).contains("action=\"/working-copy\""));
+        assert!(web_get(&addr, &format!("/tree/{root}?workspace={ws}")).contains("action=\"/working-copy\""));
         assert!(action("new", &working, &root).starts_with("HTTP/1.1 303"));
         assert_eq!(log("@-", "commit_id"), root);
         let working = log("@", "commit_id");

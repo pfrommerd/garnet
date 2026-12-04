@@ -51,7 +51,30 @@ pub(crate) struct Selection {
     pub key: String,
     pub choices: Vec<(String, String)>,
 }
+pub(crate) async fn read_commit(store: &Arc<Store>, hex: &str) -> Result<Commit> {
+    let id = CommitId::try_from_hex(hex).filter(|id| id.as_bytes().len() == store.commit_id_length()).ok_or_else(not_found)?;
+    store.get_commit_async(&id).await.map_err(|err| match err {
+        BackendError::ObjectNotFound { .. } => not_found().into(),
+        _ => read_error(err),
+    })
+}
+
 impl Sources {
+    pub async fn detached(&self, id: &str) -> Result<(Commit, Vec<(String, String)>)> {
+        let (store, choices) = match self {
+            Self::Catalog { repository, settings } => {
+                let store = repository.import_store(settings).map_err(|e| read_error(std::io::Error::other(e)))?;
+                let repository = repository.clone();
+                let choices = local_query(move || async move {
+                    Ok(repository.list().await.map_err(|e| read_error(std::io::Error::other(e)))?
+                        .into_iter().filter(|e| e.reachable).map(|e| (workspace_key(e.id), e.name)).collect())
+                }).await?;
+                (store, choices)
+            }
+            #[cfg(test)] Self::Single(loader, ws) => (loader.store().clone(), vec![(ws.to_string(), "Test".into())]),
+        };
+        Ok((read_commit(&store, id).await?, choices))
+    }
     pub async fn create_workspace(
         &self,
         name: String,
@@ -130,13 +153,14 @@ impl Sources {
     pub async fn browse(&self, key: Option<String>) -> Result<BrowserSelection> {
         match self {
             #[cfg(test)]
-            Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
+            Self::Single(_, workspace) if key.as_ref().is_some_and(|key| key != &workspace.to_string()) => Err(not_found().into()),
+            #[cfg(test)] Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
                 source: Repository {
                     loader: loader.clone(),
                     workspace: *workspace,
                 },
-                key: "test".into(),
-                choices: vec![("test".into(), "Test".into())],
+                key: workspace.to_string(),
+                choices: vec![(workspace.to_string(), "Test".into())],
             })),
             Self::Catalog {
                 repository,
@@ -213,14 +237,7 @@ impl Repository {
     }
 
     pub async fn commit(&self, hex: &str) -> Result<Commit> {
-        let store = self.loader.store();
-        let id = CommitId::try_from_hex(hex)
-            .filter(|id| id.as_bytes().len() == store.commit_id_length())
-            .ok_or_else(not_found)?;
-        store.get_commit_async(&id).await.map_err(|err| match err {
-            BackendError::ObjectNotFound { .. } => not_found().into(),
-            _ => read_error(err),
-        })
+        read_commit(self.loader.store(), hex).await
     }
 
     pub async fn create_bookmark(&self, input: &str, target: &str) -> Result<String> {
@@ -418,7 +435,7 @@ pub(crate) enum Content {
     Unavailable(&'static str),
 }
 
-pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content> {
+pub(crate) async fn directory(commit: &Commit, path: &RepoPath) -> Result<Option<Vec<Entry>>> {
     let tree = commit.tree();
     let trees = tree.trees().await.map_err(read_error)?;
     if let Some(dir) = trees.sub_tree_recursive(path).await.map_err(read_error)? {
@@ -453,8 +470,16 @@ pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content>
             })
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| !entry.directory);
+        return Ok(Some(entries));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content> {
+    if let Some(entries) = directory(commit, path).await? {
         return Ok(Content::Directory(entries));
     }
+    let tree = commit.tree();
     let value = tree.path_value(path).await.map_err(read_error)?;
     match value.as_resolved() {
         Some(Some(TreeValue::File { .. })) => Ok(
@@ -551,6 +576,24 @@ pub(crate) async fn change_versions(
 }
 
 pub(crate) const HISTORY_LENGTH: usize = 50;
+
+/// Read pinned ancestry directly from objects: a workspace index need not contain this commit.
+pub(crate) async fn object_history(start: &Commit, offset: usize) -> Result<Vec<Commit>> {
+    let mut pending = std::collections::BTreeMap::new();
+    let mut seen = BTreeSet::from([start.id().clone()]);
+    let key = |c: &Commit| (c.committer().timestamp.timestamp.0, c.id().clone());
+    pending.insert(key(start), start.clone());
+    let mut result = Vec::new();
+    let mut skipped = 0;
+    while let Some((_, commit)) = pending.pop_last() {
+        for parent in commit.parents().await.map_err(read_error)? {
+            if seen.insert(parent.id().clone()) { pending.insert(key(&parent), parent); }
+        }
+        if skipped < offset { skipped += 1; } else { result.push(commit); }
+        if result.len() > HISTORY_LENGTH { break; }
+    }
+    Ok(result)
+}
 
 pub(crate) async fn history(
     repo: &Arc<ReadonlyRepo>,

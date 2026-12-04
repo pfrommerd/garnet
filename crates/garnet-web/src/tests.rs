@@ -91,7 +91,7 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
         remaining = remaining.split_once(version.description()).unwrap().1;
         let commit_path = format!("/commit/{}", version.id().hex());
         assert!(remaining.contains(&commit_path));
-        let detail = request(&app, &commit_path, StatusCode::OK).await;
+        let detail = request(&app, &format!("{commit_path}?workspace={}", garnet_repo::WorkspaceId::from([1;16])), StatusCode::OK).await;
         assert!(detail.contains(&path) && detail.contains(version.description()));
     }
     assert_eq!(page.matches(">Current<").count(), 1);
@@ -106,12 +106,28 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
         .write()
         .await
         .unwrap();
-    tx.commit("diverge").await.unwrap();
+    let mut repo = tx.commit("diverge").await.unwrap();
     let divergent = request(&app, &path, StatusCode::OK).await;
     assert_eq!(divergent.matches(">Current<").count(), 2);
     assert!(divergent.contains("Divergent version"));
     request(&app, "/revisions/not-a-change", StatusCode::NOT_FOUND).await;
     request(&app, &format!("/change/{}", change.reverse_hex()), StatusCode::NOT_FOUND).await;
+
+    // The same URLs follow workspace refs across operations, but not commit IDs.
+    let ws = garnet_repo::WorkspaceId::from([1;16]);
+    for version in [&versions[0], &versions[2]] {
+        let mut tx = repo.start_transaction();
+        tx.repo_mut().set_wc_commit(WorkspaceName::DEFAULT.to_owned(), version.id().clone()).unwrap();
+        tx.repo_mut().set_local_bookmark_target(RefName::new("release/test"), RefTarget::normal(version.id().clone()));
+        repo = tx.commit("move browsing targets").await.unwrap();
+        for path in [format!("/tree/{ws}"), format!("/tree/{ws}/release%2Ftest")] {
+            assert!(request(&app, &path, StatusCode::OK).await.contains(version.description()));
+        }
+        let pinned = format!("/tree/{}", versions[0].id().hex());
+        for path in [pinned.clone(), format!("{pinned}?workspace={ws}")] {
+            assert!(request(&app, &path, StatusCode::OK).await.contains(versions[0].description()));
+        }
+    }
 }
 
 #[tokio::test]
@@ -153,9 +169,11 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .unwrap();
     tx.repo_mut()
         .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
+    tx.repo_mut().set_local_bookmark_target(RefName::new("feature/ui"), RefTarget::normal(commit.id().clone()));
     let tip = tx.commit("add files").await.unwrap();
     let id = commit.id().hex();
     let op = tip.op_id().hex();
+    let ws = garnet_repo::WorkspaceId::from([1;16]);
     let loader = workspace.repo_loader().clone();
     let app = super::router(
         HOST.to_owned(),
@@ -231,10 +249,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .unwrap();
     let listing = request(&app, &format!("/tree/{}", edited.id().hex()), StatusCode::OK).await;
     let rows = listing.split_once("class=\"file-list directory-list\"").unwrap().1.split("</li>").collect::<Vec<_>>();
-    let issue_dir = rows.iter().find(|row| row.contains("path=issues\"")).unwrap();
-    assert!(issue_dir.contains("Update issue thread") && issue_dir.contains(&edited.change_id().reverse_hex()));
-    let readme = rows.iter().find(|row| row.contains("path=README.md\"")).unwrap();
-    assert!(readme.contains("Add first files") && readme.contains(&commit.change_id().reverse_hex()));
+    let issue_dir = rows.iter().find(|row| row.contains("/.issues\"")).unwrap();
+    assert!(issue_dir.contains("Update issue thread") && issue_dir.contains(&super::repository::date(edited.committer().timestamp, "%Y-%m-%d %H:%M %:z")));
+    let readme = rows.iter().find(|row| row.contains("/README.md\"")).unwrap();
+    assert!(readme.contains("Add first files") && readme.contains(&super::repository::date(commit.committer().timestamp, "%Y-%m-%d %H:%M %:z")));
     assert!(!listing.contains("href=\"/revisions/"));
     let thread = request(
         &app,
@@ -278,7 +296,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let home = request(&app, "/", StatusCode::OK).await;
     assert!(home.contains("<h1>Welcome</h1>"), "{home}");
     assert!(home.contains("type=\"checkbox\"") && home.contains("<a-k>fn</a-k>"));
-    let source = request(&app, &format!("/tree/{id}?path=src/demo.rs"), StatusCode::OK).await;
+    let source = request(&app, &format!("/tree/{id}/src/demo.rs"), StatusCode::OK).await;
     let patch = request(&app, &format!("/commit/{id}?path=src/demo.rs"), StatusCode::OK).await;
     let continued = "<a-c>&lt;continued&gt; */</a-c>";
     assert!(source.contains("id=\"L2\"") && source.contains(continued));
@@ -302,7 +320,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .0;
     let (before_tabs, rest) = header.split_once("<nav").unwrap();
     let (tabs, after_tabs) = rest.split_once("</nav>").unwrap();
-    assert!(before_tabs.contains("workspace=test") && before_tabs.contains("local%3Amain"));
+    assert!(before_tabs.contains(&format!("/tree/{ws}/main")));
     assert!(after_tabs.contains("name=\"ref\" value=\"@\""));
     let main = request(&app, "/?ref=local%3Amain", StatusCode::OK).await;
     assert!(main.contains("name=\"ref\" value=\"local:main\""));
@@ -310,27 +328,45 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(!tabs.contains("/search") && !tabs.contains("/commit/"));
     let dir_page = request(
         &app,
-        &format!("/tree/{id}?op={op}&path=src"),
+        &format!("/tree/{ws}/@/src"),
         StatusCode::OK,
     )
     .await;
     assert!(
-        dir_page.contains("path=src%2Fa+%2B+%26%3F.txt"),
+        dir_page.contains(&format!("/tree/{ws}/@/src/a%20%2B%20%26%3F.txt")),
         "{dir_page}"
     );
     assert!(dir_page.contains("<h1>Source layout</h1>") && !dir_page.contains("<h1>Welcome</h1>"));
-    let preview = request(&app, &format!("/tree/{id}?path=src/README.md"), StatusCode::OK).await;
-    assert!(preview.contains("<h1>Source layout</h1>") && preview.contains("Edit file"));
-    let md_code = request(&app, &format!("/tree/{id}?path=src/README.md&view=code"), StatusCode::OK).await;
+    let sidebar = dir_page.split_once("aria-label=\"File tree\"").unwrap().1.split_once("</nav>").unwrap().0;
+    assert!(sidebar.contains("Toggle .issues") && sidebar.contains("demo.rs"));
+    assert!(!sidebar.contains("issue_01h5")); // Sibling folder's children are fetched on expansion.
+    let branch = request(&app, &format!("/tree/{id}/.issues?op={op}&view=branch"), StatusCode::OK).await;
+    assert!(branch.contains("issue_01h5") && branch.contains(&op) && !branch.contains("demo.rs"));
+    request(&app, &format!("/tree/{id}/image.bin?view=branch"), StatusCode::NOT_FOUND).await;
+    let preview = request(&app, &format!("/tree/{id}/src/README.md"), StatusCode::OK).await;
+    assert!(preview.contains("<h1>Source layout</h1>") && !preview.contains("Edit file") && !preview.contains("wc-control"));
+    assert!(preview.contains(&format!("selected={id}&amp;file=src%2FREADME.md")));
+    let picker = request(&app, &format!("/workspace-revisions?workspace={ws}&selected={id}&file=src%2FREADME.md"), StatusCode::OK).await;
+    assert!(picker.contains("Selected commit") && picker.contains(&format!("/tree/{id}/src/README.md?workspace={ws}")));
+    let slash = request(&app, &format!("/tree/{ws}/feature%2Fui/src/README.md"), StatusCode::OK).await;
+    assert!(slash.contains("<h1>Source layout</h1>") && slash.contains(&format!("/history/{ws}/feature%2Fui")));
+    for target in [ws.to_string(), format!("{ws}/feature%2Fui"), id.clone()] {
+        let history = request(&app, &format!("/history/{target}"), StatusCode::OK).await;
+        assert!(history.contains("Add first files") && history.contains(&format!("/issues/{target}")));
+        let issues = request(&app, &format!("/issues/{target}?id=issue_01h5fskfskefp8qwnsyz5hj55t"), StatusCode::OK).await;
+        assert!(issues.contains("Original comment"));
+        assert_eq!(issues.contains("Edit issue"), target != id);
+    }
+    let md_code = request(&app, &format!("/tree/{id}/src/README.md?view=code"), StatusCode::OK).await;
     let md_patch = request(&app, &format!("/commit/{id}?path=src/README.md"), StatusCode::OK).await;
     for page in [&md_code, &md_patch] {
         assert!(page.contains("<a-tt>Source layout</a-tt>"), "{page}");
     }
-    let edit = request(&app, &format!("/tree/{id}?path=src/README.md&view=edit"), StatusCode::OK).await;
+    let edit = request(&app, &format!("/tree/{id}/src/README.md?workspace={ws}&view=edit"), StatusCode::OK).await;
     assert!(edit.contains("Rendered preview") && edit.contains("/files/save"));
     let file = request(
         &app,
-        &format!("/tree/{id}?op={op}&path=src%2Fa+%2B+%26%3F.txt"),
+        &format!("/tree/{ws}/main/src/a%20%2B%20%26%3F.txt"),
         StatusCode::OK,
     )
     .await;
@@ -342,7 +378,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(binary.contains("Binary file"), "{binary}");
     let history = request(&app, &format!("/history/{id}?op={op}"), StatusCode::OK).await;
     assert!(
-        history.contains("Change history")
+        history.contains("aria-current=\"page\">History</a>")
             && history.contains("Add first files")
             && history.contains("Beginning of history")
             && !history.contains("1970-01-01")
@@ -350,10 +386,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         "{history}"
     );
     let root_id = parent.id().hex();
-    let inspected = request(&app, &format!("/commit/{root_id}?viewed={id}&ref=local%3Amain&op={op}"), StatusCode::OK).await;
+    let inspected = request(&app, &format!("/commit/{root_id}?workspace={ws}&viewed={id}&ref=local%3Amain&op={op}"), StatusCode::OK).await;
     let nav = inspected.split_once("<nav aria-label=\"Repository\">").unwrap().1.split_once("</nav>").unwrap().0;
-    assert!(nav.contains(&format!("/tree/{id}?")) && nav.contains("ref=local%3Amain") && nav.contains(&format!("/history/{id}?")));
-    assert!(inspected.contains(&format!("/tree/{root_id}?workspace=test&amp;ref={root_id}")));
+    assert!(nav.contains(&format!("/tree/{ws}/main")) && nav.contains(&format!("/history/{ws}/main")));
+    assert!(inspected.contains(&format!("/tree/{root_id}?workspace={ws}")));
     assert!(inspected.contains("Beginning of history") && !inspected.contains("(No description)") && !inspected.contains("1970-01-01"));
     let diff = request(
         &app,

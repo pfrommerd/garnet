@@ -49,6 +49,7 @@ fn router(authority: String, sources: Sources) -> Router {
         .page(pages::workspace_revisions)
         .page(pages::search)
         .page(pages::issues)
+        .page(pages::targeted_issues)
         .route(pages::save_issue)
         .route(pages::editor::preview)
         .route(pages::editor::save)

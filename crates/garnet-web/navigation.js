@@ -1,5 +1,78 @@
-// The plain query is the URL/form contract. Enhance recognized qualifiers into
-// removable buttons; quoted literals and /regexes/ remain ordinary search text.
+const divider = document.querySelector('.tree-divider');
+const treeWidthKey = 'garnet.fileViewer.width';
+if (divider) {
+    const pane = divider.parentElement;
+    const grid = pane.parentElement;
+    const min = 160;
+    function restoreTreeWidth() {
+        try {
+            const width = Number(localStorage.getItem(treeWidthKey));
+            if (Number.isFinite(width) && width >= min) grid.style.setProperty('--tree-track', `min(${width - 12}px, 50%)`);
+        } catch { /* Resizing still works without storage. */ }
+    }
+    restoreTreeWidth();
+    window.addEventListener('pageshow', event => { if (event.persisted) restoreTreeWidth(); });
+    const max = () => Math.floor(grid.clientWidth / 2);
+    function setWidth(px) {
+        // The pane also covers the grid's left outer padding.
+        const width = Math.max(min, Math.min(max(), px));
+        grid.style.setProperty('--tree-track', `min(${width - 12}px, 50%)`);
+    }
+    function rememberWidth() {
+        if (!grid.style.getPropertyValue('--tree-track')) return;
+        try { localStorage.setItem(treeWidthKey, String(pane.offsetWidth)); } catch { /* Storage unavailable. */ }
+    }
+    divider.addEventListener('lostpointercapture', rememberWidth);
+    const syncRange = () => {
+        divider.setAttribute('aria-valuemin', min);
+        divider.setAttribute('aria-valuemax', max());
+        divider.setAttribute('aria-valuenow', pane.offsetWidth);
+        divider.setAttribute('aria-valuetext', `${pane.offsetWidth} pixels`);
+    };
+    new ResizeObserver(syncRange).observe(grid);
+    new ResizeObserver(syncRange).observe(pane);
+    let offset = 0;
+    divider.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        offset = pane.offsetWidth - event.clientX;
+        divider.setPointerCapture(event.pointerId);
+    });
+    divider.addEventListener('pointermove', event => {
+        if (divider.hasPointerCapture(event.pointerId)) setWidth(event.clientX + offset);
+    });
+    divider.addEventListener('keydown', event => {
+        const width = {ArrowLeft: pane.offsetWidth - 16, ArrowRight: pane.offsetWidth + 16, Home: min, End: max()}[event.key];
+        if (width === undefined) return;
+        event.preventDefault();
+        setWidth(width);
+        rememberWidth();
+    });
+}
+document.querySelector('.file-tree')?.addEventListener('click', async event => {
+    const toggle = event.target.closest('button[data-branch]');
+    if (!toggle || toggle.disabled) return;
+    const row = toggle.closest('.tree-row');
+    let children = row.nextElementSibling;
+    if (!children) {
+        toggle.disabled = true;
+        try {
+            const response = await fetch(toggle.dataset.branch);
+            if (!response.ok) throw Error();
+            const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+            children = doc.querySelector('ul.tree-branch');
+            if (!children) throw Error();
+            row.after(children);
+        } catch {
+            // The regular directory page also provides the listing.
+            location.assign(row.querySelector('a').href);
+            return;
+        } finally { toggle.disabled = false; }
+    }
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    children.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+});
+
 const editors = new Map();
 for (const field of document.querySelectorAll('input[type=search][name=q], #issue-tags')) {
     const tagsOnly = field.name === 'tags';
@@ -103,7 +176,6 @@ form.addEventListener('keydown', e => {
     items[(items.indexOf(document.activeElement) + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
 });
 document.addEventListener('click', e => {
-    for (const switcher of switchers) if (!switcher.contains(e.target)) switcher.open = false;
     if (!form.contains(e.target)) closeSearch();
 });
 for (const switcher of switchers) switcher.addEventListener('keydown', e => {
@@ -205,6 +277,15 @@ for (const switcher of switchers) {
         (preferred ?? revFilter).focus();
     }
     filterWorkspaces();
+    function openWorkspaceSelector() {
+        hide();
+        switcher.open = true;
+        wsFilter.focus();
+    }
+    document.addEventListener('click', e => {
+        if (e.target.closest('[aria-controls="workspace-selector"]')) openWorkspaceSelector();
+        else if (!switcher.contains(e.target)) switcher.open = false;
+    });
     document.addEventListener('keydown', e => {
         if (!['/', '?'].includes(e.key) || e.defaultPrevented || e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
             e.target.isContentEditable || e.target.closest('input, textarea, select, [role="textbox"]')) return;
@@ -216,9 +297,7 @@ for (const switcher of switchers) {
             return;
         }
         e.preventDefault();
-        hide();
-        switcher.open = true;
-        wsFilter.focus();
+        openWorkspaceSelector();
     });
     wsFilter.addEventListener('input', () => { hide(); filterWorkspaces(); });
     revFilter.addEventListener('input', filterRevisions);

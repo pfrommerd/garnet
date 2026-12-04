@@ -175,6 +175,7 @@ impl Id {
 /// What a client learns from `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonInfo {
+    pub store_url: String,
     pub protocol_version: u32,
     pub daemon_version: String,
     pub workspace_id: Option<garnet_repo::WorkspaceId>,

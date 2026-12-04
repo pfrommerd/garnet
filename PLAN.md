@@ -318,7 +318,7 @@ of standalone copies are not implemented.
 - [x] Translate object IDs at the Git boundary; support pluggable external commit aliases
 - [x] Pass the destination directly with `gn git fetch --remote <URL>` or `gn git push --remote <URL>`
 - [x] Fetch into a local scratch pack, then bulk import into the store
-- [x] Import maintains the selected workspace's remote bookmarks.
+- [x] Import Git branches as local bookmarks, keeping endpoint positions separately for safe pushes.
 - [x] Push with the same safety checks as `jj git push` (expected remote positions)
 - [x] Support Git network authentication without linking OpenSSL into Garnet.
 - [x] Tests: round trip against a local bare SHA-256 repository; ids and change ids are identical after restore
@@ -351,7 +351,7 @@ of standalone copies are not implemented.
 
 - [x] Adapt jj-fuse's read-only callbacks to upstream jj 0.47 and `fractal-fuse` 0.6
 - [x] Split the filesystem core from the `fractal-fuse` binding so it is testable without a kernel mount
-- [x] `gn mount <url> <mountpoint> [--workspace <id>]`; leave the mount empty when omitted
+- [x] `gn -S <url> [-W <workspace>] mount <path>`; leave the mount empty when no workspace is selected
 - [ ] `gn workspace list` (there is no unmount command: `gn mount` runs in the foreground and unmounts when interrupted)
 - [x] Ranged reads through chunk manifests (regular-file sizes come from file IDs)
 - [x] File handles retain only a standalone mapping or a shard manifest

@@ -20,7 +20,7 @@ Start a mount in one terminal and leave it running:
 
 ```shell
 $ mkdir -p "$HOME/gn-store"
-$ gn mount "file://$HOME/gn-store" "$HOME/Hello-World"
+$ gn -S "file://$HOME/gn-store" mount "$HOME/Hello-World"
 ```
 
 In another terminal, create a workspace, fetch the branches and start a change

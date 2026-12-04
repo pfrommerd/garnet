@@ -1,6 +1,5 @@
 //! Git projection for exact import comparisons and object export.
 use crate::{
-    git_signing::{EMBED, Form, Projection},
     gitfmt::{self, Oid},
     native::NativeCommit,
 };
@@ -20,6 +19,7 @@ pub const ALIASES: &str = "git-jj-v1";
 pub trait Sink {
     fn write(&self, kind: Kind, data: &[u8]) -> Result<Id>;
     fn contains(&self, id: Id) -> bool;
+    fn read_commit(&self, id: Id) -> Result<Vec<u8>>;
 }
 
 pub fn render(
@@ -30,77 +30,84 @@ pub fn render(
     original: Option<Id>,
 ) -> Result<Vec<u8>> {
     let native = NativeCommit::from_jj(c)?;
-    let mut proj = Projection {
-        tree,
-        parents: parents.to_vec(),
-        form: Form::Plain,
-    };
-    let plain = proj.bytes(&native)?;
-    if let Some(sig) = c
-        .secure_sig
-        .as_ref()
-        .filter(|s| s.data.starts_with(b"tree "))
+    use crate::git_metadata::{COMMITTER, EXTRA, Extra, SIGNATURE, get};
+    let extra = get(&native, EXTRA)
+        .map(Extra::decode)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(committer) = get(&native, COMMITTER)
+        && extra.sha256 == (fmt == Format::Sha256)
     {
-        let plain_end = plain.len() - c.description.len() - 1;
-        let recipe = Projection::from_bytes(&sig.data, &native)?;
-        if recipe.tree != tree || recipe.parents != parents {
-            return Err("the Git signature covers different tree/parent IDs; cannot reuse it in this object format".into());
+        let mut raw = format!("tree {tree}\n").into_bytes();
+        for parent in parents {
+            raw.extend(format!("parent {parent}\n").bytes());
         }
-        let mut field = gix_object::commit::signature_field_name(fmt)
-            .as_bytes()
-            .to_vec();
-        field.push(b' ');
-        for (i, line) in sig.sig.split_inclusive(|b| *b == b'\n').enumerate() {
-            if i > 0 {
-                field.push(b' ');
-            }
-            field.extend(line);
+        raw.extend(b"author ");
+        raw.extend(
+            extra
+                .author_spelling
+                .unwrap_or_else(|| gitfmt::signature_to_git(&c.author)),
+        );
+        raw.extend(b"\ncommitter ");
+        raw.extend(committer);
+        raw.push(b'\n');
+        raw.extend(extra.before_signature);
+        if let Some(sig) = get(&native, SIGNATURE) {
+            raw.extend(sig);
         }
-        if !sig.sig.ends_with(b"\n") {
-            field.push(b'\n');
-        }
-        for pos in [sig.data.len() - c.description.len() - 1, plain_end] {
-            let mut raw = sig.data.clone();
-            raw.splice(pos..pos, field.iter().copied());
-            let id = gix_object::compute_hash(fmt, Kind::Commit, &raw)?;
-            if original.is_none_or(|wanted| wanted == id)
-                && (recipe.form != Form::Plain
-                    || gitfmt::synthetic_change_id(id.as_slice()) == c.change_id)
-            {
-                return Ok(raw);
-            }
-        }
-        return Err("cannot reproduce the signed Git commit ID".into());
-    }
-    let plain_id = gix_object::compute_hash(fmt, Kind::Commit, &plain)?;
-    if c.root_tree.is_resolved()
-        && c.secure_sig.is_none()
-        && gitfmt::synthetic_change_id(plain_id.as_slice()) == c.change_id
-        && original.is_none_or(|id| id == plain_id)
-    {
-        return Ok(plain);
-    }
-    proj.form = Form::ChangeId;
-    let explicit = proj.bytes(&native)?;
-    if c.root_tree.is_resolved()
-        && c.secure_sig.is_none()
-        && Some(gix_object::compute_hash(fmt, Kind::Commit, &explicit)?) == original
-    {
-        return Ok(explicit);
-    }
-    if c.secure_sig.is_some() {
-        // A Garnet signature travels inside its native record, never in gpgsig.
-        let mut raw = explicit;
-        raw.truncate(raw.len() - native.message.len() - 1);
-        raw.extend(EMBED.bytes());
-        raw.push(b' ');
-        raw.extend(gitfmt::hex(&native.encode()?).bytes());
-        raw.extend(b"\n\n");
+        raw.extend(extra.after_signature);
+        raw.push(b'\n');
         raw.extend(&native.message);
+        let actual = gix_object::compute_hash(fmt, Kind::Commit, &raw)?;
+        if original.is_some_and(|expected| actual != expected) {
+            return Err("cannot reconstruct original Git commit".into());
+        }
         return Ok(raw);
     }
-    proj.form = Form::Embedded;
-    Ok(proj.bytes(&native)?)
+    let mut raw = format!("tree {tree}\n").into_bytes();
+    for parent in parents {
+        raw.extend(format!("parent {parent}\n").bytes());
+    }
+    raw.extend(b"author ");
+    raw.extend(gitfmt::signature_to_git(&c.author));
+    raw.extend(b"\ncommitter ");
+    raw.extend(gitfmt::signature_to_git(&c.committer));
+    raw.extend(format!("\nchange-id {}\n\n", c.change_id.reverse_hex()).bytes());
+    raw.extend(&native.message);
+    Ok(raw)
+}
+
+/// Remove complete header fields (including continuation lines), never message text.
+fn without_headers(raw: &[u8], names: &[&[u8]]) -> Result<Vec<u8>> {
+    let end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or("missing Git header terminator")?
+        + 1;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut omit = false;
+    for line in raw[..end].split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(b" ") {
+            omit = names.contains(&line.split(|&b| b == b' ').next().unwrap_or_default());
+        }
+        if !omit {
+            out.extend(line);
+        }
+    }
+    out.extend(&raw[end..]);
+    Ok(out)
+}
+
+fn with_native_signature(raw: &[u8], sig: &[u8]) -> Result<Vec<u8>> {
+    let end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or("missing Git header terminator")?
+        + 1;
+    let mut out = raw[..end].to_vec();
+    out.extend(format!("garnet-signature-v1 {}\n", gitfmt::hex(sig)).bytes());
+    out.extend(&raw[end..]);
+    Ok(out)
 }
 
 pub struct Projector<'a> {
@@ -229,10 +236,21 @@ impl<'a> Projector<'a> {
         }
         entries.push(entry(
             gitfmt::JJ_CONFLICT_README_FILE_NAME,
-            self.write(Kind::Blob, gitfmt::JJ_CONFLICT_README.as_bytes())?,
+            self.write(Kind::Blob, &gitfmt::conflict_readme(&c.conflict_labels))?,
             0o100644,
         )?);
         self.write_tree(entries)
+    }
+    fn remember_export(&self, fmt: &str, g: Id, n: &Oid) -> Result<()> {
+        // The same unsigned Git object can represent distinct native attestations.
+        // Keep the first import mapping; reusing that object must not replace it.
+        let key = g.to_string();
+        if let Err(e) = block_on(self.aliases.register(ALIASES, fmt, &key, n))
+            && block_on(self.aliases.resolve(ALIASES, fmt, &key))?.is_none()
+        {
+            return Err(e.into());
+        }
+        Ok(())
     }
     pub fn commit(&mut self, id: Oid) -> Result<Id> {
         let fmt = if self.fmt == Format::Sha1 {
@@ -252,18 +270,20 @@ impl<'a> Projector<'a> {
                 && let Some(g) = original
                 && self.sink.is_none_or(|s| s.contains(g))
             {
-                self.commits.insert(n, g);
+                let mut selected = g;
+                if let Some(sink) = self.sink {
+                    let raw = sink.read_commit(g)?;
+                    let plain = without_headers(&raw, &[b"garnet-signature-v1"])?;
+                    let bare = gix_object::compute_hash(self.fmt, Kind::Commit, &plain)?;
+                    if bare != g && sink.contains(bare) {
+                        selected = bare;
+                        self.remember_export(fmt, bare, &n)?;
+                    }
+                }
+                self.commits.insert(n, selected);
                 continue;
             }
-            let mut c = block_on(self.backend.read_commit(&CommitId::from_bytes(&n)))?;
-            if let Some((data, sig)) = block_on(self.aliases.git_signature(&n))? {
-                if original.is_none() {
-                    return Err(
-                        "missing original Git ID for signed commit in this object format".into(),
-                    );
-                }
-                c.secure_sig = Some(jj_lib::backend::SecureSig { data, sig });
-            }
+            let c = block_on(self.backend.read_commit(&CommitId::from_bytes(&n)))?;
             let parents = c
                 .parents
                 .iter()
@@ -277,9 +297,43 @@ impl<'a> Projector<'a> {
             }
             let tree = self.root_tree(&c)?;
             let parents = parents.iter().map(|p| self.commits[p]).collect::<Vec<_>>();
-            let bytes = render(&c, tree, &parents, self.fmt, original)?;
-            let g = self.write(Kind::Commit, &bytes)?;
-            block_on(self.aliases.cache_reverse(ALIASES, fmt, &g.to_string(), &n))?;
+            let native_sig = c.secure_sig.as_ref();
+            let bytes = render(
+                &c,
+                tree,
+                &parents,
+                self.fmt,
+                if native_sig.is_some() { None } else { original },
+            )?;
+            let g = if let (Some(sink), Some(sig)) = (self.sink, native_sig) {
+                // Original Git signatures may only be reused on their exact
+                // source object (handled above). Neither new headers nor new
+                // parent IDs are covered by them.
+                let plain = without_headers(
+                    &bytes,
+                    &[
+                        b"garnet-signature-v1",
+                        b"garnet-native-v1",
+                        b"gpgsig",
+                        b"gpgsig-sha256",
+                    ],
+                )?;
+                let bare = gix_object::compute_hash(self.fmt, Kind::Commit, &plain)?;
+                if sink.contains(bare) {
+                    bare
+                } else {
+                    self.write(Kind::Commit, &with_native_signature(&plain, &sig.sig)?)?
+                }
+            } else {
+                let bare = gix_object::compute_hash(self.fmt, Kind::Commit, &bytes)?;
+                if self.sink.is_some_and(|s| !s.contains(bare)) {
+                    return Err("new Git commits require a native signature; sign the Garnet commit before pushing".into());
+                }
+                bare
+            };
+            // The preferred representation depends on the destination. Only the
+            // import path records the unique reverse mapping to the source.
+            self.remember_export(fmt, g, &n)?;
             self.commits.insert(n, g);
         }
         Ok(self.commits[&id])

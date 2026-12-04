@@ -32,7 +32,7 @@ use crate::ui::Ui;
 pub(crate) enum WorkspaceCommand {
     Root(WorkspaceRootArgs),
     /// List workspace IDs in the mounted repository and its secondary provider
-    #[command(visible_alias = "ls")]
+    #[command(visible_alias = "l")]
     List(attachment::ListArgs),
     #[command(visible_alias = "c")]
     Create(attachment::CreateArgs),

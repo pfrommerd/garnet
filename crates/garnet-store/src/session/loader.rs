@@ -55,6 +55,9 @@ struct Loader {
     repository: Arc<Direct>,
 }
 impl SessionLoader for Loader {
+    fn store_url(&self) -> &str {
+        self.repository.repo.live_url()
+    }
     fn repository(&self) -> Arc<dyn CommandRepository> {
         self.repository.clone()
     }
@@ -129,6 +132,9 @@ struct SelectedLoader {
     repository: Arc<super::SelectedRepository>,
 }
 impl SessionLoader for SelectedLoader {
+    fn store_url(&self) -> &str {
+        self.inner.store_url()
+    }
     fn repository(&self) -> Arc<dyn CommandRepository> {
         self.repository.clone()
     }

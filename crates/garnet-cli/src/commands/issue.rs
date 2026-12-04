@@ -29,7 +29,7 @@ struct Fields {
 #[derive(clap::Subcommand, Clone, Debug)]
 enum IssueCommand {
     /// List issues matching text or status:, author:, and tag: qualifiers
-    #[command(visible_alias = "ls")]
+    #[command(visible_alias = "l")]
     List { query: Vec<String> },
     /// Show the issue and its numbered comment thread
     #[command(visible_alias = "s")]

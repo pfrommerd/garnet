@@ -39,15 +39,6 @@ async fn immutable(remote: &Remote, path: &str, value: &[u8]) -> io::Result<()> 
 }
 #[async_trait]
 impl CommitAliases for S3Backend {
-    async fn git_signature(&self, id: &Oid) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
-        use crate::native::NativeCommit;
-        let Some(data) = self.odb().map_commit(id).await.map_err(io::Error::other)? else {
-            return Ok(None);
-        };
-        Ok(NativeCommit::decode(&data)?
-            .git_signature()?
-            .map(|s| (s.data, s.sig)))
-    }
     async fn resolve(&self, ns: &str, fmt: &str, key: &str) -> io::Result<Option<Oid>> {
         self.odb()
             .remote()

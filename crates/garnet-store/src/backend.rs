@@ -274,12 +274,7 @@ impl Backend for S3Backend {
         mut contents: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
-        if contents
-            .secure_sig
-            .as_ref()
-            .is_some_and(|s| !s.data.starts_with(b"tree "))
-            && sign_with.is_some()
-        {
+        if contents.secure_sig.is_some() && sign_with.is_some() {
             return Err(BackendError::Other("Unexpected pre-signed commit".into()));
         }
         if contents.parents.is_empty() {

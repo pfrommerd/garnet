@@ -40,7 +40,7 @@ impl Network {
         );
         git
     }
-    pub(crate) fn format(self, root: &Path, url: &str) -> Result<gix::hash::Kind, GitSyncError> {
+    fn format(self, root: &Path, url: &str) -> Result<gix::hash::Kind, GitSyncError> {
         #[cfg(any(feature = "ssh", feature = "https"))]
         {
             use gix::remote::Direction::Fetch;
@@ -104,6 +104,48 @@ impl Network {
             let _ = (root, url, key);
             Err(other("network fetch disabled"))
         }
+    }
+    /// Negotiate incrementally in scratch, but only count commits reachable
+    /// from this destination's current advertised refs (including tags).
+    pub(crate) fn push_destination(
+        self,
+        root: &Path,
+        url: &str,
+        key: &str,
+    ) -> Result<(gix::Repository, std::collections::HashSet<gix::ObjectId>), GitSyncError> {
+        let repo = crate::scratch::scratch(root, self.format(root, url)?)?;
+        let refs = format!("refs/garnet/dest/{key}/*");
+        run(self.command().arg("-C").arg(repo.git_dir()).args([
+            "fetch",
+            "--quiet",
+            "--atomic",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            url,
+            &format!("+refs/*:{refs}"),
+        ]))?;
+        let list = self
+            .command()
+            .arg("-C")
+            .arg(repo.git_dir())
+            .args(["rev-list", &format!("--glob={refs}")])
+            .output()?;
+        if !list.status.success() {
+            return Err(other(format!(
+                "cannot enumerate destination commits: {}",
+                String::from_utf8_lossy(&list.stderr)
+            )));
+        }
+        let commits = list
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(gix::ObjectId::from_hex)
+            .collect::<Result<_, _>>()
+            .map_err(other)?;
+        Ok((repo, commits))
     }
     pub(crate) fn push(
         self,

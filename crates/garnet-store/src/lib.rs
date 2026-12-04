@@ -20,9 +20,9 @@ pub mod workspace_archive;
 
 mod archive;
 pub mod content_archive;
-pub mod gitfmt;
-pub mod git_signing;
+pub mod git_metadata;
 pub mod git_projection;
+pub mod gitfmt;
 pub mod op_archive;
 
 pub use backend::S3Backend;

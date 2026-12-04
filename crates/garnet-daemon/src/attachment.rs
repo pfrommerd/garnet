@@ -158,6 +158,7 @@ pub(crate) async fn prepare(
     .await??;
     let backend = loader.store().backend();
     let info = DaemonInfo {
+        store_url: repository.live_url().to_owned(),
         protocol_version: garnet_api::PROTOCOL_VERSION,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         workspace_id: info.as_ref().map(|i| i.id),

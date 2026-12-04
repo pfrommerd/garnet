@@ -94,6 +94,9 @@ struct Loader {
     conn: Arc<Connection>,
 }
 impl SessionLoader for Loader {
+    fn store_url(&self) -> &str {
+        &self.conn.info().store_url
+    }
     fn repository(&self) -> Arc<dyn CommandRepository> {
         Arc::new(self.clone())
     }

@@ -865,33 +865,34 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                         <a class="button directory-history" href=(links.history(0))><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"></circle><path d="M8 4v4l3 2"></path></svg>"History"</a>
                     </div>
             }?;
-            view! { cx =>
-                if let Some(parent) = path.parent() {
-                    <div class="directory-commit">(header)</div>
-                    <section class="panel" aria-label="Directory contents"><table class="nested-list">
-                        <thead><tr><th>"Name"</th><th>"Last commit message"</th><th>"Last modified"</th></tr></thead>
-                        <tbody><tr><td colspan="3"><a href=(links.tree(parent)) aria-label="Parent directory">"↰　.."</a></td></tr>
+            let listing = view! { cx =>
+                <table class="directory-table" aria-label="Files and directories">
+                    if !path.is_root() {
+                        <thead><tr><th scope="col">"Name"</th><th scope="col">"Last commit message"</th><th scope="col" class="modified-column">"Last modified"</th>if writable { <th scope="col" class="actions-column" aria-label="Actions"></th> }</tr></thead>
+                    }
+                    <tbody>
+                        if let Some(parent) = path.parent() { <tr><td class="row-link" colspan=(if writable {"4"} else {"3"})><a href=(links.tree(parent)) aria-label="Parent directory">"↰　.."</a></td></tr> }
                         for (entry, changed) in entries.iter().zip(&changes) {
                             let timestamp = changed.committer().timestamp;
-                            <tr><td><a href=(links.tree(&entry.path)) title=(&entry.name)>(file_icons::icon(cx, entry).await?)(&entry.name)</a></td>
+                            <tr>
+                                <td><a class="entry-name" href=(links.tree(&entry.path)) title=(&entry.name)><span class="entry-icon">(file_icons::icon(cx, entry).await?)</span><span>(&entry.name)</span></a></td>
                                 <td><a href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a></td>
-                                <td><span class="entry-time">(elapsed(cx, now, timestamp).await?)if writable {(editor::actions(cx,links,&entry.path,entry.kind).await?)}</span></td></tr>
-                        }if writable {<tr><td colspan="3">(create)</td></tr>}</tbody>
-                    </table>if entries.is_empty() { <p class="message muted">"This directory is empty."</p> }</section>
-                } else { <section class="panel" aria-label="Directory contents">
-                    (header)
-                    if entries.is_empty() { <p class="message muted">"This directory is empty."</p> }
-                    <ul class="file-list directory-list">
-                        for (entry, changed) in entries.iter().zip(&changes) {
-                            let timestamp = changed.committer().timestamp;
-                            <li>
-                                <a class="entry-name" href=(links.tree(&entry.path)) title=(&entry.name)><span class="entry-icon">(file_icons::icon(cx, entry).await?)</span><span>(&entry.name)</span></a>
-                                <a class="entry-summary" href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a>
-                                <span class="entry-time">(elapsed(cx, now, timestamp).await?)if writable {(editor::actions(cx,links,&entry.path,entry.kind).await?)}</span>
-                            </li>
-                        }if writable {<li>(create)</li>}
-                    </ul>
-                </section> }
+                                <td class="modified-column">(elapsed(cx, now, timestamp).await?)</td>
+                                if writable { <td class="actions-column">(editor::actions(cx,links,&entry.path,entry.kind).await?)</td> }
+                            </tr>
+                        }
+                        if writable { <tr><td class="row-link" colspan="4">(create)</td></tr> }
+                    </tbody>
+                </table>
+                if entries.is_empty() { <p class="message muted">"This directory is empty."</p> }
+            }?;
+            view! { cx =>
+                if path.is_root() {
+                    <section class="panel" aria-label="Directory contents">(header)(listing)</section>
+                } else {
+                    <div class="directory-commit">(header)</div>
+                    <section class="panel" aria-label="Directory contents">(listing)</section>
+                }
                 if writable && !entries.is_empty() { (editor::action_menu(cx).await?) }
                 if let Some((name, rendered)) = readme {
                     <section class="panel readme"><h2 class="panel-heading">(name)</h2>

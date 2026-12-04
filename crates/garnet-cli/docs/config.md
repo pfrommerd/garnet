@@ -1901,7 +1901,7 @@ gn git fetch --remote /path/to/project.git
 gn git push --remote /path/to/project.git --bookmark main
 ```
 
-Fetch imports branches as tracked bookmarks. Push uses the last known branch
+Fetch imports branches as local bookmarks. Push uses the last known branch
 positions for that endpoint, including when the same bookmark exists in several
 Git repositories. After upgrading from named remotes, fetch once using the URL
 to establish those positions before pushing.

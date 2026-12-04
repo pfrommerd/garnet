@@ -19,8 +19,7 @@ pub enum GitCommand {
 
 /// Fetch from a git remote and import new commits into the store
 ///
-/// Every branch of the remote becomes a tracked bookmark, so local bookmarks
-/// follow the remote.
+/// Each Git branch becomes a local bookmark with the same name.
 #[derive(clap::Args, Clone, Debug)]
 pub struct FetchArgs {
     /// Git repository URL or local path
@@ -30,7 +29,7 @@ pub struct FetchArgs {
 
 /// Push bookmarks to a git remote
 ///
-/// By default, pushes the bookmarks already tracked with the remote. A
+/// By default, pushes local bookmarks previously synced with this endpoint. A
 /// bookmark is only moved if the remote still has it where the last fetch or
 /// push left it.
 #[derive(clap::Args, Clone, Debug)]

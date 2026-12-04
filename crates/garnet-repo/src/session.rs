@@ -70,6 +70,7 @@ pub trait MountControl: Send + Sync {
     ) -> Result<WorkspaceInfo>;
 }
 pub trait SessionLoader: WorkspaceLoader {
+    fn store_url(&self) -> &str;
     fn repository(&self) -> Arc<dyn CommandRepository>;
     fn selected(&self) -> Option<WorkspaceId> {
         self.repository().current_workspace()

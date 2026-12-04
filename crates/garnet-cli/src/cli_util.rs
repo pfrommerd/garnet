@@ -2656,7 +2656,7 @@ fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>)
                 short_wc_path.display()
             );
             user_error(message).hinted(
-                "Run `gn mount <STORE_URL> <MOUNT_POINT>` in a separate terminal to mount \
+                "Run `gn -S <STORE_URL> mount <PATH>` in a separate terminal to mount \
                  a workspace, then run `gn` from the mount point or use `gn -R <MOUNT_POINT>`.",
             )
         }

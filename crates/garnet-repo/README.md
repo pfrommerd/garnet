@@ -38,24 +38,40 @@ keep accessible. Existing named workspace heads keep their IDs and storage paths
 Git transport and scratch Git objects stay on the client. Import writes files,
 symlinks, trees and commits using jj's `Store`. A commit must serialize back
 to its original Git bytes before its mapping is published. For example, a
-non-UTF-8 message or an unsupported Git header is rejected with the source
-commit ID. A failed fetch does not advance bookmarks.
+non-UTF-8 message is rejected with the source commit ID. A failed fetch does
+not advance bookmarks.
 
-Git signatures (`gpgsig` on SHA-1 commits and `gpgsig-sha256` on SHA-256
-commits) are preserved as opaque metadata, without verification. The native
-record stores the signature, projected references and a header-format tag,
-not another copy of the original commit. Export restores the Git signature
-only when reproducing the original Git object. The separate Garnet signature
-covers the unsigned native record, including its metadata. Only this native
-signature is exposed to jj for verification.
+Fetch preserves the Git author, sets the native committer to the importing
+user, and signs the native record with the configured signing backend/key.
+The signature covers the flat `git-committer`, optional `git-signature`, and
+`git-extra-metadata` fields. These preserve the exact committer line, opaque
+Git signature (without verification), and details such as `-0000`, folded
+headers and header order. Rewriting a commit does not copy these fields.
+
+Push selects a Git object per destination. If the commit without a Garnet
+signature header exists there, push uses its SHA, including any original Git
+signature. Otherwise it adds `garnet-signature-v1` with only the hex-encoded
+native signature. Adding a header or changing a parent changes the SHA, so
+this new object cannot carry the old Git signature. A network push checks
+objects reachable from advertised refs; servers need not expose unreachable
+objects. Push leases remember the exact SHA observed for each remote branch;
+fetch again if the client lease cache was deleted.
+
+The native signature signs Garnet bytes, not Git bytes. A fresh import of an
+exported commit signs a new native record rather than treating the exported
+signature as proof about that new record. Native IDs need not match across
+independent imports.
 
 ## Switching and workspace providers
 
-Run `gn mount <STORE_URL> <MOUNT_POINT>` in one terminal. The mount starts
-empty, with only its control socket. In another terminal, from the mount:
+Run `gn -S <STORE_URL> mount <PATH>` in one terminal. The mount starts
+empty, with only its control socket. Add `-W <workspace>` to start with an
+existing workspace selected. From an existing mount (or with `-R <mount>`),
+`gn mount <PATH>` uses that mount's store and selected workspace.
+In another terminal, from the mount:
 
 ```sh
-gn w ls
+gn w l
 gn w create live           # start at the root; the mount stays empty
 gn w switch live           # attach here
 gn w fork another          # fork live without switching
@@ -93,7 +109,7 @@ By default the secondary store is private to the running daemon and its heads
 are lost when it stops. For persistent heads use, for example:
 
 ```sh
-gn mount s3://team/repo ./mnt --local s3://my-bucket/garnet-heads
+gn -S s3://team/repo mount ./mnt --local s3://my-bucket/garnet-heads
 ```
 
 Mounts using the same primary URL and secondary URL see the same local workspaces.

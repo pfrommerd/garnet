@@ -54,9 +54,6 @@
             input.value = original;
             const close = () => { input.onblur = null; form.replaceWith(link); };
             input.onblur = () => { if (!button.disabled) close(); };
-            form.onkeydown = event => {
-                if (event.key === 'Escape' && !button.disabled) { event.preventDefault(); close(); button.focus(); }
-            };
             form.onsubmit = event => {
                 event.preventDefault();
                 if (button.disabled) return;

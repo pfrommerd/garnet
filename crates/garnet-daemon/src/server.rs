@@ -468,6 +468,11 @@ impl Daemon for Session {
     async fn import_commit(self, _: Context, commit: WireCommit) -> ApiResult<(Id, WireCommit)> {
         let _gate = self.repository_guard().await?;
         let commit = backend::Commit::try_from(commit)?;
+        if commit.secure_sig.as_ref().is_none_or(|s| s.sig.is_empty()) {
+            return Err(ApiError::Malformed(
+                "import requires a native signature".into(),
+            ));
+        }
         if commit.parents.is_empty() {
             return Err(ApiError::Malformed("import has no parents".into()));
         }
@@ -634,18 +639,6 @@ impl Daemon for Session {
         self.mount.abandon(&self.shared, target).await
     }
 
-    async fn git_signature(
-        self,
-        _: Context,
-        id: RecordId,
-    ) -> ApiResult<Option<(ByteBuf, ByteBuf)>> {
-        Ok(self
-            .records()
-            .git_signature(&id)
-            .await
-            .map_err(ApiError::other)?
-            .map(|(data, sig)| (data.into(), sig.into())))
-    }
     async fn resolve_alias(
         self,
         _: Context,

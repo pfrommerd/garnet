@@ -253,7 +253,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         );
         assert!(web_get(&addr, &created).contains("Directory contents"));
     }
-    let entries = env.run(env.root.path(), &["-S", &url, "w", "ls", "--full"]);
+    let entries = env.run(env.root.path(), &["-S", &url, "w", "l", "--full"]);
     let ws = entries
         .split('\t')
         .next()
@@ -402,7 +402,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                 let shown = issue_cmd(&["s", "-r", base, &issue[..8]]);
                 assert!(shown.contains("Discussion needle") && shown.contains("(edited)"));
                 assert!(
-                    issue_cmd(&["ls", "-r", base, "status:closed", "tag:backend", "needle"])
+                    issue_cmd(&["l", "-r", base, "status:closed", "tag:backend", "needle"])
                         .contains("Parser glitch")
                 );
                 let search = format!(
@@ -603,7 +603,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
     );
     env.run(&mount, &["i", "reopen", issue]);
     env.run(&mount, &["i", "delete", "--yes", issue]);
-    assert!(!env.run(&mount, &["i", "ls"]).contains(issue));
+    assert!(!env.run(&mount, &["i", "l"]).contains(issue));
 }
 
 #[test]
@@ -964,7 +964,7 @@ fn mount_needs_a_signing_key() {
     .unwrap();
     let url = format!("file://{}", root.join("store").display());
     let output = env
-        .cli(root, &["mount", &url, "mounted"])
+        .cli(root, &["-S", &url, "mount", "mounted"])
         .env("GN_CONFIG", &config)
         .output()
         .unwrap();
@@ -1011,7 +1011,7 @@ fn workspace_remote_fetch_and_push() {
     let dest = env.mount("a", "trunk");
     let local = env.mount("b", "consumer");
     let workspace_id = |mount: &Path| {
-        env.run(mount, &["w", "ls", "--full"])
+        env.run(mount, &["w", "l", "--full"])
             .lines()
             .find_map(|line| line.strip_prefix("@ "))
             .unwrap()
@@ -1066,7 +1066,7 @@ fn workspace_commands_route_heads_by_name() {
     env.run(&a, &["describe", "-m", "first workspace"]);
     env.run(&b, &["describe", "-m", "second workspace"]);
     let list = env.run(&a, &["workspace", "list"]);
-    assert_eq!(env.run(&a, &["w", "ls"]), list);
+    assert_eq!(env.run(&a, &["w", "l"]), list);
     let entries: Vec<_> = list
         .lines()
         .map(|row| row.split_once('\t').unwrap())
@@ -1075,7 +1075,7 @@ fn workspace_commands_route_heads_by_name() {
         entries.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
         ["first\treachable", "second\treachable"]
     );
-    let colored = env.run(&a, &["--color", "always", "w", "ls"]);
+    let colored = env.run(&a, &["--color", "always", "w", "l"]);
     assert!(colored.contains("\x1b["));
     assert!(entries[0].0.starts_with("@ "));
     assert_eq!(entries[1].0.trim().len(), 8);
@@ -1090,8 +1090,8 @@ fn workspace_commands_route_heads_by_name() {
             .contains("Workspace 'local/duplicate' already exists")
     );
     env.run(&a, &["w", "abandon", "duplicate"]);
-    assert!(env.run(&a, &["w", "ls"]).contains("local/duplicate"));
-    assert!(!env.run(&b, &["w", "ls"]).contains("local/duplicate"));
+    assert!(env.run(&a, &["w", "l"]).contains("local/duplicate"));
+    assert!(!env.run(&b, &["w", "l"]).contains("local/duplicate"));
     env.run(&a, &["workspace", "fork", "local/scratch"]);
     let switched = env.command(&a, &["workspace", "switch", "local/sc"]);
     assert!(switched.status.success());
@@ -1106,7 +1106,7 @@ fn workspace_commands_route_heads_by_name() {
     assert_eq!(env.run(&b, DESCRIPTIONS), "local change\n");
     env.run(&a, &["w", "fork", "--from", "fir", "from-first"]);
     env.run(&a, &["w", "abandon", "local/sc"]);
-    assert!(!env.run(&a, &["w", "ls"]).contains("local/scratch"));
+    assert!(!env.run(&a, &["w", "l"]).contains("local/scratch"));
     env.run(&b, &["w", "switch", "from-f"]);
     assert_eq!(env.run(&b, DESCRIPTIONS), "first workspace\n");
     env.run(&a, &["workspace", "switch", "second"]);
@@ -1117,14 +1117,14 @@ fn workspace_commands_route_heads_by_name() {
 fn empty_mount_create_fork_and_abandon() {
     let mut env = Env::new();
     let mount = env.mount("m", "");
-    assert_eq!(env.run(&mount, &["w", "ls"]).trim(), "");
+    assert_eq!(env.run(&mount, &["w", "l"]).trim(), "");
     assert!(
         !env.command(&mount, &["describe", "-m", "no workspace"])
             .status
             .success()
     );
     env.run(&mount, &["w", "create", "feature"]);
-    assert!(!env.run(&mount, &["w", "ls"]).contains('@'));
+    assert!(!env.run(&mount, &["w", "l"]).contains('@'));
     env.run(&mount, &["w", "switch", "feature"]);
     env.run(&mount, &["describe", "-m", "original"]);
     env.run(&mount, &["w", "fork", "feature-copy"]);
@@ -1143,7 +1143,7 @@ fn empty_mount_create_fork_and_abandon() {
         "Note: no workspace selected."
     );
     assert_eq!(log.status.code(), Some(1));
-    assert!(!env.run(&mount, &["w", "ls"]).contains("feature-copy"));
+    assert!(!env.run(&mount, &["w", "l"]).contains("feature-copy"));
     env.run(&mount, &["w", "switch", "feat"]);
     assert_eq!(env.run(&mount, DESCRIPTIONS), "original\n");
     env.run(&mount, &["w", "create", "from-trunk"]);
@@ -1171,10 +1171,25 @@ fn web_in_a_git_directory_suggests_mounting_a_workspace() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("gn mount <STORE_URL> <MOUNT_POINT>"),
+        stderr.contains("gn -S <STORE_URL> mount <PATH>"),
         "{stderr}"
     );
     assert!(!stderr.contains("gn git init"), "{stderr}");
+}
+
+#[test]
+fn mount_resolves_workspace_from_repository_before_creating_path() {
+    let mut env = Env::new();
+    env.mount("source", "main");
+    let root = env.root.path();
+    let output = env.command(root, &["-R", "source", "mount", "dest", "-W", "missing"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No reachable workspace matching 'missing'"),
+        "{stderr}"
+    );
+    assert!(!root.join("dest").exists());
 }
 
 #[test]
@@ -1183,7 +1198,7 @@ fn mount_reports_an_invalid_mount_point() {
     let root = env.root.path();
     std::fs::write(root.join("not-a-directory"), "").unwrap();
     let url = format!("file://{}", root.join("store").display());
-    let output = env.command(root, &["mount", &url, "not-a-directory"]);
+    let output = env.command(root, &["mount", "not-a-directory", "-S", &url]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Cannot create mount point"), "{stderr}");
@@ -1199,7 +1214,7 @@ fn mount_command_serves_until_interrupted() {
     let root = env.root.path();
     let url = format!("file://{}", root.join("store").display());
     let mut process = ChildProcess(
-        env.cli(root, &["mount", &url, "mounted", "--state-dir", "state"])
+        env.cli(root, &["-S", &url, "mount", "mounted", "--state-dir", "state"])
             .spawn()
             .unwrap(),
     );
@@ -1218,7 +1233,7 @@ fn mount_command_serves_until_interrupted() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(env.run(&mount, &["w", "ls"]).trim(), "");
+    assert_eq!(env.run(&mount, &["w", "l"]).trim(), "");
     assert!(std::fs::write(mount.join("file"), "no workspace").is_err());
     env.run(&mount, &["w", "create", "test-mount"]);
     assert!(std::fs::write(mount.join("file"), "still unattached").is_err());
@@ -1440,9 +1455,39 @@ fn ssh_fetch_and_leased_push_use_configured_transport() {
             .output()
             .unwrap()
     };
+    // Objects fetched from the source still exist in shared scratch. An empty
+    // second SSH destination must nonetheless receive the signed variant.
+    let network_dest = env.root.path().join("network-export.git");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&network_dest)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sent = env
+        .cli(&mount, &["git", "push", "--bookmark", "main", "--remote", "git@alias:fresh.git"])
+        .env("GIT_SSH_COMMAND", &ssh)
+        .env("GIT_SSH_VARIANT", "simple")
+        .env("SOURCE", &network_dest)
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{}", String::from_utf8_lossy(&sent.stderr));
     let pushed = tip(&dest);
     assert!(pushed.status.success());
-    assert_eq!(pushed.stdout, tip(&repo).stdout);
+    assert_eq!(tip(&network_dest).stdout, pushed.stdout);
+    assert_ne!(pushed.stdout, tip(&repo).stdout);
+    let raw = Command::new("git")
+        .current_dir(&dest)
+        .args(["cat-file", "commit", "main"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    let raw = String::from_utf8(raw.stdout).unwrap();
+    assert!(raw.contains("\ngarnet-signature-v1 "));
+    assert!(!raw.contains("\ngpgsig "));
+    assert!(!raw.contains("\ngarnet-native-v1 "));
     assert_eq!(
         env.run(
             &mount,
@@ -1557,7 +1602,7 @@ fn client_needs_only_its_scratch_and_the_mount_socket() {
         String::from_utf8(out.stdout).unwrap()
     };
     run(&["w", "create", "test"]);
-    assert!(!run(&["w", "ls"]).contains('@'));
+    assert!(!run(&["w", "l"]).contains('@'));
     run(&["w", "switch", "test"]);
     run(&["git", "fetch", "--remote", src.to_str().unwrap()]);
     run(&[
@@ -1637,7 +1682,8 @@ fn git_sync_uses_direct_urls_and_independent_tracking() {
             "one",
         ],
     );
-    assert_eq!(
+    assert!(git(&dest, &["cat-file", "commit", "one"]).contains("\ngarnet-signature-v1 "));
+    assert_ne!(
         git(&dest, &["rev-parse", "one"]),
         git(&env.root.path().join("one"), &["rev-parse", "HEAD"])
     );

@@ -58,6 +58,24 @@ regular `git` command to check out a conflicted commit. Use `jj abandon` to
 recover.
 "#;
 
+/// Keep conflict labels with the side trees without embedding the native commit.
+pub fn conflict_readme(labels: &jj_lib::merge::Merge<String>) -> Vec<u8> {
+    let mut out = JJ_CONFLICT_README.as_bytes().to_vec();
+    out.extend(b"\nGarnet conflict labels v1: ");
+    out.extend(serde_json::to_vec(&labels.iter().collect::<Vec<_>>()).expect("strings serialize"));
+    out.push(b'\n');
+    out
+}
+
+pub fn conflict_labels(readme: &[u8]) -> Option<Vec<String>> {
+    serde_json::from_slice(
+        readme
+            .strip_prefix(JJ_CONFLICT_README.as_bytes())?
+            .strip_prefix(b"\nGarnet conflict labels v1: ")?,
+    )
+    .ok()
+}
+
 #[derive(Debug, Error)]
 pub enum FormatError {
     #[error("Malformed git tree: {0}")]

@@ -4,22 +4,14 @@ if (divider) {
     const pane = divider.parentElement;
     const grid = pane.parentElement;
     const min = 160;
-    function restoreTreeWidth() {
-        try {
-            const width = Number(localStorage.getItem(treeWidthKey));
-            if (Number.isFinite(width) && width >= min) grid.style.setProperty('--tree-track', `min(${width - 12}px, 50%)`);
-        } catch { /* Resizing still works without storage. */ }
-    }
-    restoreTreeWidth();
-    window.addEventListener('pageshow', event => { if (event.persisted) restoreTreeWidth(); });
     const max = () => Math.floor(grid.clientWidth / 2);
     function setWidth(px) {
         // The pane also covers the grid's left outer padding.
         const width = Math.max(min, Math.min(max(), px));
-        grid.style.setProperty('--tree-track', `min(${width - 12}px, 50%)`);
+        document.documentElement.style.setProperty('--file-tree-track', `min(${width - 12}px, 50%)`);
     }
     function rememberWidth() {
-        if (!grid.style.getPropertyValue('--tree-track')) return;
+        if (!document.documentElement.style.getPropertyValue('--file-tree-track')) return;
         try { localStorage.setItem(treeWidthKey, String(pane.offsetWidth)); } catch { /* Storage unavailable. */ }
     }
     divider.addEventListener('lostpointercapture', rememberWidth);
@@ -169,7 +161,12 @@ input.addEventListener('input', suggest);
 input.addEventListener('focus', suggest);
 form.addEventListener('focusout', e => { if (!form.contains(e.relatedTarget)) closeSearch(); });
 form.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { input.focus(); closeSearch(); return; }
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && e.target === input && !input.value.trim()) {
+        e.preventDefault();
+        e.target.blur(); // Leaving the form also dismisses suggestions via focusout.
+        return;
+    }
     if (menu.hidden || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
     e.preventDefault();
     const items = [input, ...menu.querySelectorAll('a')];
@@ -178,12 +175,19 @@ form.addEventListener('keydown', e => {
 document.addEventListener('click', e => {
     if (!form.contains(e.target)) closeSearch();
 });
-for (const switcher of switchers) switcher.addEventListener('keydown', e => {
-    if (e.key === 'Escape') {
-        const panel = e.target.closest('.selector-action[open]') ?? switcher;
-        panel.open = false;
-        panel.querySelector('summary').focus();
+document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+    const focused = document.activeElement;
+    if (!focused || focused === document.body) return;
+    e.preventDefault();
+    const picker = focused.closest('.switcher');
+    if (picker) {
+        for (const panel of picker.querySelectorAll('.selector-action[open]')) panel.open = false;
+        picker.open = false;
     }
+    focused.closest('[popover]:popover-open')?.hidePopover();
+    // Closing a popover can restore focus to its trigger.
+    document.activeElement?.blur();
 });
 document.addEventListener('click', e => {
     const label = e.target.closest('.create-label');
@@ -432,7 +436,7 @@ for (const switcher of switchers) {
             selectRow(filter, next); next.focus();
             return;
         }
-        if (!pane.hidden && (e.key === 'Escape' || (e.key === 'ArrowLeft' && (!e.target.matches('input') || (e.target === revFilter && !revFilter.value))))) {
+        if (!pane.hidden && e.key === 'ArrowLeft' && (!e.target.matches('input') || (e.target === revFilter && !revFilter.value))) {
             e.preventDefault(); e.stopImmediatePropagation(); hide(true);
         }
     }, true);

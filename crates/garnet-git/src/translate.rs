@@ -4,7 +4,7 @@ use crate::{
     scratch::format_name,
     sync::{FetchStats, GitSyncError, other},
 };
-use garnet_store::git_projection::{ALIASES, Projector, render};
+use garnet_store::git_projection::{ALIASES, render};
 use garnet_store::{
     gitfmt::{self, Oid},
     native::NativeCommit,
@@ -44,6 +44,7 @@ fn ident(s: gix::actor::SignatureRef<'_>) -> Result<backend::Signature> {
 }
 struct Import<'a> {
     bridge: &'a GitBridge,
+    settings: &'a jj_lib::settings::UserSettings,
     git: &'a Repository,
     trees: HashMap<GitId, TreeId>,
     stats: FetchStats,
@@ -172,6 +173,57 @@ impl Import<'_> {
         self.stats.trees += 1;
         Ok(result)
     }
+    fn restore_conflict(&self, id: GitId, c: &mut backend::Commit) -> Result<()> {
+        let git_tree = self.git.find_tree(id)?;
+        let Some(readme) = git_tree.find_entry(gitfmt::JJ_CONFLICT_README_FILE_NAME) else {
+            return Ok(());
+        };
+        if u32::from(readme.mode().value()) != 0o100644 {
+            return Ok(());
+        }
+        let Some(labels) = gitfmt::conflict_labels(&self.git.find_blob(readme.object_id())?.data)
+        else {
+            return Ok(());
+        };
+        let t = block_on(
+            self.bridge
+                .store
+                .get_tree(RepoPath::root().to_owned(), c.root_tree.first()),
+        )
+        .map_err(other)?;
+        let mut terms = Vec::new();
+        for i in 0..t.data().entries().count() {
+            let name = if i % 2 == 0 {
+                format!(".jjconflict-side-{}", i / 2)
+            } else {
+                format!(".jjconflict-base-{}", i / 2)
+            };
+            let name = RepoPathComponentBuf::new(name).map_err(other)?;
+            let Some(TreeValue::Tree(tree)) = t.data().value(&name) else {
+                break;
+            };
+            terms.push(tree.clone());
+        }
+        if terms.len() < 3
+            || terms.len() % 2 != 1
+            || !(labels.len() == terms.len() || labels == [""])
+        {
+            return Ok(());
+        }
+        let mut conflict = c.clone();
+        conflict.root_tree = Merge::from_vec(terms);
+        conflict.conflict_labels = Merge::from_vec(labels);
+        let mut projector = garnet_store::git_projection::Projector::new(
+            self.bridge.store.backend(),
+            self.bridge.aliases.as_ref(),
+            self.git.object_hash(),
+            None,
+        );
+        if projector.root_tree(&conflict)? == id {
+            *c = conflict;
+        }
+        Ok(())
+    }
     fn commit(
         &mut self,
         id: GitId,
@@ -182,114 +234,41 @@ impl Import<'_> {
         let git = self.git.find_commit(id)?;
         let tree = self.tree(git.tree_id()?.detach(), RepoPath::root(), 0, base)?;
         let raw = &git.data;
-        let external_sig = git.signature()?.map(|(sig, data)| backend::SecureSig {
-            sig: sig.as_bytes().to_vec(),
-            data: data.to_bstring().to_vec(),
-        });
-        let unsigned = external_sig
-            .as_ref()
-            .map_or(raw.as_slice(), |s| s.data.as_slice());
-        let end = unsigned
+        let end = raw
             .windows(2)
             .position(|w| w == b"\n\n")
             .ok_or_else(|| other("missing commit header terminator"))?;
-        let message = std::str::from_utf8(&unsigned[end + 2..])
-            .map_err(|_| other("non-UTF-8 commit message"))?;
-        let c = if let Some(hex) = unsigned[..end]
-            .split(|b| *b == b'\n')
-            .find_map(|l| l.strip_prefix(b"garnet-native-v1 "))
-        {
-            if hex.len() % 2 != 0 {
-                return Err(other("invalid embedded jj metadata"));
-            }
-            let bytes = hex
-                .chunks_exact(2)
-                .map(|p| {
-                    u8::from_str_radix(std::str::from_utf8(p).map_err(other)?, 16).map_err(other)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut c = NativeCommit::decode(&bytes)?.to_jj()?;
-            if let Some(external) = external_sig {
-                if c.secure_sig.is_some() {
-                    return Err(other("multiple commit signatures"));
-                }
-                c.secure_sig = Some(external);
-            }
-            if c.parents != parents {
-                return Err(other("embedded parents differ"));
-            }
-            if let Some(t) = c.root_tree.as_resolved() {
-                if t != &tree {
-                    return Err(other("embedded tree differs"));
-                }
-            } else {
-                if Projector::new(
-                    self.bridge.store.backend(),
-                    self.bridge.aliases.as_ref(),
-                    self.git.object_hash(),
-                    None,
-                )
-                .root_tree(&c)?
-                    != git.tree_id()?.detach()
-                {
-                    return Err(other("embedded conflict tree differs"));
-                }
-            }
-            c
-        } else {
-            let mut change_id = gitfmt::synthetic_change_id(id.as_bytes());
-            for line in unsigned[..end].split(|b| *b == b'\n') {
-                if let Some(value) = line.strip_prefix(b"change-id ") {
-                    change_id = std::str::from_utf8(value)
-                        .ok()
-                        .and_then(backend::ChangeId::try_from_reverse_hex)
-                        .filter(|id| id.as_bytes().len() == self.bridge.store.change_id_length())
-                        .ok_or_else(|| other("invalid change-id"))?;
-                    continue;
-                }
-                let key = line.split(|b| *b == b' ').next().unwrap_or_default();
-                if !matches!(key, b"tree" | b"parent" | b"author" | b"committer") {
-                    return Err(other(format!(
-                        "Git header {:?} cannot be reproduced from the jj commit",
-                        String::from_utf8_lossy(key)
-                    )));
-                }
-            }
-            backend::Commit {
-                parents,
-                predecessors: vec![],
-                root_tree: Merge::resolved(tree),
-                conflict_labels: Merge::resolved(String::new()),
-                change_id,
-                author: ident(git.author()?)?,
-                committer: ident(git.committer()?)?,
-                description: message.into(),
-                secure_sig: external_sig,
-            }
+        let message =
+            std::str::from_utf8(&raw[end + 2..]).map_err(|_| other("non-UTF-8 commit message"))?;
+        let mut c = backend::Commit {
+            parents,
+            predecessors: vec![],
+            root_tree: Merge::resolved(tree),
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: gitfmt::synthetic_change_id(id.as_bytes()),
+            author: ident(git.author()?)?,
+            committer: self.settings.signature(),
+            description: message.into(),
+            secure_sig: None,
         };
-        if render(
-            &c,
-            git.tree_id()?.detach(),
-            gp,
-            self.git.object_hash(),
-            Some(id),
-        )?
-        .as_slice()
-            != raw.as_slice()
-        {
+        self.restore_conflict(git.tree_id()?.detach(), &mut c)?;
+        let mut native = NativeCommit::from_jj(&c)?;
+        crate::import_metadata::attach(&mut native, &raw[..end], self.git.object_hash())?;
+        let signer = self.bridge.store.signer();
+        if !signer.can_sign() {
             return Err(other(
-                "commit headers or identities cannot be represented exactly by jj",
+                "Git import requires a native signer; configure signing.backend and signing.key",
             ));
         }
-        let written = block_on(self.bridge.store.write_commit(c, None)).map_err(other)?;
-        let mut stored = written.store_commit().as_ref().clone();
-        if let Some((data, sig)) =
-            block_on(self.bridge.aliases.git_signature(&id32(written.id())?))?
-        {
-            stored.secure_sig = Some(backend::SecureSig { data, sig });
+        let sig = signer.sign(&native.signing_bytes()?, None).map_err(other)?;
+        if sig.is_empty() {
+            return Err(other("native signer returned an empty signature"));
         }
+        native.signature = Some(sig);
+        let written =
+            block_on(self.bridge.store.write_commit(native.to_jj()?, None)).map_err(other)?;
         if render(
-            &stored,
+            written.store_commit(),
             git.tree_id()?.detach(),
             gp,
             self.git.object_hash(),
@@ -298,7 +277,7 @@ impl Import<'_> {
         .as_slice()
             != raw.as_slice()
         {
-            return Err(other("stored jj commit differs from source"));
+            return Err(other("stored commit differs from Git source"));
         }
         id32(written.id())
     }
@@ -306,12 +285,14 @@ impl Import<'_> {
 pub(crate) fn import(
     bridge: &GitBridge,
     repo: &Repository,
+    settings: &jj_lib::settings::UserSettings,
     tips: &[GitId],
 ) -> Result<(HashMap<GitId, Oid>, FetchStats)> {
     let fmt = format_name(repo.object_hash());
     let mut imp = Import {
         bridge,
         git: repo,
+        settings,
         trees: HashMap::new(),
         stats: FetchStats::default(),
     };
@@ -371,12 +352,19 @@ pub(crate) fn import(
     }
     Ok((mapped, imp.stats))
 }
-pub(crate) struct GitTarget<'a>(pub &'a Repository);
+pub(crate) struct GitTarget<'a>(
+    pub &'a Repository,
+    pub Option<&'a std::collections::HashSet<GitId>>,
+);
 impl garnet_store::git_projection::Sink for GitTarget<'_> {
     fn write(&self, kind: ObjectType, data: &[u8]) -> garnet_repo::Result<GitId> {
         Ok(self.0.objects.write_buf(kind, data)?)
     }
+    fn read_commit(&self, id: GitId) -> garnet_repo::Result<Vec<u8>> {
+        Ok(self.0.find_commit(id)?.data.clone())
+    }
     fn contains(&self, id: GitId) -> bool {
-        self.0.has_object(id)
+        self.1
+            .map_or_else(|| self.0.has_object(id), |commits| commits.contains(&id))
     }
 }

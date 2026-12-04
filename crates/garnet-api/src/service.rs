@@ -101,7 +101,6 @@ pub trait Daemon {
     async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
 
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
-    async fn git_signature(id: RecordId) -> ApiResult<Option<(ByteBuf, ByteBuf)>>;
     async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
     async fn register_alias(
         ns: String,

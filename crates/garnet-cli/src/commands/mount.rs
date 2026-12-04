@@ -10,6 +10,10 @@ use crate::ui::Ui;
 
 /// Mount and serve a Garnet workspace
 ///
+/// Use -S to select a store, or use the store and workspace of an existing
+/// mount (the current directory or -R). Use -W to select an existing
+/// workspace. With no workspace selected, the mount starts empty.
+///
 /// Runs in the foreground until interrupted, then unmounts. Files written in
 /// the mount are recorded in the working-copy commit when the mount has
 /// been idle for a moment, on fsync, and on exit. Paths matched by
@@ -23,16 +27,11 @@ use crate::ui::Ui;
 /// Requires Linux FUSE-over-io_uring support and fusermount3.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct MountArgs {
-    /// Store location, e.g. s3://bucket/repo or file:///path/to/store
-    store_url: String,
     /// Store for local/ workspace heads and metadata (e.g. s3://bucket/prefix; defaults to memory)
     #[arg(long, value_name = "STORE_URL")]
     local: Option<String>,
     /// Directory the workspace appears in (created if missing)
-    mount_point: PathBuf,
-    /// Workspace ID or name prefix (a new name creates one; omit to start empty)
-    #[arg(short, long)]
-    workspace: Option<String>,
+    path: PathBuf,
     /// Directory for local state (defaults to a per-workspace cache directory)
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -43,10 +42,11 @@ pub(crate) fn cmd_mount(
     command: &CommandHelper,
     args: &MountArgs,
 ) -> Result<(), CommandError> {
-    let mount_point = command.cwd().join(&args.mount_point);
+    let target = command.workspace_loader()?;
+    let mount_point = command.cwd().join(&args.path);
     let config = DaemonConfig {
-        store_url: args.store_url.clone(),
-        workspace_id: args.workspace.clone(),
+        store_url: target.store_url().to_owned(),
+        workspace_id: target.selected().map(|id| id.to_string()),
         local_store_url: args.local.clone(),
         mount_point: mount_point.clone(),
         state_dir: args.state_dir.as_ref().map(|dir| command.cwd().join(dir)),

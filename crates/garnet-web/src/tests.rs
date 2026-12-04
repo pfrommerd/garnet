@@ -272,7 +272,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .await
         .unwrap();
     let listing = request(&app, &format!("/tree/{}", edited.id().hex()), StatusCode::OK).await;
-    let rows = listing.split_once("class=\"file-list directory-list\"").unwrap().1.split("</li>").collect::<Vec<_>>();
+    let rows = listing.split_once("<table class=\"directory-table\"").unwrap().1.split_once("</table>").unwrap().0.split("</tr>").collect::<Vec<_>>();
     let issue_dir = rows.iter().find(|row| row.contains("/.issues\"")).unwrap();
     assert!(issue_dir.contains("Update issue thread") && issue_dir.contains(&super::repository::date(edited.committer().timestamp, "%Y-%m-%d %H:%M %:z")));
     let readme = rows.iter().find(|row| row.contains("/README.md\"")).unwrap();

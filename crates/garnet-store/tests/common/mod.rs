@@ -68,8 +68,16 @@ impl TestWorkspace {
 }
 
 pub async fn attach(url: &str, choice: WorkspaceChoice) -> TestWorkspace {
+    attach_with_settings(url, choice, &settings()).await
+}
+
+pub async fn attach_with_settings(
+    url: &str,
+    choice: WorkspaceChoice,
+    settings: &UserSettings,
+) -> TestWorkspace {
     let dir = tempfile::tempdir().unwrap();
-    let opened = local::open_workspace(&settings(), &dir.path().join("repo"), url, &choice)
+    let opened = local::open_workspace(settings, &dir.path().join("repo"), url, &choice)
         .await
         .unwrap();
     TestWorkspace {

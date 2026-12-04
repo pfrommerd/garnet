@@ -1,8 +1,9 @@
-// Regenerate the self-contained assets embedded by the Rust server: npm ci && npm run build.
+// Invoked by build.rs from a staged copy under Cargo's OUT_DIR.
 import {build} from 'esbuild';
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {gzipSync} from 'node:zlib';
-import {execFileSync} from 'node:child_process';
+const previewWasm = process.argv[2];
+if (!previewWasm) throw Error('Expected the Markdown preview WASM path from build.rs');
 const out = new URL('./dist/', import.meta.url);
 await mkdir(out, {recursive:true});
 const entries = [], notices = new Map();
@@ -19,8 +20,7 @@ for (const name of ['editor', 'worker']) {
   }
   await asset(name+'.js', result.outputFiles[0].contents);
 }
-execFileSync('cargo',['build','--locked','--release','--target','wasm32-unknown-unknown','--target-dir','../../../target','-p','garnet-markdown'],{stdio:'inherit'});
-await asset('preview.wasm', await readFile('../../../target/wasm32-unknown-unknown/release/garnet_markdown.wasm'));
+await asset('preview.wasm', await readFile(previewWasm));
 await writeFile(new URL('notices.txt',out), [...notices].map(([pkg,text])=>pkg.slice(13)+'\n'+text).join('\n\n'));
 const deps = JSON.parse(await readFile('package.json')).dependencies;
 for (const lang of Object.keys(deps).filter(k=>k.startsWith('@arborium/') && !k.endsWith('/arborium')).map(k=>k.split('/')[1])) {

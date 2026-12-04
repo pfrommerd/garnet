@@ -128,7 +128,7 @@ impl Layer for LocalBrowser {
 async fn editor_asset(cx: &Cx) -> topcoat::Result<Response> {
     let query = pages::query(cx, "name").unwrap_or_default();
     let name = query.as_str();
-    let (mime, bytes): (&str, &'static [u8]) = include!("../browser/dist/assets.rs");
+    let (mime, bytes): (&str, &'static [u8]) = include!(concat!(env!("OUT_DIR"), "/browser/dist/assets.rs"));
     Ok(Response::builder().header("content-type", mime).header("content-encoding", "gzip").body(Body::from(bytes))?)
 }
 

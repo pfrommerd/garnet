@@ -15,7 +15,7 @@ active/current/checked-out bookmark.
 
 `gn fetch` and `gn push` exchange bookmark positions between workspaces in the
 same Garnet store. Configure mappings in your Garnet TOML configuration. Use
-`gn w ls --full` to find the full workspace IDs. For example, replace both ID
+`gn w l --full` to find the full workspace IDs. For example, replace both ID
 placeholders below; `master` is an alias of your choosing:
 
 ```toml
@@ -50,17 +50,15 @@ gn git fetch --remote /path/to/project.git
 gn git push --remote /path/to/project.git --bookmark main
 ```
 
-## Remotes and tracked bookmarks
+## Synchronizing with Git
 
-Fetch imports each branch as a tracked bookmark. Garnet remembers the last seen
-position separately for each Git URL or local path, so fetching one repository
-does not forget branches from another. Use `gn bookmark list --all-remotes` to
-see the endpoint-specific tracking labels (`url-…`). Use the Git URL or path,
-not that label, for `gn git fetch --remote` and `gn git push --remote`.
+Fetch imports each Git branch as a local bookmark: `refs/heads/main` becomes
+`main`. It does not create a remote bookmark. Garnet remembers the last seen
+branch positions separately for each Git URL or local path.
 
-A push updates tracked bookmarks by default. Pass `--bookmark NAME` to select a
-bookmark explicitly or `--all` to include new ones. The local bookmark is the
-desired position; its remote bookmark is the last position seen at that endpoint.
+A push updates branches previously fetched from or pushed to that endpoint by
+default. Pass `--bookmark NAME` to select a local bookmark explicitly or `--all`
+to include new ones. Remote bookmarks are never exported as Git branches.
 
 ## Bookmark updates
 

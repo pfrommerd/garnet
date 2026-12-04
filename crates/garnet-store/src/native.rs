@@ -85,20 +85,7 @@ impl NativeCommit {
             headers: vec![],
             signature: c.secure_sig.as_ref().map(|s| s.sig.clone()),
         };
-        // jj has no extension slot. A bridge write carries Git data here only
-        // on input; backend reads and write results expose only native signatures.
-        if let Some(s) = &c.secure_sig
-            && s.data.starts_with(b"tree ")
-        {
-            let recipe = crate::git_signing::Projection::from_bytes(&s.data, &record)?;
-            record.headers.push(recipe.extension());
-            record.headers.push(Extension {
-                namespace: "git-signature".into(),
-                key: b"signature".to_vec(),
-                value: s.sig.clone(),
-            });
-            record.signature = None;
-        } else if let Some(s) = &c.secure_sig {
+        if let Some(s) = &c.secure_sig {
             let signed = Self::decode(&s.data)?;
             record.headers = signed.headers;
             if record.signing_bytes()? != s.data {
@@ -108,6 +95,11 @@ impl NativeCommit {
             }
         }
         Ok(record)
+    }
+    pub fn signing_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.signature = None;
+        unsigned.encode()
     }
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut bytes = PREFIX.to_vec();

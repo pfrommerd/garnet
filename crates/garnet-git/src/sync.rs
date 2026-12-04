@@ -11,7 +11,7 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::op_store::RemoteRef;
-use jj_lib::op_store::RemoteRefState;
+use jj_lib::ref_name::GitRefNameBuf;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RefNameBuf;
 use jj_lib::ref_name::RemoteName;
@@ -113,12 +113,37 @@ fn tracking_key(endpoint: &str) -> String {
     format!("url-{:x}", Sha256::digest(endpoint.as_bytes()))
 }
 
-/// Fetches every branch of the git remote at `url` and records them as the
-/// bookmarks for that endpoint. New commits are imported into the store.
-///
-/// Remote bookmarks are tracked, so local bookmarks follow them (as with
-/// `jj git clone`). The changes are made in `repo`; the caller commits the
-/// transaction.
+// Keep the merge bases for fetch and leases for push in the transaction's Git
+// ref table, separate from the bookmarks that users see and export.
+fn tracking_ref(key: &str, name: &RefName) -> GitRefNameBuf {
+    format!("refs/garnet/sync/{key}/{}", name.as_str()).into()
+}
+
+fn tracked_branches(repo: &MutableRepo, key: &str) -> BTreeMap<RefNameBuf, RefTarget> {
+    let prefix = format!("refs/garnet/sync/{key}/");
+    repo.view()
+        .git_refs()
+        .iter()
+        .filter_map(|(name, target)| {
+            Some((name.as_str().strip_prefix(&prefix)?.into(), target.clone()))
+        })
+        .collect()
+}
+
+fn migrate_tracking_refs(repo: &mut MutableRepo, key: &str) {
+    let remote = RemoteName::new(key);
+    let legacy: Vec<_> = repo
+        .view()
+        .remote_bookmarks(remote)
+        .map(|(name, r)| (name.to_owned(), r.tracked_target().clone()))
+        .collect();
+    for (name, target) in legacy {
+        repo.set_git_ref_target(&tracking_ref(key, &name), target);
+        repo.set_remote_bookmark(name.to_remote_symbol(remote), RemoteRef::absent());
+    }
+}
+
+/// Imports Git branches as local bookmarks. The caller commits the transaction.
 pub async fn fetch(
     bridge: &GitBridge,
     repo: &mut MutableRepo,
@@ -143,12 +168,15 @@ pub async fn fetch(
         (git, refs)
     };
     let tips = advertised.values().copied().collect::<Vec<_>>();
-    let (mapping, mut stats) = crate::translate::import(bridge, &git, &tips)?;
+    let (mapping, mut stats) =
+        crate::translate::import(bridge, &git, repo.base_repo().settings(), &tips)?;
+    for (name, git_id) in &advertised {
+        bridge.remember(&key, name, &mapping[git_id], *git_id)?;
+    }
     let branches: BTreeMap<_, _> = advertised
         .into_iter()
         .map(|(name, id)| (name, mapping[&id]))
         .collect();
-    let remote = RemoteName::new(&key);
     let mut new_heads = Vec::new();
     for oid in branches.values() {
         let id = CommitId::from_bytes(oid);
@@ -156,46 +184,26 @@ pub async fn fetch(
     }
     repo.add_heads(&new_heads).await.map_err(other)?;
 
-    let known: Vec<(RefNameBuf, RemoteRef)> = repo
-        .view()
-        .remote_bookmarks(remote)
-        .map(|(name, remote_ref)| (name.to_owned(), remote_ref.clone()))
-        .collect();
+    migrate_tracking_refs(repo, &key);
+    let mut known = tracked_branches(repo, &key);
     for (name, oid) in &branches {
         let name = RefName::new(name);
-        let symbol = name.to_remote_symbol(remote);
-        let old = repo.view().get_remote_bookmark(symbol).clone();
+        let old = known.remove(name).unwrap_or_else(RefTarget::absent);
         let new_target = RefTarget::normal(CommitId::from_bytes(oid));
-        if old.target == new_target && old.is_tracked() {
+        if old == new_target {
             continue;
         }
-        repo.merge_local_bookmark(name, old.tracked_target(), &new_target)
+        repo.merge_local_bookmark(name, &old, &new_target)
             .await
             .map_err(other)?;
-        repo.set_remote_bookmark(
-            symbol,
-            RemoteRef {
-                target: new_target,
-                state: RemoteRefState::Tracked,
-            },
-        );
+        repo.set_git_ref_target(&tracking_ref(&key, name), new_target);
         stats.updated_bookmarks.push(name.as_str().to_owned());
     }
     for (name, old) in &known {
-        if branches.contains_key(name.as_str()) || old.target.is_absent() {
-            continue;
-        }
-        let symbol = name.to_remote_symbol(remote);
-        repo.merge_local_bookmark(name, old.tracked_target(), &RefTarget::absent())
+        repo.merge_local_bookmark(name, old, &RefTarget::absent())
             .await
             .map_err(other)?;
-        repo.set_remote_bookmark(
-            symbol,
-            RemoteRef {
-                target: RefTarget::absent(),
-                state: old.state,
-            },
-        );
+        repo.set_git_ref_target(&tracking_ref(&key, name), RefTarget::absent());
         stats.deleted_bookmarks.push(name.as_str().to_owned());
     }
 
@@ -212,7 +220,7 @@ struct PushTarget {
 
 fn resolve_push_targets(
     repo: &MutableRepo,
-    remote: &RemoteName,
+    key: &str,
     selection: &PushSelection,
 ) -> Result<Vec<PushTarget>, GitSyncError> {
     let view = repo.view();
@@ -227,11 +235,7 @@ fn resolve_push_targets(
             } else {
                 Vec::new()
             };
-            for (name, remote_ref) in view.remote_bookmarks(remote) {
-                if remote_ref.is_tracked() && remote_ref.target.is_present() {
-                    names.push(name.to_owned());
-                }
-            }
+            names.extend(tracked_branches(repo, key).into_keys());
             names.sort();
             names.dedup();
             names
@@ -241,8 +245,8 @@ fn resolve_push_targets(
     for name in names {
         let name_ref: &RefName = &name;
         let local = view.get_local_bookmark(name_ref);
-        let remote_ref = view.get_remote_bookmark(name_ref.to_remote_symbol(remote));
-        if local.is_absent() && remote_ref.target.is_absent() {
+        let observed = view.get_git_ref(&tracking_ref(key, name_ref));
+        if local.is_absent() && observed.is_absent() {
             return Err(GitSyncError::NoSuchBookmark(name.as_str().to_owned()));
         }
         let new = match local.as_normal() {
@@ -253,7 +257,7 @@ fn resolve_push_targets(
             None if local.is_absent() => None,
             None => return Err(GitSyncError::ConflictedBookmark(name.as_str().to_owned())),
         };
-        let expected = remote_ref.target.as_normal().cloned();
+        let expected = observed.as_normal().cloned();
         if new == expected {
             continue;
         }
@@ -280,22 +284,25 @@ pub fn push(
     let endpoint = endpoint(url)?;
     let url = endpoint.as_ref();
     let key = tracking_key(url);
-    let remote = RemoteName::new(&key);
-    let targets = resolve_push_targets(repo, remote, selection)?;
+    migrate_tracking_refs(repo, &key);
+    let targets = resolve_push_targets(repo, &key, selection)?;
     let mut stats = PushStats::default();
     if targets.is_empty() {
         return Ok(stats);
     }
     let network = crate::network::Network::for_url(url);
-    let mut dest = match network {
-        Some(n) => crate::scratch::scratch(bridge.path(), n.format(bridge.path(), url)?)?,
-        None => gix::open(url)?,
+    let (mut dest, reachable) = match network {
+        Some(n) => {
+            let (repo, commits) = n.push_destination(bridge.path(), url, &key)?;
+            (repo, Some(commits))
+        }
+        None => (gix::open(url)?, None),
     };
     if network.is_none() && !dest.is_bare() {
         return Err(other("local push destination must be bare"));
     }
     dest.committer_or_set_generic_fallback()?;
-    let sink = crate::translate::GitTarget(&dest);
+    let sink = crate::translate::GitTarget(&dest, reachable.as_ref());
     let mut export = garnet_store::git_projection::Projector::new(
         bridge.store.backend(),
         bridge.aliases.as_ref(),
@@ -305,12 +312,24 @@ pub fn push(
     let mut refspecs = Vec::new();
     let mut expected = HashMap::new();
     let mut edits = Vec::new();
+    let mut observations = Vec::new();
     use gix::refs::transaction::{PreviousValue, RefEdit};
     for target in &targets {
         let dst = format!("refs/heads/{}", target.name.as_str());
         let mut convert = |id: &CommitId| export.commit(gitfmt::oid_from_slice(id.as_bytes())?);
-        let old = target.expected.as_ref().map(&mut convert).transpose()?;
-        let new = target.new.as_ref().map(convert).transpose()?;
+        let old = target
+            .expected
+            .as_ref()
+            .map(|id| {
+                bridge
+                    .observed(&key, target.name.as_str(), id.as_bytes())?
+                    .ok_or_else(|| other("missing Git push lease; fetch this remote first"))
+            })
+            .transpose()?;
+        let new = target.new.as_ref().map(&mut convert).transpose()?;
+        if let (Some(id), Some(g)) = (&target.new, new) {
+            observations.push((&target.name, id, g));
+        }
         if network.is_some() {
             refspecs.push(format!(
                 "{}:{dst}",
@@ -347,16 +366,15 @@ pub fn push(
         dest.edit_references(edits)?;
     }
 
+    for (name, id, g) in observations {
+        bridge.remember(&key, name.as_str(), id.as_bytes(), g)?;
+    }
     for target in &targets {
-        let symbol = target.name.to_remote_symbol(remote);
-        let remote_ref = RemoteRef {
-            target: match &target.new {
-                Some(id) => RefTarget::normal(id.clone()),
-                None => RefTarget::absent(),
-            },
-            state: RemoteRefState::Tracked,
-        };
-        repo.set_remote_bookmark(symbol, remote_ref);
+        let position = target
+            .new
+            .clone()
+            .map_or_else(RefTarget::absent, RefTarget::normal);
+        repo.set_git_ref_target(&tracking_ref(&key, &target.name), position);
         let name = target.name.as_str().to_owned();
         match target.new {
             Some(_) => stats.updated_bookmarks.push(name),

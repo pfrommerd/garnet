@@ -17,10 +17,6 @@ test = false
 name = "gn"
 path = "src/main.rs"
 
-[[bin]]
-name = "garnet"
-path = "src/bin/garnet.rs"
-
 [features]
 default = ["git-ssh"]
 # Gitoxide fetch transports; neither links OpenSSL into gn.

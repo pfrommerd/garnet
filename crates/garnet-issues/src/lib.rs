@@ -1,5 +1,4 @@
-//! An issue is a Markdown description followed by chronological comment blocks.
-//! Each comment begins with fenced metadata; ordinary Markdown rules (`---`) are text.
+//! Issues and their comments are separate Markdown files with leading frontmatter.
 pub mod history;
 pub mod query;
 mod service;
@@ -30,21 +29,80 @@ pub fn new_id() -> String {
     IssueId::new().to_string()
 }
 
-fn new_comment_id() -> String {
-    rand::random::<[u8; 16]>()
-        .into_iter()
-        .flat_map(|b| [b >> 4, b & 15])
-        .map(|n| char::from(b'z' - n))
-        .collect()
+#[derive(Default)]
+struct CommentType;
+impl type_safe_id::StaticType for CommentType {
+    const TYPE: &'static str = "comment";
 }
+type CommentId = type_safe_id::TypeSafeId<CommentType>;
+
 pub fn path(id: &str) -> Option<String> {
     id.parse::<IssueId>().ok()?;
     Some(format!(".issues/{id}.md"))
 }
 pub fn id_from_path(p: &str) -> Option<&str> {
-    let id = p.strip_prefix(".issues/")?.strip_suffix(".md")?;
-    path(id)?;
+    let stem = p.strip_prefix(".issues/")?.strip_suffix(".md")?;
+    let id = if let Some((issue, comment)) = stem.split_once('/') {
+        comment.parse::<CommentId>().ok()?;
+        issue
+    } else {
+        stem
+    };
+    id.parse::<IssueId>().ok()?;
     Some(id)
+}
+
+/// Split only a complete, leading frontmatter block. Everything else is literal Markdown.
+fn frontmatter(text: &str) -> (&str, &str) {
+    let mut lines = text.split_inclusive('\n');
+    if let Some(open) = lines.next().filter(|l| l.trim_end() == "---") {
+        let mut pos = open.len();
+        for line in lines {
+            if line.trim_end() == "---" {
+                let body = &text[pos + line.len()..];
+                return (
+                    &text[open.len()..pos],
+                    body.strip_prefix("\r\n")
+                        .or_else(|| body.strip_prefix('\n'))
+                        .unwrap_or(body),
+                );
+            }
+            pos += line.len();
+        }
+    }
+    ("", text)
+}
+
+#[derive(Debug)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub created: String,
+    pub body: String,
+    header: String,
+}
+impl Comment {
+    fn parse(id: String, text: &str) -> Self {
+        let (header, body) = frontmatter(text);
+        let field = |key: &str| {
+            header
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| *k == key)
+                .map_or("", |(_, v)| v.trim())
+                .to_owned()
+        };
+        Self {
+            id,
+            author: field("author"),
+            created: field("created"),
+            body: body.into(),
+            header: text[..text.len() - body.len()].into(),
+        }
+    }
+    fn serialize(&self) -> String {
+        format!("{}{}", self.header, self.body)
+    }
 }
 #[derive(Default, Debug)]
 pub struct IssueDocument {
@@ -54,57 +112,36 @@ pub struct IssueDocument {
     pub created: String,
     pub tags: Vec<String>,
     pub description: String,
-    pub comments: Vec<(String, String, String)>,
+    pub comments: Vec<Comment>,
     extra: Vec<String>,
     body_start: usize,
-    comment_starts: Vec<usize>,
-    comment_ids: Vec<Option<String>>,
 }
 impl IssueDocument {
     pub fn parse(text: &str) -> Self {
         let mut doc = Self::default();
-        let mut body = text;
-        let mut comments = vec![];
-        let mut lines = text.split_inclusive('\n');
-        if lines.next().is_some_and(|s| s.trim_end() == "---") {
-            let mut header = vec![];
-            let mut pos = text.find('\n').map_or(text.len(), |n| n + 1);
-            for line in lines {
-                pos += line.len();
-                if line.trim_end() == "---" {
-                    body = &text[pos..];
-                    body = body
-                        .strip_prefix("\r\n")
-                        .or_else(|| body.strip_prefix('\n'))
-                        .unwrap_or(body);
-                    for field in header {
-                        let (key, value) = str::split_once(field, ':').unwrap_or(("", ""));
-                        let value = value.trim();
-                        match key {
-                            "title" => {
-                                doc.title = value
-                                    .strip_prefix('\'')
-                                    .and_then(|v| v.strip_suffix('\''))
-                                    .map_or_else(|| value.to_owned(), |s| s.replace("''", "'"))
-                            }
-                            "status" => doc.closed = value.eq_ignore_ascii_case("closed"),
-                            "author" => doc.author = value.into(),
-                            "created" => doc.created = value.into(),
-                            "tags" => {
-                                doc.tags = value
-                                    .split(',')
-                                    .map(str::trim)
-                                    .filter(|v| !v.is_empty())
-                                    .map(str::to_owned)
-                                    .collect()
-                            }
-                            "comment" => comments.push(value),
-                            _ => doc.extra.push(field.into()),
-                        }
-                    }
-                    break;
+        let (header, body) = frontmatter(text);
+        for field in header.lines() {
+            let (key, value) = str::split_once(field, ':').unwrap_or(("", ""));
+            let value = value.trim();
+            match key {
+                "title" => {
+                    doc.title = value
+                        .strip_prefix('\'')
+                        .and_then(|v| v.strip_suffix('\''))
+                        .map_or_else(|| value.to_owned(), |s| s.replace("''", "'"))
                 }
-                header.push(line.trim_end_matches(['\r', '\n']));
+                "status" => doc.closed = value.eq_ignore_ascii_case("closed"),
+                "author" => doc.author = value.into(),
+                "created" => doc.created = value.into(),
+                "tags" => {
+                    doc.tags = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                }
+                _ => doc.extra.push(field.into()),
             }
         }
         doc.body_start = text[..text.len() - body.len()]
@@ -112,44 +149,7 @@ impl IssueDocument {
             .filter(|b| *b == b'\n')
             .count()
             + 1;
-        let legacy = !comments.is_empty();
-        // Read the earlier byte-count format; the next save emits fenced blocks.
-        for record in comments.into_iter().rev() {
-            let Some((size, who)) = record.split_once(' ') else {
-                continue;
-            };
-            let Some((date, author)) = who.split_once(" | ") else {
-                continue;
-            };
-            let Some(at) = size
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| body.len().checked_sub(n))
-            else {
-                continue;
-            };
-            if let Some((before, comment)) = body.split_at_checked(at)
-                && let Some(before) = before.strip_suffix("\n\n")
-            {
-                doc.comments
-                    .push((author.into(), date.into(), comment.into()));
-                body = before;
-            }
-        }
-        if legacy {
-            doc.comments.reverse();
-            doc.description = body.into();
-            let mut start = doc.body_start;
-            for part in std::iter::once(&doc.description)
-                .chain(doc.comments.iter().map(|c| &c.2))
-                .take(doc.comments.len())
-            {
-                start += part.bytes().filter(|b| *b == b'\n').count() + 2;
-                doc.comment_starts.push(start);
-            }
-        } else {
-            doc.read_sections(body);
-        }
+        doc.description = body.into();
         if doc.title.is_empty() {
             doc.title = body
                 .lines()
@@ -163,84 +163,32 @@ impl IssueDocument {
         }
         doc
     }
-    fn read_sections(&mut self, body: &str) {
-        let normalized = body.replace("\r\n", "\n");
-        let mut lines = normalized.split_inclusive('\n').peekable();
-        let mut current = String::new();
-        let mut line = self.body_start;
-        let mut comment: Option<(String, String)> = None;
-        while let Some(raw) = lines.next() {
-            line += 1;
-            let mut header = lines.clone();
-            if raw.trim_end_matches('\n') == "---"
-                && header
-                    .next()
-                    .is_some_and(|s| s.trim_end() == "type: comment")
-                && let Some(author) = header.next().and_then(|s| s.strip_prefix("author:"))
-                && let Some(date) = header.next().and_then(|s| s.strip_prefix("created:"))
-                && let id = header
-                    .next_if(|s| s.starts_with("id: "))
-                    .map(|s| s[4..].trim().to_owned())
-                && header.next().is_some_and(|s| s.trim_end() == "---")
-            {
-                if current.ends_with("\n\n") {
-                    current.truncate(current.len() - 2);
-                }
-                let part = std::mem::take(&mut current);
-                if let Some((a, d)) = comment.take() {
-                    self.comments.push((a, d, part));
-                } else {
-                    self.description = part;
-                }
-                comment = Some((author.trim().into(), date.trim().into()));
-                lines = header;
-                line += 4 + usize::from(id.is_some());
-                self.comment_ids.push(id);
-                if lines.next_if_eq(&"\n").is_some() {
-                    line += 1;
-                }
-                self.comment_starts.push(line);
-            } else {
-                // A literal copy of the reserved marker in user Markdown is escaped on write.
-                let raw = if (current == "---\n" || current.ends_with("\n---\n"))
-                    && raw.trim_start_matches('\\').trim_end_matches('\n') == "type: comment"
-                {
-                    raw.strip_prefix('\\').unwrap_or(raw)
-                } else {
-                    raw
-                };
-                current.push_str(raw);
-            }
-        }
-        if let Some((a, d)) = comment {
-            self.comments.push((a, d, current));
-        } else {
-            self.description = current;
-        }
-    }
-    pub fn excerpt(&self, line: Option<usize>) -> (String, Option<usize>) {
-        let line = line.unwrap_or(0);
-        let mut start = self.body_start;
-        for (i, body) in std::iter::once(&self.description)
-            .chain(self.comments.iter().map(|c| &c.2))
-            .enumerate()
+    pub fn excerpt(&self, path: &str, line: Option<usize>) -> (String, Option<usize>) {
+        let comment = self.comments.iter().enumerate().find(|(_, c)| {
+            path.rsplit('/').next().and_then(|n| n.strip_suffix(".md")) == Some(c.id.as_str())
+        });
+        let (body, start, index) = match comment {
+            Some((i, c)) => (
+                &c.body,
+                c.header.bytes().filter(|b| *b == b'\n').count() + 1,
+                Some(i + 1),
+            ),
+            None => (&self.description, self.body_start, None),
+        };
+        let lines: Vec<_> = body.lines().collect();
+        let snippet = if let Some(at) = line
+            .and_then(|n| n.checked_sub(start))
+            .filter(|n| *n < lines.len())
         {
-            let lines: Vec<_> = body.lines().collect();
-            if let Some(at) = line.checked_sub(start)
-                && at < lines.len()
-            {
-                return (
-                    lines[at.saturating_sub(1)..(at + 2).min(lines.len())]
-                        .join("\n")
-                        .chars()
-                        .take(600)
-                        .collect(),
-                    (i > 0).then_some(i),
-                );
-            }
-            start = self.comment_starts.get(i).copied().unwrap_or(usize::MAX);
-        }
-        (self.description.chars().take(240).collect(), None)
+            lines[at.saturating_sub(1)..(at + 2).min(lines.len())]
+                .join("\n")
+                .chars()
+                .take(600)
+                .collect()
+        } else {
+            body.chars().take(240).collect()
+        };
+        (snippet, index)
     }
     pub fn edit(&mut self, title: &str, description: &str, tags: &str) -> Result<(), &'static str> {
         let title = title.trim();
@@ -276,46 +224,6 @@ impl IssueDocument {
         self.tags = labels;
         Ok(())
     }
-    pub fn comment(
-        &mut self,
-        author: String,
-        date: String,
-        body: String,
-    ) -> Result<(), &'static str> {
-        if body.trim().is_empty() {
-            return Err("Enter a comment");
-        }
-        self.comment_ids.resize(self.comments.len(), None);
-        self.comment_ids.push(Some(new_comment_id()));
-        self.comments.push((author, date, body));
-        Ok(())
-    }
-    pub fn edit_comment(&mut self, index: usize, body: String) -> Result<(), &'static str> {
-        if body.trim().is_empty() {
-            return Err("Enter a comment");
-        }
-        self.comments.get_mut(index).ok_or("Unknown comment")?.2 = body;
-        Ok(())
-    }
-    /// Identify the same section in an ancestor, including documents predating IDs.
-    pub fn prior_comment(&self, index: usize, prior: &Self) -> Option<usize> {
-        if let Some(Some(id)) = self.comment_ids.get(index) {
-            return prior
-                .comment_ids
-                .iter()
-                .position(|v| v.as_ref() == Some(id));
-        }
-        let c = self.comments.get(index)?;
-        let same = |p: &(String, String, String)| p.0 == c.0 && p.1 == c.1;
-        if prior.comments.get(index) == Some(c) {
-            return Some(index);
-        }
-        prior
-            .comments
-            .iter()
-            .position(|p| p == c)
-            .or_else(|| prior.comments.get(index).filter(|p| same(p)).map(|_| index))
-    }
     pub fn serialize(&self) -> String {
         use std::fmt::Write as _;
         let mut out = format!(
@@ -335,32 +243,8 @@ impl IssueDocument {
         for field in &self.extra {
             let _ = writeln!(out, "{field}");
         }
-        fn append_body(out: &mut String, body: &str) {
-            let mut fence = false;
-            for line in body.split_inclusive('\n') {
-                if fence
-                    && line.trim_start_matches('\\').trim_end_matches(['\r', '\n'])
-                        == "type: comment"
-                {
-                    out.push('\\');
-                }
-                out.push_str(line);
-                fence = line.trim_end_matches(['\r', '\n']) == "---";
-            }
-        }
         out.push_str("---\n\n");
-        append_body(&mut out, &self.description);
-        for (i, (author, date, body)) in self.comments.iter().enumerate() {
-            let _ = write!(
-                out,
-                "\n\n---\ntype: comment\nauthor: {author}\ncreated: {date}\n"
-            );
-            if let Some(Some(id)) = self.comment_ids.get(i) {
-                let _ = writeln!(out, "id: {id}");
-            }
-            out.push_str("---\n\n");
-            append_body(&mut out, body);
-        }
+        out.push_str(&self.description);
         out
     }
     pub fn matches(&self, author: &str, status: &str, tags: &[String]) -> bool {
@@ -396,45 +280,25 @@ mod tests {
         let mut doc = IssueDocument::parse(
             "---\r\ntitle: 'Original'\r\npriority: high\r\n---\r\n\r\nOriginal body",
         );
-        doc.comment(
-            "Ada".into(),
-            "2026-01-02".into(),
-            "\n---\nstatus: open\nUnicode: α\n".into(),
-        )
-        .unwrap();
-        doc.edit(
-            "It's fixed",
-            "Replacement\n",
-            r#"Backend "needs review" backend"#,
-        )
-        .unwrap();
-        doc.comment(
-            "Sam".into(),
-            "2026-01-03".into(),
-            "An example:\n---\ntype: comment\nauthor: sample\ncreated: sample\n---\n\nEnd".into(),
-        )
-        .unwrap();
-        doc.closed = true;
+        let body =
+            "Example:\n---\ntype: comment\nauthor: sample\ncreated: today\n---\n\nLiteral text";
+        doc.edit("It's fixed", body, r#"Backend "needs review" backend"#)
+            .unwrap();
         let serialized = doc.serialize();
-        let parsed = IssueDocument::parse(&serialized);
         assert!(serialized.contains("priority: high"));
-        assert!(serialized.contains("---\ntype: comment\nauthor: Ada\ncreated: 2026-01-02\nid: "));
-        let changed = IssueDocument::parse(
-            &serialized.replace("Unicode: α", "A much longer hand-edited comment"),
-        );
-        assert_eq!(changed.comments.len(), 2);
-        assert!(changed.comments[0].2.contains("hand-edited"));
-        assert_eq!(changed.comments[1], doc.comments[1]);
-        assert_eq!(parsed.title, "It's fixed");
-        assert_eq!(parsed.comments, doc.comments);
-        assert_eq!(parsed.description, doc.description);
+        let parsed = IssueDocument::parse(&serialized);
+        assert_eq!(parsed.description, body);
+        assert!(parsed.comments.is_empty());
         assert_eq!(parsed.tags, ["Backend", "needs review"]);
-        assert!(parsed.matches("", "closed", &["backend".into()]));
-        let line = serialized
-            .lines()
-            .position(|l| l.contains("Unicode"))
-            .unwrap()
-            + 1;
-        assert_eq!(parsed.excerpt(Some(line)).1, Some(1));
+        let id = CommentId::new().to_string();
+        let issue = new_id();
+        assert_eq!(
+            id_from_path(&format!(".issues/{issue}/{id}.md")),
+            Some(issue.as_str())
+        );
+        let text = format!("---\nauthor: Ada\ncustom: field\n---\n\n{body}");
+        let comment = Comment::parse(id, &text);
+        assert_eq!(comment.body, body);
+        assert_eq!(comment.serialize(), text);
     }
 }

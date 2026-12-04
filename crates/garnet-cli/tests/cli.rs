@@ -343,12 +343,6 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             web_get(&addr, &format!("/tree/{id}/docs/example.txt"))
                 .contains("Shared content")
         );
-        let rendered = post_response(
-            &addr,
-            "/markdown/preview",
-            &[("markdown", "# Unsaved\n\n<script>bad()</script>")],
-        );
-        assert!(rendered.contains("<h1>Unsaved</h1>") && !rendered.contains("<script>bad()"));
         let updated = url::Url::parse(&format!("http://{addr}{saved}")).unwrap();
         let pinned = updated.path_segments().unwrap().nth(1).unwrap();
         assert!(web_get(&addr, &format!("/tree/{pinned}/docs/example.txt")).contains("Updated in browser"));
@@ -372,6 +366,11 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         let edited = issue_cmd(&["e", "-r", first, &issue[..8], "--body", "Description"]);
         let base = edited.split_whitespace().nth(1).unwrap();
         let mut detail = format!("/issues/{base}?workspace={ws}&id={issue}");
+        let list_files = |revision: &str| env.run(env.root.path(), &["--store", &url, "-W", ws, "file", "list", "-r", revision]);
+        let show = |revision: &str, path: &str| env.run(env.root.path(), &["--store", &url, "-W", ws, "file", "show", "-r", revision, path]);
+        let issue_file = format!(".issues/{issue}.md");
+        let comment_prefix = format!(".issues/{issue}/comment_");
+        let mut initial_comment_path = None;
         let mut revision = String::new();
         for action in ["comment", "edit-comment", "close", "delete"] {
             let page = web_get(&addr, &detail);
@@ -380,6 +379,20 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             let base = url.path_segments().unwrap().nth(1).unwrap();
             let issue = &params["id"];
             assert_ne!(base, &id);
+            if matches!(action, "edit-comment" | "close") {
+                let files = list_files(base);
+                let comments: Vec<_> = files.lines().filter(|p| p.starts_with(&comment_prefix)).collect();
+                assert_eq!(comments.len(), 1, "{files}");
+                assert!(comments[0].ends_with(".md"));
+                if let Some(original) = &initial_comment_path {
+                    assert_eq!(original, comments[0]);
+                } else {
+                    initial_comment_path = Some(comments[0].to_owned());
+                }
+                assert!(show(base, &issue_file).ends_with("Description"));
+                let comment = show(base, comments[0]);
+                assert!(comment.starts_with("---\nauthor:") && comment.contains("\n---\n\n"));
+            }
             if action == "close" {
                 assert!(page.contains("Discussion needle") && page.contains("(edited)"));
                 assert!(!page.contains("edited by ") && !page.contains("committed by "));
@@ -437,6 +450,9 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                 ],
             );
         }
+        let deleted = url::Url::parse(&format!("http://{addr}{detail}")).unwrap();
+        let files = list_files(deleted.path_segments().unwrap().nth(1).unwrap());
+        assert!(!files.lines().any(|p| p == issue_file || p.starts_with(&comment_prefix)));
         assert!(web_get(&addr, &detail).contains("No matching issues."));
         assert!(
             web_get(&addr, &format!("/issues?workspace={ws}&ref={revision}"))
@@ -460,7 +476,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
     let (_server, addr) = start_web(&env, &sub, &["web"]);
     assert!(addr.starts_with("127.0.0.1:"));
     let home = web_get(&addr, "/");
-    assert!(home.contains("<title>Garnet · Code</title>"));
+    assert!(home.contains("<title>Garnet · Browse</title>"));
     let trunk = web_get(&addr, &format!("/?workspace={ws}&ref=local%3Amain"));
     assert!(trunk.contains("Trunk content") && !trunk.contains("Local working copy"));
     let mounted_key = home
@@ -676,6 +692,25 @@ fn web_working_copy_actions_and_empty_history() {
 #[test]
 fn everyday_commands_work_headless() {
     everyday_commands(false);
+}
+
+#[test]
+fn parallel_split_keeps_bookmark_on_selected_commit_and_reparents_child() {
+    let mut env = Env::new();
+    let mount = env.mount("a", "demo");
+    env.run(&mount, &["describe", "-m", "remaining"]);
+    env.run(&mount, &["bookmark", "create", "topic", "-r", "@"]);
+    env.run(&mount, &["new", "-m", "child"]);
+    env.run(
+        &mount,
+        &["split", "--parallel", "-r", "topic", "-m", "selected", "all()"],
+    );
+    let descriptions = |revs| {
+        env.run(&mount, &["log", "--no-graph", "-T", "description", "-r", revs])
+    };
+    assert_eq!(descriptions("topic"), "selected\n");
+    assert_eq!(descriptions("parents(@) & topic"), "selected\n");
+    assert_eq!(descriptions("parents(@) ~ topic"), "remaining\n");
 }
 
 #[test]

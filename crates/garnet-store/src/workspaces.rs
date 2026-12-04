@@ -17,10 +17,6 @@ use crate::op_heads::{S3OpHeadsStore, HeadLog, workspace_log};
 use crate::watch::HeadFeed;
 use crate::workspace_archive::StoredWorkspaceInfo;
 
-fn legacy_name_key(name: &str) -> String {
-    format!("workspace_names/{name}")
-}
-
 pub struct SecondaryWorkspaceStores {
     backing: Option<url::Url>,
     memory: Arc<object_store::memory::InMemory>,
@@ -143,14 +139,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         // Publish initial heads before exposing the ID through the name index.
         // Concurrent mounts opening the winning name must see the same base.
         let record = StoredWorkspaceInfo::new(name.to_owned())?.encode_record()?;
-        // Older stores reserved names directly under workspace_names/. Honor
-        // those reservations too; all new reservations use workspaces/by-name/.
-        let existing = match self.io.get(&key).await? {
-            Some(bytes) => Some(bytes),
-            None if !name.contains('/') => self.io.get(&legacy_name_key(name)).await?,
-            None => None,
-        };
-        let id = if let Some(bytes) = existing {
+        let id = if let Some(bytes) = self.io.get(&key).await? {
             if mode == CreateMode::New {
                 return Err(garnet_repo::WorkspaceAlreadyExists(name.to_owned()).into());
             }
@@ -200,12 +189,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         {
             return Err("Workspace already abandoned".into());
         }
-        let key = name_key(&info.name);
-        if self.io.get(&key).await?.is_some() {
-            self.io.delete(&key).await?;
-        } else if !info.name.contains('/') {
-            self.io.delete(&legacy_name_key(&info.name)).await?;
-        }
+        self.io.delete(&name_key(&info.name)).await?;
         self.io.delete(&info_key(id)).await?;
         self.catalog.forget(id).await?;
         Ok(())

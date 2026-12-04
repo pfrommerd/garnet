@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {"build": "node build.mjs", "test": "node --test preview.test.mjs"},
+  "dependencies": {
+    "@codemirror/view": "^6.38.0", "@codemirror/state": "^6.5.0", "@codemirror/commands": "^6.8.0",
+    "@arborium/arborium": "2.18.2", "@arborium/rust": "2.18.2", "@arborium/markdown": "2.18.2", "@arborium/toml": "2.18.2", "@arborium/javascript": "2.18.2", "@arborium/css": "2.18.2", "@arborium/json": "2.18.2", "@arborium/bash": "2.18.2", "@arborium/sql": "2.18.2", "@arborium/python": "2.18.2", "@arborium/html": "2.18.2", "@arborium/yaml": "2.18.2", "@arborium/typescript": "2.18.2"
+  },
+  "devDependencies": {"esbuild": "^0.27.0"}
+}

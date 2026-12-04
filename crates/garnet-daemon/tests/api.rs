@@ -176,6 +176,8 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
                 FileEdit {
                     reference: "local:main".into(),
                     delete: false,
+                    rename: None,
+                    related: None,
                     path: "notes/test.md".into(),
                     create: true,
                     base: base.hex(),
@@ -275,6 +277,8 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                 FileEdit {
                     reference: String::new(),
                     delete: false,
+                    rename: None,
+                    related: None,
                     path: "notes/test.md".into(),
                     create: true,
                     base,
@@ -321,6 +325,8 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                 FileEdit {
                     reference: String::new(),
                     delete: false,
+                    rename: None,
+                    related: None,
                     path: saved.path.clone(),
                     create: false,
                     base: saved.checkout.clone().unwrap(),

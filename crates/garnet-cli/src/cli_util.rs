@@ -3756,7 +3756,7 @@ impl<'a> CliRunner<'a> {
             tracing_subscription,
             app: crate::commands::default_app(),
             config_layers: crate::config::default_config_layers(),
-            config_migrations: crate::config::default_config_migrations(),
+            config_migrations: Vec::new(),
             store_factories: default_store_factories(),
             // Garnet has no on-disk working copies: the working copy is
             // always a mount, whose factory is registered separately.

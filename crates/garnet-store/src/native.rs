@@ -139,9 +139,7 @@ impl NativeCommit {
         Ok(c)
     }
     pub fn to_jj(&self) -> io::Result<Commit> {
-        let secure_sig = if let Some(sig) = &self.signature
-            && !self.has_legacy_git_signature()
-        {
+        let secure_sig = if let Some(sig) = &self.signature {
             Some(SecureSig {
                 data: self.signing_bytes()?,
                 sig: sig.clone(),

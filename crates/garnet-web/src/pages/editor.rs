@@ -27,36 +27,43 @@ pub(super) async fn composer(
     </div>}
 }
 
-pub(super) async fn file(cx: &Cx, path: &RepoPath, links: &Links, text: &str) -> Result {
+pub(super) async fn actions(cx: &Cx, links: &Links, path: &RepoPath, kind: &str) -> Result {
+    let name = path.as_internal_file_string();
+    view! {cx => button(attrs: attributes! { type="button" class="entry-actions flat-tab" popovertarget="file-action-menu" aria-haspopup="menu" aria-label=(format!("Actions for {}",name.rsplit('/').next().unwrap_or(name))) data-path=(name) data-kind=(kind) data-base=(&links.id) data-reference=(links.browsing_ref()) data-workspace=(&links.workspace) }, "⋯")}
+}
+
+pub(super) async fn action_menu(cx: &Cx) -> Result {
+    use crate::components::{dropdown_menu_content, dropdown_menu_item, text_input};
+    view! {cx =>
+        dropdown_menu_content(attrs: attributes! { id="file-action-menu" aria-label="File actions" },
+            dropdown_menu_item(attrs: attributes! { data-action="rename" }, "Rename")
+            dropdown_menu_item(attrs: attributes! { data-action="delete" class="destructive" }, "Delete")
+        )
+        <template id="file-rename-editor"><form class="rename-form">
+            text_input(attrs: attributes! { name="filename" required="required" aria-label="New name" aria-description="Enter to save, Escape to cancel" })
+        </form></template>
+    }
+}
+
+pub(super) async fn file(
+    cx: &Cx,
+    path: &RepoPath,
+    links: &Links,
+    text: &str,
+    create: bool,
+) -> Result {
     let reference = if links.reference.is_empty() {
         &links.id
     } else {
         &links.reference
     };
-    view! {cx => <form class="file-editor" method="post" action="/files/save">
+    view! {cx => <form id="file-editor" class="file-editor" data-language=(arborium::detect_language(path.as_internal_file_string()).unwrap_or("")) method="post" action="/files/save">
         <input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="base" value=(&links.id)>
         <input type="hidden" name="reference" value=(reference)><input type="hidden" name="path" value=(path.as_internal_file_string())>
-        <div class="file-edit-heading"><strong>"Edit file"</strong><small class="muted">"Workspace " (&links.workspace) " · " (reference)</small>
-            <div class="issue-actions"><a class="button" href=(links.tree(path))>"Cancel"</a>button(attrs: attributes! { class="primary" type="submit" }, "Commit changes")</div></div>
-        if is_markdown(path) { (composer(cx,text,"File contents",24,false).await?) }
-        else { <div class="markdown-composer"><textarea name="markdown" rows="24" aria-label="File contents" spellcheck="false">"\n" (text)</textarea></div> }
+        if create { <input type="hidden" name="action" value="create"> }
+        (composer(cx,text,"File contents",24,false).await?)
         <p role="alert" class="save-error" hidden="hidden"></p>
     </form>}
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct Draft {
-    markdown: String,
-}
-
-#[route(POST "/markdown/preview")]
-pub(crate) async fn preview(Form(draft): Form<Draft>) -> Result<Response> {
-    if draft.markdown.len() > 256 * 1024 {
-        return Err(bad_request("Draft exceeds the preview size limit").into());
-    }
-    Ok(Response::builder()
-        .header("content-type", "text/html; charset=utf-8")
-        .body(Body::from(markdown(&draft.markdown).0))?)
 }
 
 #[derive(serde::Deserialize)]
@@ -65,7 +72,11 @@ pub(crate) struct FileForm {
     reference: String,
     path: String,
     base: String,
-    markdown: String,
+    markdown: Option<String>,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[route(POST "/files/save")]
@@ -75,13 +86,42 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
     }
     let sources = app_context::<Sources>(cx);
     let scope = sources.select(Some(form.workspace.clone())).await?;
-    let path = parse_path(form.path.clone())?;
+    let mut path = parse_path(form.path)?;
     let base = scope.source.commit(&form.base).await?;
-    let Content::Text(original) = repository::content(&base, &path).await? else {
-        return Err(bad_request("Only text files can be edited").into());
+    let create = form.action == "create";
+    let delete = form.action == "delete";
+    let rename = form.action == "rename";
+    let filename = form.filename.as_deref();
+    if !delete && (create || rename || filename.is_some()) && filename.is_none_or(|name| name.contains(['/', '\\', '\0']) || matches!(name, "" | "." | "..")) {
+        return Err(bad_request("Enter a single file name").into());
+    }
+    let original = match form.action.as_str() {
+        "" => match repository::content(&base, &path).await? {
+            Content::Text(text) => text,
+            _ => return Err(bad_request("Only text files can be edited").into()),
+        },
+        "create" | "rename" => {
+            if create {
+                let name = jj_lib::repo_path::RepoPathComponent::new(filename.unwrap())
+                    .map_err(|_| bad_request("Invalid file name"))?;
+                if repository::directory(&base, &path).await?.is_none() {
+                    return Err(bad_request("Directory does not exist").into());
+                }
+                path = path.join(name);
+            }
+            String::new()
+        }
+        "delete" => String::new(),
+        _ => return Err(bad_request("Unknown file action").into()),
     };
     // HTML form submission normalizes line endings. Keep CRLF files CRLF.
-    let mut content = form.markdown.replace("\r\n", "\n");
+    let mut content = if delete || rename {
+        String::new()
+    } else {
+        form.markdown
+            .ok_or_else(|| bad_request("Missing file contents"))?
+            .replace("\r\n", "\n")
+    };
     if original.contains("\r\n") && !original.replace("\r\n", "").contains('\n') {
         content = content.replace('\n', "\r\n");
     }
@@ -98,10 +138,17 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
             scope.source.workspace,
             garnet_repo::file_edit::FileEdit {
                 base: form.base,
-                path: form.path,
+                path: path.as_internal_file_string().into(),
+                create,
+                delete,
+                rename: if rename {
+                    Some(garnet_repo::file_edit::Rename::Move(filename.unwrap().into()))
+                } else if !create && !delete && let Some(name) = filename && path.split().map(|(_, n)| n.as_internal_str()) != Some(name) {
+                    Some(garnet_repo::file_edit::Rename::Edit(name.into()))
+                } else { None },
+                related: None,
                 content,
                 reference: reference.clone(),
-                ..Default::default()
             },
         )
         .await?;
@@ -117,8 +164,19 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
         id,
         op: saved.operation,
     };
+    let saved_path = RepoPathBuf::from_internal_string(saved.path).map_err(|e| bad_request(e.to_string()))?;
+    let mut path = &*saved_path;
+    if delete || rename {
+        path = path.parent().unwrap_or(RepoPath::root());
+        if delete {
+            let commit = scope.source.commit(&links.id).await?;
+            while !path.is_root() && repository::directory(&commit, path).await?.is_none() {
+                path = path.parent().unwrap();
+            }
+        }
+    }
     Ok(Response::builder()
         .status(303)
-        .header("location", links.tree(&path))
+        .header("location", links.tree(path))
         .body(Body::empty())?)
 }

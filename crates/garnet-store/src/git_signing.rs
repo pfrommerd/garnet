@@ -140,19 +140,12 @@ impl Projection {
     }
 }
 impl NativeCommit {
-    pub fn has_legacy_git_signature(&self) -> bool {
-        self.headers.iter().any(|h| h.namespace == NS)
-            && !self
-                .headers
-                .iter()
-                .any(|h| h.namespace == NS && h.key == b"signature")
-    }
-    /// Export-only metadata. Older records kept Git's signature in the native signature slot.
+    /// Export-only Git signature metadata.
     pub fn git_signature(&self) -> io::Result<Option<jj_lib::backend::SecureSig>> {
         let Some(h) = self
             .headers
             .iter()
-            .find(|h| h.namespace == NS && (h.key == RECIPE || h.key == b"payload"))
+            .find(|h| h.namespace == NS && h.key == RECIPE)
         else {
             return Ok(None);
         };
@@ -161,13 +154,8 @@ impl NativeCommit {
             .iter()
             .find(|h| h.namespace == NS && h.key == b"signature")
             .map(|h| &h.value)
-            .or(self.signature.as_ref())
             .ok_or_else(|| invalid("missing Git signature"))?;
-        let data = if h.key == RECIPE {
-            Projection::decode(&h.value)?.bytes(self)?
-        } else {
-            h.value.clone()
-        };
+        let data = Projection::decode(&h.value)?.bytes(self)?;
         Ok(Some(jj_lib::backend::SecureSig {
             data,
             sig: sig.clone(),

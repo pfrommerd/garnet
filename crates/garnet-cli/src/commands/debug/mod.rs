@@ -19,7 +19,6 @@ mod index_changed_paths;
 mod object;
 mod reindex;
 mod revset;
-mod snapshot;
 mod template;
 mod tree;
 mod working_copy;
@@ -38,8 +37,6 @@ use self::reindex::DebugReindexArgs;
 use self::reindex::cmd_debug_reindex;
 use self::revset::DebugRevsetArgs;
 use self::revset::cmd_debug_revset;
-use self::snapshot::DebugSnapshotArgs;
-use self::snapshot::cmd_debug_snapshot;
 use self::template::DebugTemplateArgs;
 use self::template::cmd_debug_template;
 use self::tree::DebugTreeArgs;
@@ -63,7 +60,6 @@ pub enum DebugCommand {
     Object(DebugObjectArgs),
     Reindex(DebugReindexArgs),
     Revset(DebugRevsetArgs),
-    Snapshot(DebugSnapshotArgs),
     Template(DebugTemplateArgs),
     Tree(DebugTreeArgs),
     WorkingCopy(DebugWorkingCopyArgs),
@@ -84,7 +80,6 @@ pub async fn cmd_debug(
         DebugCommand::Object(args) => cmd_debug_object(ui, command, args).await,
         DebugCommand::Reindex(args) => cmd_debug_reindex(ui, command, args).await,
         DebugCommand::Revset(args) => cmd_debug_revset(ui, command, args).await,
-        DebugCommand::Snapshot(args) => cmd_debug_snapshot(ui, command, args).await,
         DebugCommand::Template(args) => cmd_debug_template(ui, command, args).await,
         DebugCommand::Tree(args) => cmd_debug_tree(ui, command, args).await,
         DebugCommand::WorkingCopy(args) => cmd_debug_working_copy(ui, command, args).await,

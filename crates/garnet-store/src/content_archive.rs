@@ -4,7 +4,7 @@ use bytes::Bytes;
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::archive::record;
-use crate::gitfmt::{FormatError, GitCommit, GitTreeEntry, Oid, StoredTree};
+use crate::gitfmt::{FormatError, GitTreeEntry, Oid, StoredTree};
 
 #[derive(Archive, Serialize, Deserialize)]
 pub struct TreeEntry {
@@ -211,76 +211,6 @@ impl ArchivedTreeEntry {
         };
         Ok((name, value))
     }
-}
-
-#[derive(Archive, Serialize, Deserialize)]
-pub struct CommitRecord {
-    pub tree: Oid,
-    pub parents: Vec<Oid>,
-    pub author: Vec<u8>,
-    pub committer: Vec<u8>,
-    pub extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
-    pub message: Vec<u8>,
-    original: Option<Vec<u8>>,
-}
-record!(CommitRecord, ArchivedCommitRecord, b"GNCM");
-
-impl CommitRecord {
-    pub fn from_git(data: &[u8]) -> Result<Self, FormatError> {
-        let git = GitCommit::parse(data)?;
-        let original = (git.encode() != data).then(|| data.to_vec());
-        Ok(Self {
-            tree: git.tree,
-            parents: git.parents,
-            author: git.author,
-            committer: git.committer,
-            extra_headers: git.extra_headers,
-            message: git.message,
-            original,
-        })
-    }
-}
-
-impl ArchivedCommitRecord {
-    pub fn fields(&self) -> GitCommit {
-        GitCommit {
-            tree: self.tree,
-            parents: self.parents.to_vec(),
-            author: self.author.to_vec(),
-            committer: self.committer.to_vec(),
-            extra_headers: self
-                .extra_headers
-                .iter()
-                .map(|pair| (pair.0.to_vec(), pair.1.to_vec()))
-                .collect(),
-            message: self.message.to_vec(),
-        }
-    }
-
-    pub fn git_bytes(&self) -> BytesOrVec<'_> {
-        self.original.as_ref().map_or_else(
-            || BytesOrVec::Owned(self.fields().encode()),
-            |b| BytesOrVec::Borrowed(b.as_slice()),
-        )
-    }
-
-    pub fn to_jj(
-        &self,
-        id: &[u8],
-        root: &jj_lib::backend::CommitId,
-    ) -> Result<jj_lib::backend::Commit, FormatError> {
-        let git = self.fields();
-        let signature_data = || match self.original.as_ref() {
-            Some(bytes) => crate::gitfmt::strip_signature(bytes),
-            None => crate::gitfmt::strip_signature(&git.encode()),
-        };
-        crate::gitfmt::commit_fields_to_jj(id, &git, root, signature_data)
-    }
-}
-
-pub enum BytesOrVec<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
 }
 
 #[derive(Archive, Serialize, Deserialize)]

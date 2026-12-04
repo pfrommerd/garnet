@@ -30,7 +30,6 @@ use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 
-use crate::content_archive::CommitRecord;
 use crate::gitfmt;
 use crate::gitfmt::Oid;
 use crate::gitfmt::StoredTree;
@@ -265,14 +264,8 @@ impl Backend for S3Backend {
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
-        if crate::native::NativeCommit::is_native(&data) {
-            return crate::native::NativeCommit::decode(&data)
-                .and_then(|c| c.to_jj())
-                .map_err(|err| read_err(id, err));
-        }
-        CommitRecord::access_record(&data)
-            .map_err(|err| read_err(id, err))?
-            .to_jj(id.as_bytes(), &self.root_commit_id)
+        crate::native::NativeCommit::decode(&data)
+            .and_then(|c| c.to_jj())
             .map_err(|err| read_err(id, err))
     }
 

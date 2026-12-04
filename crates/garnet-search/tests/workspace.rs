@@ -65,6 +65,8 @@ async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
         FileEdit {
             reference: String::new(),
             delete: false,
+            rename: None,
+            related: None,
             path: "notes/test.md".into(),
             create: true,
             base: wc.id().hex(),
@@ -110,6 +112,8 @@ async fn streams_pinned_files_and_history_and_keeps_file_commits_isolated() {
     let edit = FileEdit {
         reference: String::new(),
         delete: false,
+        rename: None,
+        related: None,
         path: a.path.clone(),
         create: false,
         base: a.checkout.clone().unwrap(),

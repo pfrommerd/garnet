@@ -1029,17 +1029,6 @@
                 }
             }
         },
-        "split": {
-            "type": "object",
-            "description": "Settings for gn split",
-            "properties": {
-                "legacy-bookmark-behavior": {
-                    "type": "boolean",
-                    "description": "If true, bookmarks will move to the second commit instead of the first.",
-                    "default": true
-                }
-            }
-        },
         "hints": {
             "type": "object",
             "description": "Various hints in gn's UI that can be disabled",

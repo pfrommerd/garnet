@@ -33,7 +33,6 @@ use jj_lib::settings::UserSettings;
 use jj_lib::template_parser;
 use jj_lib::template_parser::FunctionCallNode;
 use jj_lib::template_parser::TemplateDiagnostics;
-use jj_lib::template_parser::TemplateParseError;
 use jj_lib::template_parser::TemplateParseResult;
 use pollster::FutureExt as _;
 
@@ -545,26 +544,6 @@ where
     map.insert(
         "attributes",
         |_language, _diagnostics, _build_ctx, self_property, function| {
-            function.expect_no_arguments()?;
-            let out_property = self_property.map(|op| {
-                // TODO: introduce map type
-                op.metadata()
-                    .attributes
-                    .iter()
-                    .map(|(key, value)| format!("{key}: {value}"))
-                    .join("\n")
-            });
-            Ok(out_property.into_dyn_wrapped())
-        },
-    );
-    // TODO: Remove in jj 0.47+
-    map.insert(
-        "tags",
-        |_language, diagnostics, _build_ctx, self_property, function| {
-            diagnostics.add_warning(TemplateParseError::expression(
-                "operation.tags() is deprecated; use .attributes() instead",
-                function.name_span,
-            ));
             function.expect_no_arguments()?;
             let out_property = self_property.map(|op| {
                 // TODO: introduce map type

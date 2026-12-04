@@ -225,22 +225,12 @@ document.querySelectorAll('.selector-action').forEach(bindSelector);
 for (const switcher of switchers) {
     const pane = switcher.querySelector('.revision-pane'), body = pane.querySelector('.revision-body');
     const cache = new Map();
-    if (body.firstElementChild) cache.set(body.dataset.current, body.firstElementChild);
+    if (body.firstElementChild) cache.set(body.dataset.current, body.firstElementChild.cloneNode(true));
     const wsFilter = switcher.querySelector('.workspace-options .picker-filter');
     const revFilter = pane.querySelector('.picker-filter');
-    function filterRows(rows, text, active) {
-        const needle = text.trim().toLowerCase();
-        let count = 0, lastMatch;
-        for (const row of rows) {
-            if (row.matches('.current-workspace, .working-copy, .viewing-commit')) { row.hidden = false; count++; continue; }
-            const label = row.matches('a') ? row : row.querySelector('a');
-            const matches = label.textContent.toLowerCase().includes(needle);
-            row.hidden = !matches || ++count > 9;
-            if (row.hidden && matches && label === active && lastMatch) { lastMatch.hidden = true; row.hidden = false; }
-            if (!row.hidden) lastMatch = row;
-        }
-    }
-    // Rows survive filtering: their DOM identity distinguishes bookmarks even at the same commit.
+    const workspaceList = switcher.querySelector('.workspace-options .picker-results');
+    const initialWorkspaces = workspaceList.cloneNode(true);
+    const loads = new Map();
     const activeRows = new Map();
     let rowId = 0;
     const rowsFor = filter => filter === wsFilter
@@ -253,30 +243,60 @@ for (const switcher of switchers) {
         row.id ||= `picker-row-${++rowId}`;
         filter.setAttribute('aria-describedby', row.id);
     }
-    function refilter(filter, rows) {
-        const active = activeRows.get(filter);
-        const index = active ? rowsFor(filter).indexOf(active) : -1;
-        filterRows(rows, filter.value, active);
-        if (active) {
-            const visible = rowsFor(filter);
-            // Don't turn Enter into a create action when a search has no matches.
-            const results = visible.filter(el => el.matches('a'));
-            selectRow(filter, visible.includes(active) ? active : results[Math.min(Math.max(index, 0), results.length - 1)]);
-            activeRows.get(filter)?.scrollIntoView({block:'nearest'});
-        }
+    function cancelLoad(filter) {
+        loads.get(filter)?.abort(); loads.delete(filter);
     }
-    function filterWorkspaces() { refilter(wsFilter, switcher.querySelectorAll('.workspace-option')); }
-    function filterRevisions() { refilter(revFilter, body.querySelectorAll('.revision-options a')); }
+    function appendRows(list, page) {
+        page.querySelectorAll('.selector-action').forEach(bindSelector);
+        list.append(...page.children);
+        list.dataset.more = page.dataset.more;
+    }
+    async function loadRows(filter, reset = false) {
+        const list = filter === wsFilter ? workspaceList : body.querySelector('.picker-results');
+        if (!list) return;
+        const wasActive = activeRows.has(filter);
+        if (reset) {
+            cancelLoad(filter); selectRow(filter, null);
+            list.replaceChildren(); list.scrollTop = 0; list.dataset.more = 'true';
+        }
+        if (loads.has(filter) || list.dataset.more !== 'true') return;
+        const height = list.querySelector('a')?.getBoundingClientRect().height;
+        const offset = list.childElementCount;
+        const limit = reset || !height ? 18 : Math.min(18, Math.ceil((list.scrollTop + list.clientHeight) / height) + 9 - offset);
+        if (limit <= 0) return;
+        const controller = new AbortController(); loads.set(filter, controller);
+        const url = new URL(list.dataset.url, location.href);
+        for (const [k,v] of Object.entries({filter:filter.value, offset, limit})) url.searchParams.set(k,v);
+        list.parentNode.querySelector('.picker-retry')?.remove();
+        try {
+            const response = await fetch(url, {signal:controller.signal});
+            if (!response.ok) throw Error();
+            const page = new DOMParser().parseFromString(await response.text(),'text/html').querySelector('.picker-results');
+            if (controller.signal.aborted || !list.isConnected) return;
+            appendRows(list, page);
+            if (reset && wasActive) selectRow(filter, rowsFor(filter).find(el => el.matches('a')));
+        } catch {
+            if (!controller.signal.aborted && list.isConnected) {
+                const retry = document.createElement('button');
+                retry.type = 'button'; retry.className = 'picker-retry';
+                retry.textContent = 'Could not load results. Retry';
+                retry.onclick = () => { filter.focus(); loadRows(filter, reset); };
+                list.after(retry);
+            }
+            return;
+        } finally {
+            if (loads.get(filter) === controller) loads.delete(filter);
+        }
+        if (list.clientHeight) loadRows(filter); // Catch up if scrolling continued during the request.
+    }
+    switcher.addEventListener('scroll', e => {
+        if (e.target.matches?.('.picker-results')) loadRows(e.target === workspaceList ? wsFilter : revFilter);
+    }, true);
     function enterRevisions() {
         const preferred = body.querySelector('.picker-results a[aria-current=true]') ?? body.querySelector('.viewing-commit, .working-copy[aria-current=true]') ?? body.querySelector('.working-copy') ?? rowsFor(revFilter)[0];
-        if (preferred?.hidden) {
-            // Make room for the selected bookmark even if it sorts below the nine-row limit.
-            const visible = rowsFor(revFilter); visible.at(-1).hidden = true; preferred.hidden = false;
-        }
         selectRow(revFilter, preferred);
         (preferred ?? revFilter).focus();
     }
-    filterWorkspaces();
     function openWorkspaceSelector() {
         hide();
         switcher.open = true;
@@ -288,7 +308,7 @@ for (const switcher of switchers) {
     });
     document.addEventListener('keydown', e => {
         if (!['/', '?'].includes(e.key) || e.defaultPrevented || e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
-            e.target.isContentEditable || e.target.closest('input, textarea, select, [role="textbox"]')) return;
+            e.composedPath().some(el => el.isContentEditable || el.matches?.('input, textarea, select, [role="textbox"]'))) return;
         if (e.key === '?') {
             if (input.disabled) return;
             e.preventDefault();
@@ -299,8 +319,8 @@ for (const switcher of switchers) {
         e.preventDefault();
         openWorkspaceSelector();
     });
-    wsFilter.addEventListener('input', () => { hide(); filterWorkspaces(); });
-    revFilter.addEventListener('input', filterRevisions);
+    wsFilter.addEventListener('input', () => { hide(); loadRows(wsFilter, true); });
+    revFilter.addEventListener('input', () => loadRows(revFilter, true));
     let current, request, focusPane;
     function alignPane() {
         if (!current || pane.hidden) return;
@@ -325,7 +345,7 @@ for (const switcher of switchers) {
         if (current === row && !pane.hidden) {
             if (focus) {
                 focusPane = true;
-                if (!body.inert) { revFilter.value = ''; filterRevisions(); enterRevisions(); }
+                if (!body.inert) enterRevisions();
             }
             return;
         }
@@ -357,14 +377,22 @@ for (const switcher of switchers) {
         if (!content.querySelector('a')) { hide(); return; }
         selectRow(revFilter, null);
         revFilter.value = ''; body.inert = false; body.removeAttribute('aria-busy');
-        body.replaceChildren(content); filterRevisions(); pane.hidden = false; alignPane();
+        cancelLoad(revFilter);
+        body.replaceChildren(content.cloneNode(true)); pane.hidden = false; alignPane();
         trigger.setAttribute('aria-expanded','true');
         if (focusPane) enterRevisions();
     }
-    switcher.querySelectorAll('.workspace-option').forEach(row => {
-        row.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') show(row,false); });
-        row.querySelector('.expand-revisions').addEventListener('click', e => { e.preventDefault(); show(row,true); });
-        row.addEventListener('keydown', e => { if (e.key === 'ArrowRight' && !e.target.matches('input')) { e.preventDefault(); show(row,true); } });
+    workspaceList.addEventListener('pointerover', e => {
+        const row = e.target.closest('.workspace-option');
+        if (row && e.pointerType === 'mouse' && !row.contains(e.relatedTarget)) show(row,false);
+    });
+    workspaceList.addEventListener('click', e => {
+        const trigger = e.target.closest('.expand-revisions');
+        if (trigger) { e.preventDefault(); show(trigger.closest('.workspace-option'),true); }
+    });
+    workspaceList.addEventListener('keydown', e => {
+        const row = e.target.closest('.workspace-option');
+        if (row && e.key === 'ArrowRight' && !e.target.matches('input')) { e.preventDefault(); show(row,true); }
     });
     pane.querySelector('.revision-back').addEventListener('click', () => hide(true));
     switcher.addEventListener('keydown', e => {
@@ -411,7 +439,9 @@ for (const switcher of switchers) {
     switcher.querySelector('.switch-options > .create-option')?.addEventListener('pointerenter', () => hide());
     switcher.addEventListener('toggle', () => {
         if (switcher.open) { wsFilter.focus(); return; }
-        hide(); selectRow(wsFilter, null); wsFilter.value = ''; filterWorkspaces();
+        hide(); cancelLoad(wsFilter); cancelLoad(revFilter); selectRow(wsFilter, null); wsFilter.value = '';
+        workspaceList.parentNode.querySelector('.picker-retry')?.remove();
+        workspaceList.replaceChildren(); appendRows(workspaceList, initialWorkspaces.cloneNode(true)); workspaceList.scrollTop = 0;
         for (const key of cache.keys()) if (key !== body.dataset.current) cache.delete(key);
     });
 }

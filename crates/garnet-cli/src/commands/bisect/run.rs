@@ -25,12 +25,10 @@ use crate::cli_util::RevisionArg;
 use crate::cli_util::WorkspaceCommandHelper;
 use crate::cli_util::short_operation_hash;
 use crate::command_error::CommandError;
-use crate::command_error::cli_error;
 use crate::command_error::internal_error_with_message;
 use crate::command_error::user_error;
 use crate::command_error::user_error_with_message;
 use crate::complete;
-use crate::config::CommandNameAndArgs;
 use crate::ui::Ui;
 
 /// Run a given command to find the first bad revision
@@ -69,15 +67,6 @@ pub(crate) struct BisectRunArgs {
     #[arg(add = ArgValueCompleter::new(complete::revset_expression_all))]
     range: Vec<RevisionArg>,
 
-    /// Deprecated. Use positional arguments instead.
-    #[arg(
-        long = "command",
-        value_name = "COMMAND",
-        hide = true,
-        conflicts_with = "command"
-    )]
-    legacy_command: Option<CommandNameAndArgs>,
-
     /// Command to run to determine the status of a revision
     ///
     /// Each revision being checked will be directly edited (will become the
@@ -97,7 +86,7 @@ pub(crate) struct BisectRunArgs {
     /// The target's commit ID is available to the command in the
     /// `$JJ_BISECT_TARGET` environment variable.
     #[arg(value_name = "COMMAND")]
-    command: Option<String>,
+    command: String,
 
     /// Arguments to pass to the command
     ///
@@ -134,16 +123,6 @@ pub(crate) async fn cmd_bisect_run(
     args: &BisectRunArgs,
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
-
-    if let Some(command) = &args.legacy_command {
-        writeln!(
-            ui.warning_default(),
-            "`--command` is deprecated; use positional arguments instead: `gn bisect run \
-             --range=... -- {command}`"
-        )?;
-    } else if args.command.is_none() {
-        return Err(cli_error("Command argument is required"));
-    }
 
     let input_range = workspace_command
         .parse_union_revsets(ui, &args.range)?
@@ -318,13 +297,9 @@ pub(crate) async fn cmd_bisect_run(
 }
 
 fn get_command(args: &BisectRunArgs) -> std::process::Command {
-    if let Some(command) = &args.command {
-        let mut cmd = std::process::Command::new(command);
-        cmd.args(&args.args);
-        cmd
-    } else {
-        args.legacy_command.as_ref().unwrap().to_command()
-    }
+    let mut cmd = std::process::Command::new(&args.command);
+    cmd.args(&args.args);
+    cmd
 }
 
 struct EvaluationOutcome {

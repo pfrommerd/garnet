@@ -11,6 +11,8 @@ use jj_lib::workspace::Workspace;
 use topcoat::router::request::Request;
 use topcoat::router::{Body, Router, StatusCode, to_bytes};
 
+mod file_actions;
+
 const HOST: &str = "127.0.0.1:12345";
 
 #[test]
@@ -131,6 +133,28 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
 }
 
 #[tokio::test]
+async fn selector_pages_and_filters_beyond_its_preload() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT).await.unwrap();
+    let mut tx = repo.start_transaction();
+    let id = repo.store().root_commit_id();
+    for i in 0..30 {
+        tx.repo_mut().set_local_bookmark_target(RefName::new(&format!("branch-{i:02}")), RefTarget::normal(id.clone()));
+    }
+    tx.commit("populate picker").await.unwrap();
+    let app = super::router(HOST.into(), super::Sources::Single(workspace.repo_loader().clone(), [1;16].into()));
+    let first = request(&app, "/workspace-revisions", StatusCode::OK).await;
+    assert_eq!(first.matches("class=\"revision-label\"").count(), 18);
+    assert!(first.contains("data-more=\"true\"") && !first.contains(">branch-29<"));
+    let next = request(&app, "/workspace-revisions?offset=18&limit=1", StatusCode::OK).await;
+    assert_eq!(next.matches("class=\"revision-label\"").count(), 1);
+    assert!(next.contains(">branch-17<") && !first.contains(">branch-17<"));
+    let filtered = request(&app, "/workspace-revisions?filter=BRANCH-29", StatusCode::OK).await;
+    assert!(filtered.contains(">branch-29<") && filtered.contains("data-more=\"false\""));
+}
+
+#[tokio::test]
 async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = StackedConfig::with_defaults();
@@ -150,7 +174,8 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("src/demo.rs", &b"/* multiline\r\n<continued> */\r\nfn main() {}"[..]),
         ("image.bin", &b"\0not text\n"[..]),
-        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**."[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();
@@ -202,7 +227,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     )
     .await;
     assert!(tagged.contains("issue_01h5fskfskefp8qwnsyz5hj55t"));
-    let closed = request(&app, "/issues?state=closed&fragment=1", StatusCode::OK).await;
+    let closed = request(&app, "/issues?q=status%3Aclosed&fragment=1", StatusCode::OK).await;
     assert!(closed.contains("id=issue_01h5fskfskefp8qwnsyz5hj55t") && !closed.contains("<header"));
     let detail = request(
         &app,
@@ -215,10 +240,9 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(detail.contains("committed by Author") && !detail.contains("(edited)"));
     // A later manual Markdown edit is attributed to its actual committer, too.
     let issue_id = "issue_01h5fskfskefp8qwnsyz5hj55t";
-    let issue_path =
-        RepoPathBuf::from_internal_string(garnet_issues::path(issue_id).unwrap()).unwrap();
+    let issue_path = RepoPathBuf::from_internal_string(".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md").unwrap();
     let mut changed = MergedTreeBuilder::new(commit.tree());
-    let mut updated=&b"---\ntitle: 'Readme isn''t indexed'\nstatus: open\nauthor: Ada Lovelace\n---\n\nSee **README.md**.\n\n---\ntype: comment\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
+    let mut updated = &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
     let blob = repo
         .store()
         .write_file(&issue_path, &mut updated)
@@ -344,7 +368,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(branch.contains("issue_01h5") && branch.contains(&op) && !branch.contains("demo.rs"));
     request(&app, &format!("/tree/{id}/image.bin?view=branch"), StatusCode::NOT_FOUND).await;
     let preview = request(&app, &format!("/tree/{id}/src/README.md"), StatusCode::OK).await;
-    assert!(preview.contains("<h1>Source layout</h1>") && !preview.contains("Edit file") && !preview.contains("wc-control"));
+    assert!(preview.contains("<h1>Source layout</h1>") && !preview.contains("Edit file") && !preview.contains("popovertarget=\"wc-actions\""));
     assert!(preview.contains(&format!("selected={id}&amp;file=src%2FREADME.md")));
     let picker = request(&app, &format!("/workspace-revisions?workspace={ws}&selected={id}&file=src%2FREADME.md"), StatusCode::OK).await;
     assert!(picker.contains("Selected commit") && picker.contains(&format!("/tree/{id}/src/README.md?workspace={ws}")));
@@ -382,7 +406,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
             && history.contains("Add first files")
             && history.contains("Beginning of history")
             && !history.contains("1970-01-01")
-            && history.contains("change "),
+            && history.contains(&format!("<span title=\"{}\">", commit.change_id().reverse_hex())),
         "{history}"
     );
     let root_id = parent.id().hex();

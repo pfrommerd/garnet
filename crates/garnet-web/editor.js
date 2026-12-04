@@ -1,4 +1,27 @@
-// Keep the native textarea mounted: switching tabs must not replace the draft or undo history.
+// One local worker serves source highlighting and all Markdown composers on the page.
+let renderWorker, renderId = 0;
+const renderJobs = new Map();
+function renderLocal(data) {
+    if (!renderWorker) {
+        renderWorker = new Worker('/editor-asset?name=worker.js', {type:'module'});
+        renderWorker.onmessage = ({data:{id, html, error}}) => {
+            const job = renderJobs.get(id);
+            if (!job) return;
+            renderJobs.delete(id);
+            if (error) job.reject(Error(error)); else job.resolve(html);
+        };
+        renderWorker.onerror = () => {
+            for (const job of renderJobs.values()) job.reject(Error('Could not load the local renderer.'));
+            renderJobs.clear(); renderWorker.terminate(); renderWorker = null;
+        };
+    }
+    return new Promise((resolve,reject) => {
+        const id = ++renderId;
+        renderJobs.set(id,{resolve,reject}); renderWorker.postMessage({...data,id});
+    });
+}
+
+// Keep the write panel mounted so switching tabs preserves the selection and undo history.
 for (const [i, header] of [...document.querySelectorAll('.composer-header')].entries()) {
     const box = header.parentElement;
     const field = box.querySelector('textarea');
@@ -14,32 +37,33 @@ for (const [i, header] of [...document.querySelectorAll('.composer-header')].ent
         tab.setAttribute('aria-controls', panel.id); panel.setAttribute('aria-labelledby', tab.id);
     }
     header.hidden = false;
-    let request, scroll = 0;
-    async function select(index) {
-        request?.abort();
+    let latest, debounce, scroll = 0;
+    async function refresh() {
+        const text = field.value;
+        if (text === latest) return;
+        latest = text;
+        preview.setAttribute('aria-busy','true');
+        try {
+            if (!text.trim()) { preview.textContent='Nothing to preview.'; return; }
+            const html = await renderLocal({kind:'markdown', text});
+            if (field.value === text) preview.innerHTML = html; // Shared Rust renderer escapes raw HTML.
+        } catch (err) {
+            if (field.value === text) { preview.textContent=err.message; latest=undefined; }
+        } finally { if (field.value === text) preview.removeAttribute('aria-busy'); }
+    }
+    field.addEventListener('input', () => {
+        latest = undefined;
+        clearTimeout(debounce);
+        if (!header.hidden) debounce = setTimeout(refresh, 220);
+    });
+    function select(index) {
         if (!writePanel.hidden) scroll = field.scrollTop;
         writePanel.hidden = index === 1; preview.hidden = index === 0;
         for (const [n, tab] of tabs.entries()) {
             tab.setAttribute('aria-selected', String(n === index)); tab.tabIndex = n === index ? 0 : -1;
         }
         if (index === 0) { field.scrollTop = scroll; return; }
-        if (!field.value.trim()) { preview.textContent = 'Nothing to preview.'; return; }
-        const controller = request = new AbortController();
-        preview.replaceChildren(); preview.setAttribute('aria-busy', 'true');
-        const loadingTimer = setTimeout(() => {
-            if (!controller.signal.aborted) preview.textContent = 'Loading preview…';
-        }, 300);
-        try {
-            const res = await fetch('/markdown/preview', {method: 'POST', body: new URLSearchParams({markdown:field.value}), signal: controller.signal});
-            if (!res.ok) throw Error('Could not render preview.');
-            const html = await res.text();
-            if (!controller.signal.aborted) preview.innerHTML = html; // Same sanitized HTML as the saved page.
-        } catch (err) {
-            if (!controller.signal.aborted) preview.textContent = err.message;
-        } finally {
-            clearTimeout(loadingTimer);
-            if (request === controller) preview.removeAttribute('aria-busy');
-        }
+        clearTimeout(debounce); refresh();
     }
     tabs.forEach((tab, index) => {
         tab.addEventListener('click', () => select(index));
@@ -50,11 +74,21 @@ for (const [i, header] of [...document.querySelectorAll('.composer-header')].ent
             tabs[next].focus(); select(next);
         });
     });
+    const filename = field.form?.elements.filename;
+    if (filename) {
+        const updateTabs = () => {
+            header.hidden = !/\.(md|markdown|mdown|mkd)$/i.test(filename.value);
+            if (header.hidden && writePanel.hidden) select(0);
+        };
+        filename.addEventListener('input', updateTabs);
+        updateTabs();
+    }
     field.addEventListener('invalid', () => select(0));
 }
 
 for (const form of document.querySelectorAll('form.file-editor')) {
-    const error = form.querySelector('.save-error'), submit = form.querySelector('button[type=submit]');
+    import('/editor-asset?name=editor.js').then(({mount}) => mount(form, renderLocal)).catch(console.error);
+    const error = form.querySelector('.save-error'), submit = form.elements.commit;
     form.addEventListener('submit', async e => {
         e.preventDefault();
         if (submit.disabled) return;

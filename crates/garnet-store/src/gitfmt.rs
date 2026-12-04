@@ -1,4 +1,4 @@
-//! Git-format helpers, blob hashing and decoding of legacy SHA-256 commits.
+//! Git-format helpers and blob hashing.
 //! New commits and tree IDs use the native identity formats; conversions to
 //! external Git IDs belong to `garnet-git`.
 
@@ -8,15 +8,12 @@ use jj_lib::backend::CommitId;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::FileId;
 use jj_lib::backend::MillisSinceEpoch;
-use jj_lib::backend::SecureSig;
 use jj_lib::backend::Signature;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::Timestamp;
 use jj_lib::backend::Tree;
 use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
-use jj_lib::merge::Merge;
-use jj_lib::merge::MergeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathComponentBuf;
 use sha2::Digest as _;
@@ -532,106 +529,6 @@ pub fn synthetic_change_id(commit_id: &[u8]) -> ChangeId {
     ChangeId::new(bytes)
 }
 
-/// Removes the signature header from raw commit bytes, yielding the data that
-/// was signed.
-pub(crate) fn strip_signature(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    let mut skipping = false;
-    while pos < data.len() {
-        let end = data[pos..]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(data.len(), |i| pos + i + 1);
-        let line = &data[pos..end];
-        if line == b"\n" {
-            out.extend_from_slice(&data[pos..]);
-            break;
-        }
-        if skipping && line.first() == Some(&b' ') {
-            pos = end;
-            continue;
-        }
-        skipping = line.starts_with(b"gpgsig-sha256 ") || line.starts_with(b"gpgsig ");
-        if !skipping {
-            out.extend_from_slice(line);
-        }
-        pos = end;
-    }
-    out
-}
-
-/// Converts raw git commit bytes into a jj commit.
-pub fn commit_to_jj(
-    id: &[u8],
-    data: &[u8],
-    root_commit_id: &CommitId,
-) -> Result<Commit, FormatError> {
-    let git = GitCommit::parse(data)?;
-    commit_fields_to_jj(id, &git, root_commit_id, || strip_signature(data))
-}
-
-pub(crate) fn commit_fields_to_jj(
-    id: &[u8],
-    git: &GitCommit,
-    root_commit_id: &CommitId,
-    signature_data: impl FnOnce() -> Vec<u8>,
-) -> Result<Commit, FormatError> {
-    let change_id = git
-        .header(CHANGE_ID_HEADER)
-        .and_then(ChangeId::try_from_reverse_hex)
-        .filter(|id| id.as_bytes().len() == CHANGE_ID_LEN)
-        .unwrap_or_else(|| synthetic_change_id(id));
-    let mut parents: Vec<_> = git
-        .parents
-        .iter()
-        .map(|p| CommitId::from_bytes(p))
-        .collect();
-    if parents.is_empty() {
-        parents.push(root_commit_id.clone());
-    }
-    let conflict_labels = match git.header(JJ_CONFLICT_LABELS_HEADER) {
-        Some(value) => String::from_utf8_lossy(value)
-            .split_terminator('\n')
-            .map(str::to_owned)
-            .collect::<MergeBuilder<_>>()
-            .build(),
-        None => Merge::resolved(String::new()),
-    };
-    let root_tree = match git.header(JJ_TREES_HEADER) {
-        Some(value) => {
-            let ids: Option<Vec<TreeId>> = value
-                .split(|b| *b == b' ')
-                .map(|hex| parse_hex_oid(hex).map(|oid| TreeId::from_bytes(&oid)))
-                .collect();
-            let ids = ids.ok_or_else(|| FormatError::Commit("invalid jj:trees".to_owned()))?;
-            if ids.len() == 1 || ids.len() % 2 == 0 {
-                return Err(FormatError::Commit("invalid jj:trees".to_owned()));
-            }
-            Merge::from_vec(ids)
-        }
-        None => Merge::resolved(TreeId::from_bytes(&git.tree)),
-    };
-    let secure_sig = git
-        .header(SIGNATURE_HEADER)
-        .or_else(|| git.header("gpgsig"))
-        .map(|sig| SecureSig {
-            data: signature_data(),
-            sig: sig.to_vec(),
-        });
-    Ok(Commit {
-        parents,
-        predecessors: vec![],
-        root_tree,
-        conflict_labels,
-        change_id,
-        description: String::from_utf8_lossy(&git.message).into_owned(),
-        author: signature_from_git(&git.author),
-        committer: signature_from_git(&git.committer),
-        secure_sig,
-    })
-}
-
 /// Builds the git commit for a jj commit. `git_tree` is the tree git should
 /// see: the root tree itself, or the synthetic conflict tree.
 pub fn commit_from_jj(
@@ -749,14 +646,5 @@ mod tests {
             },
         };
         assert_eq!(signature_from_git(&signature_to_git(&sig)), sig);
-    }
-
-    #[test]
-    fn signature_is_stripped_from_signed_data() {
-        let data = b"tree x\nauthor a\ngpgsig-sha256 line1\n line2\n \nchange-id z\n\nmsg\n";
-        assert_eq!(
-            strip_signature(data),
-            b"tree x\nauthor a\nchange-id z\n\nmsg\n"
-        );
     }
 }

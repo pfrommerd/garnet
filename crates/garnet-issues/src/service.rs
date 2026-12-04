@@ -15,11 +15,7 @@ use jj_lib::{
 };
 use std::collections::BTreeSet;
 
-pub(crate) async fn read_blob(
-    commit: &Commit,
-    path: &RepoPath,
-    id: &FileId,
-) -> Result<IssueDocument> {
+pub(crate) async fn read_blob(commit: &Commit, path: &RepoPath, id: &FileId) -> Result<String> {
     let mut text = String::new();
     commit
         .store()
@@ -31,20 +27,58 @@ pub(crate) async fn read_blob(
     if text.len() > 256 * 1024 {
         return Err("Issue document exceeds 256 KiB".into());
     }
-    Ok(IssueDocument::parse(&text))
+    Ok(text)
 }
 pub async fn document(commit: &Commit, id: &str) -> Result<IssueDocument> {
     find_document(commit, id)
         .await?
         .ok_or_else(|| "Issue not found or conflicted".into())
 }
-pub async fn find_document(commit: &Commit, id: &str) -> Result<Option<IssueDocument>> {
+pub async fn issue_description(commit: &Commit, id: &str) -> Result<Option<IssueDocument>> {
     let path = RepoPathBuf::from_internal_string(crate::path(id).ok_or("Invalid issue ID")?)?;
     let value = commit.tree().path_value(&path).await?;
-    let Some(Some(TreeValue::File { id, .. })) = value.as_resolved() else {
+    let Some(Some(TreeValue::File { id: blob, .. })) = value.as_resolved() else {
         return Ok(None);
     };
-    read_blob(commit, &path, id).await.map(Some)
+    Ok(Some(IssueDocument::parse(
+        &read_blob(commit, &path, blob).await?,
+    )))
+}
+
+pub async fn find_document(commit: &Commit, id: &str) -> Result<Option<IssueDocument>> {
+    let Some(mut doc) = issue_description(commit, id).await? else {
+        return Ok(None);
+    };
+    let folder = RepoPathBuf::from_internal_string(format!(".issues/{id}"))?;
+    if let Some(dir) = commit
+        .tree()
+        .trees()
+        .await?
+        .sub_tree_recursive(&folder)
+        .await?
+    {
+        let names: BTreeSet<_> = dir
+            .iter()
+            .flat_map(|t| t.entries_non_recursive().map(|e| e.name().to_owned()))
+            .collect();
+        for name in names {
+            let Some(comment) = name
+                .as_internal_str()
+                .strip_suffix(".md")
+                .filter(|s| s.parse::<crate::CommentId>().is_ok())
+            else {
+                continue;
+            };
+            let value = dir.value(&name);
+            let Some(Some(TreeValue::File { id: blob, .. })) = value.as_resolved() else {
+                return Err("Comment missing or conflicted".into());
+            };
+            let text = read_blob(commit, &folder.join(&name), blob).await?;
+            doc.comments
+                .push(crate::Comment::parse(comment.into(), &text));
+        }
+    }
+    Ok(Some(doc))
 }
 pub async fn ids(commit: &Commit) -> Result<BTreeSet<String>> {
     let path = RepoPath::from_internal_string(".issues")?;
@@ -144,8 +178,12 @@ pub async fn prepare(
     let path = crate::path(&id).ok_or("Invalid issue ID")?;
     let mut doc = if create {
         IssueDocument::default()
-    } else {
+    } else if matches!(action, Action::EditComment(..)) {
         document(commit, &id).await?
+    } else {
+        issue_description(commit, &id)
+            .await?
+            .ok_or("Issue not found or conflicted")?
     };
     let author =
         format!("{} <{}>", settings.user_name(), settings.user_email()).replace(['\r', '\n'], " ");
@@ -153,6 +191,14 @@ pub async fn prepare(
         .to_zoned()?
         .strftime("%Y-%m-%d %H:%M %:z")
         .to_string();
+    let mut edit = FileEdit {
+        path,
+        create,
+        delete,
+        reference: reference.into(),
+        base: commit.id().hex(),
+        ..Default::default()
+    };
     match action {
         Action::Create { title, body, tags } | Action::Edit { title, body, tags } => {
             doc.edit(&title, &body, &tags)?;
@@ -162,19 +208,35 @@ pub async fn prepare(
             }
         }
         Action::SetClosed(closed) => doc.closed = closed,
-        Action::Comment(body) => doc.comment(author, now, body)?,
-        Action::EditComment(index, body) => doc.edit_comment(index, body)?,
-        Action::Delete => {}
+        Action::Comment(body) => {
+            if body.trim().is_empty() {
+                return Err("Enter a comment".into());
+            }
+            edit.related = Some(garnet_repo::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.path = format!(".issues/{id}/{}.md", crate::CommentId::new());
+            edit.create = true;
+            edit.content = format!("---\nauthor: {author}\ncreated: {now}\n---\n\n{body}");
+            return Ok(Prepared { id, edit });
+        }
+        Action::EditComment(index, body) => {
+            if body.trim().is_empty() {
+                return Err("Enter a comment".into());
+            }
+            let comment = doc.comments.get_mut(index).ok_or("Unknown comment")?;
+            comment.body = body;
+            edit.related = Some(garnet_repo::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.path = format!(".issues/{id}/{}.md", comment.id);
+            edit.content = comment.serialize();
+            return Ok(Prepared { id, edit });
+        }
+        Action::Delete => {
+            edit.related = Some(garnet_repo::file_edit::RelatedPath::RemoveDirectory(
+                format!(".issues/{id}"),
+            ));
+        }
     }
-    Ok(Prepared {
-        id,
-        edit: FileEdit {
-            path,
-            create,
-            delete,
-            content: doc.serialize(),
-            reference: reference.into(),
-            base: commit.id().hex(),
-        },
-    })
+    if !delete {
+        edit.content = doc.serialize();
+    }
+    Ok(Prepared { id, edit })
 }

@@ -47,11 +47,11 @@ fn router(authority: String, sources: Sources) -> Router {
         .layer(LocalBrowser { authority })
         .page(pages::home)
         .page(pages::workspace_revisions)
+        .page(pages::workspace_options_page)
         .page(pages::search)
         .page(pages::issues)
         .page(pages::targeted_issues)
         .route(pages::save_issue)
-        .route(pages::editor::preview)
         .route(pages::editor::save)
         .route(pages::save_selector)
         .route(pages::update_checkout)
@@ -61,6 +61,7 @@ fn router(authority: String, sources: Sources) -> Router {
         .page(pages::commit_page)
         .route(stylesheet)
         .route(navigation)
+        .route(editor_asset)
         .route(theme)
         .build()
 }
@@ -113,7 +114,7 @@ impl Layer for LocalBrowser {
                 ("referrer-policy", "same-origin"),
                 (
                     "content-security-policy",
-                    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                    "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
                 ),
             ] {
                 headers.insert(name, HeaderValue::from_static(value));
@@ -121,6 +122,14 @@ impl Layer for LocalBrowser {
             Ok(response)
         })
     }
+}
+
+#[route(GET "/editor-asset")]
+async fn editor_asset(cx: &Cx) -> topcoat::Result<Response> {
+    let query = pages::query(cx, "name").unwrap_or_default();
+    let name = query.as_str();
+    let (mime, bytes): (&str, &'static [u8]) = include!("../browser/dist/assets.rs");
+    Ok(Response::builder().header("content-type", mime).header("content-encoding", "gzip").body(Body::from(bytes))?)
 }
 
 #[route(GET "/theme.js")]
@@ -134,7 +143,7 @@ async fn theme() -> topcoat::Result<Response> {
 async fn navigation() -> topcoat::Result<Response> {
     Ok(Response::builder()
         .header("content-type", "text/javascript; charset=utf-8")
-        .body(Body::from(concat!(include_str!("../search-query.js"), "\n", include_str!("../navigation.js"), "\n", include_str!("../editor.js"))))?)
+        .body(Body::from(concat!(include_str!("../search-query.js"), "\n", include_str!("../navigation.js"), "\n", include_str!("../editor.js"), "\n", include_str!("../file-actions.js"))))?)
 }
 
 #[route(GET "/styles.css")]

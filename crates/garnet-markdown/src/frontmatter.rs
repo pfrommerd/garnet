@@ -1,5 +1,5 @@
 //! Render a fenced YAML mapping at the start of a Markdown document.
-use arborium::advanced::html_escape;
+use pulldown_cmark_escape::escape_html;
 use serde_yaml_ng::Value;
 
 pub(super) fn split(text: &str) -> Option<(String, &str)> {
@@ -42,7 +42,7 @@ fn render(value: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => out.push_str(&html_escape(s)),
+        Value::String(s) => escape_html(&mut *out, s).unwrap(),
         Value::Tagged(tag) => render(&tag.value, out),
         Value::Sequence(items) => {
             out.push_str("<ul>");
@@ -69,11 +69,15 @@ fn render(value: &Value, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::markdown;
+    fn markdown(text: &str) -> String {
+        crate::render(text, |_, _| unreachable!())
+    }
 
     #[test]
     fn metadata_precedes_body_and_escapes_nested_values() {
-        let html = markdown("---\r\ntitle: 'Notes: today'\r\nlabels: [docs, bug]\r\nauthor:\r\n  name: '<img src=x>'\r\n---\r\n# Body\n\n---\n").0;
+        let html = markdown(
+            "---\r\ntitle: 'Notes: today'\r\nlabels: [docs, bug]\r\nauthor:\r\n  name: '<img src=x>'\r\n---\r\n# Body\n\n---\n",
+        );
         assert!(html.contains("<th scope=\"col\">title</th>"));
         assert!(html.contains("<td>Notes: today</td>"));
         assert!(html.contains("<li>docs</li><li>bug</li>"));
@@ -90,7 +94,7 @@ mod tests {
             "---\ntitle: unfinished",
             "intro\n\n---\nkey: value\n---",
         ] {
-            assert!(!markdown(text).0.contains("class=\"frontmatter\""));
+            assert!(!markdown(text).contains("class=\"frontmatter\""));
         }
     }
 }

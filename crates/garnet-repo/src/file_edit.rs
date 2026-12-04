@@ -10,6 +10,12 @@ use jj_lib::{
 };
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RelatedPath {
+    RequireFile(String),
+    RemoveDirectory(String),
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FileEdit {
     pub path: String,
@@ -19,6 +25,17 @@ pub struct FileEdit {
     pub content: String,
     pub reference: String,
     pub delete: bool,
+    #[serde(default)]
+    pub rename: Option<Rename>,
+    #[serde(default)]
+    pub related: Option<RelatedPath>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Rename {
+    /// Move the original tree value, including binary files and directories.
+    Move(String),
+    /// Save the edited text file under a new basename in the same change.
+    Edit(String),
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Saved {
@@ -32,7 +49,10 @@ pub async fn save(
     workspace: crate::WorkspaceId,
     edit: FileEdit,
 ) -> Result<Saved> {
-    if edit.content.len() > 256 * 1024 || (edit.delete && edit.create) {
+    if edit.content.len() > 256 * 1024
+        || (edit.delete && edit.create)
+        || (edit.rename.is_some() && (edit.create || edit.delete))
+    {
         return Err("invalid file edit".into());
     }
     let name = WorkspaceName::DEFAULT;
@@ -88,25 +108,49 @@ pub async fn save(
     }
     let shown = base.tree().path_value(&path).await?;
     let old = current.tree().path_value(&path).await?;
-    if old != shown
-        || (creating && !old.is_absent())
-        || (!creating && !matches!(old.as_resolved(), Some(Some(TreeValue::File { .. }))))
-    {
+    let valid_source = if creating {
+        old.is_absent()
+    } else if edit.delete || matches!(edit.rename, Some(Rename::Move(_))) {
+        matches!(old.as_resolved(), Some(Some(_)))
+    } else {
+        matches!(old.as_resolved(), Some(Some(TreeValue::File { .. })))
+    };
+    if old != shown || !valid_source {
         return Err("file changed since this editor was opened; reload before saving".into());
     }
     let folder = path.parent().ok_or("cannot edit repository root")?;
     if !folder.is_root() {
         let v = current.tree().path_value(folder).await?;
+        if creating && v.is_absent() && !base.tree().path_value(folder).await?.is_absent() {
+            return Err("parent directory was removed; reload before saving".into());
+        }
         if !matches!(v.as_resolved(), Some(None | Some(TreeValue::Tree(_)))) {
             return Err("parent is not a resolved directory".into());
         }
     }
+    let destination = if let Some(Rename::Move(name) | Rename::Edit(name)) = &edit.rename {
+        let component = jj_lib::repo_path::RepoPathComponent::new(name)?;
+        if matches!(name.as_str(), "." | "..") || name.contains(['\\', '\0']) {
+            return Err("invalid filename".into());
+        }
+        let target = folder.join(component);
+        if !base.tree().path_value(&target).await?.is_absent()
+            || !current.tree().path_value(&target).await?.is_absent()
+        {
+            return Err("destination already exists".into());
+        }
+        Some(target)
+    } else {
+        None
+    };
     let value = if edit.delete {
         None
+    } else if matches!(edit.rename, Some(Rename::Move(_))) {
+        old.as_resolved().unwrap().clone()
     } else {
         Some(TreeValue::File {
             id: store
-                .write_file(&path, &mut edit.content.as_bytes())
+                .write_file(destination.as_ref().unwrap_or(&path), &mut edit.content.as_bytes())
                 .await?,
             executable: matches!(
                 old.as_resolved(),
@@ -122,12 +166,49 @@ pub async fn save(
         })
     };
     let mut tree = MergedTreeBuilder::new(current.tree());
-    tree.set_or_remove(path, value);
+    match edit.related {
+        Some(RelatedPath::RequireFile(required)) => {
+            let required = RepoPathBuf::from_internal_string(required)?;
+            if !matches!(
+                current.tree().path_value(&required).await?.as_resolved(),
+                Some(Some(TreeValue::File { .. }))
+            ) {
+                return Err("related file missing or conflicted; reload before saving".into());
+            }
+        }
+        Some(RelatedPath::RemoveDirectory(dir)) => {
+            let dir = RepoPathBuf::from_internal_string(dir)?;
+            if !edit.delete || dir.parent() != Some(folder) || dir == path {
+                return Err("invalid related directory".into());
+            }
+            let existing = current.tree().path_value(&dir).await?;
+            if existing != base.tree().path_value(&dir).await?
+                || !matches!(
+                    existing.as_resolved(),
+                    Some(None | Some(TreeValue::Tree(_)))
+                )
+            {
+                return Err("related directory changed; reload before saving".into());
+            }
+            if !existing.is_absent() {
+                tree.set_or_remove(dir, None);
+            }
+        }
+        None => {}
+    }
+    if let Some(target) = &destination {
+        tree.set_or_remove(path, None);
+        tree.set_or_remove(target.clone(), value);
+    } else {
+        tree.set_or_remove(path, value);
+    }
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(name);
     let message = format!(
         "{} {}",
-        if edit.delete {
+        if destination.is_some() {
+            "Rename"
+        } else if edit.delete {
             "Delete"
         } else if creating {
             "Create"
@@ -156,7 +237,7 @@ pub async fn save(
         .update_op_heads(repo.operation().parent_ids(), repo.op_id())
         .await?;
     Ok(Saved {
-        path: edit.path,
+        path: destination.map_or(edit.path, |p| p.as_internal_file_string().to_owned()),
         commit: amended.id().hex(),
         checkout,
         operation: repo.op_id().hex(),

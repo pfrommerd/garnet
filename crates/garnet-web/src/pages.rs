@@ -1,6 +1,5 @@
 pub(crate) mod editor;
 mod file_icons;
-mod frontmatter;
 mod issue_ui;
 mod syntax;
 
@@ -9,7 +8,6 @@ use repository::PatchRow;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 use topcoat::Result;
 use topcoat::context::{Cx, app_context};
 use topcoat::router::error::{bad_request, not_found};
@@ -363,19 +361,9 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     use garnet_repo::search::*;
     let selected = selection(cx).await?;
     let workspace = app_context::<Sources>(cx).workspace(&selected.key).await?;
-    let legacy_mode = query(cx, "mode").unwrap_or_default();
+    let search_history = query(cx, "mode").as_deref() == Some("history");
     let text = query(cx, "q").unwrap_or_default();
-    let mut parsed = crate::search_input::Query::parse(&text);
-    if parsed.get("type").is_empty() {
-        if let Some(t) = match legacy_mode.as_str() {
-            "files" => Some("file"),
-            "issues" => Some("issue"),
-            "commits" => Some("commit"),
-            _ => None,
-        } {
-            parsed.filters.push(("type".into(), t.into()));
-        }
-    }
+    let parsed = crate::search_input::Query::parse(&text);
     let mode = match parsed.get("type") {
         "commit" => "commits",
         "issue" => "issues",
@@ -386,7 +374,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         {
             "issues"
         }
-        _ if legacy_mode == "history" => "history",
+        _ if search_history => "history",
         _ => "all",
     };
     let path = query(cx, "path").unwrap_or_default();
@@ -506,13 +494,13 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                         if !seen.insert((commit.clone(), id.to_owned())) {
                             continue;
                         }
-                        let doc =
-                            issue_ui::document(&selected.source.commit(&commit).await?, id).await?;
+                        let Some(doc) = garnet_issues::find_document(&selected.source.commit(&commit).await?, id)
+                            .await.map_err(|e| bad_request(e.to_string()))? else { continue; };
                         if !doc.matches(parsed.get("author"), parsed.get("status"), &parsed.tags())
                         {
                             continue;
                         }
-                        let (excerpt, comment) = doc.excerpt(line);
+                        let (excerpt, comment) = doc.excerpt(p, line);
                         snippet = excerpt;
                         let mut url = revision_url("/issues", &selected.key, "", &commit, "", &[("id", id)]);
                         if let Some(i) = comment {
@@ -570,13 +558,15 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         let offset = offset.to_string();
         let mut pairs = vec![
             ("workspace", selected.key.as_str()),
-            ("mode", legacy_mode.as_str()),
             ("ref", reference.as_str()),
             ("q", text.as_str()),
             ("path", path.as_str()),
             ("from", pinned.as_deref().unwrap_or("")),
             ("offset", &offset),
         ];
+        if mode == "history" {
+            pairs.push(("mode", "history"));
+        }
         if regex {
             pairs.push(("regex", "1"))
         }
@@ -642,30 +632,80 @@ async fn nav_revisions(scope: &Selection, op: &str) -> Result<Vec<Revision>> {
     scope.source.revisions(&repo).await
 }
 
-async fn revision_options(cx: &Cx, destination: &str, key: &str, revisions: &[Revision], reference: &str, target: Option<&str>, path: &str) -> Result {
-    let working_copy = revisions.iter().find(|r| r.key == "@");
-    view! {cx => <div class="revision-options">
-        if let Some(wc) = working_copy {
-            <a class="working-copy" aria-current=(if reference == "@" {"true"} else {"false"}) href=(picker_url(destination,key,"@","",""))><span class="revision-label">(&wc.label)</span><small class="revision-meta">"@"</small></a>
+#[derive(Default)]
+struct PickerPage { filter: String, offset: usize, limit: Option<usize> }
+
+impl PickerPage {
+    fn request(cx: &Cx) -> Self {
+        Self {
+            filter: query(cx,"filter").unwrap_or_default().trim().to_lowercase(),
+            offset: query(cx,"offset").and_then(|s| s.parse().ok()).unwrap_or(0),
+            limit: query(cx,"limit").and_then(|s| s.parse().ok()),
         }
-        if let Some(id) = target {
+    }
+    fn slice<T>(&self, rows: impl Iterator<Item=T>) -> (Vec<T>, bool) {
+        let mut rows = rows.skip(self.offset);
+        let page = rows.by_ref().take(self.limit.unwrap_or(18).clamp(1,18)).collect();
+        (page, rows.next().is_some())
+    }
+}
+
+async fn workspace_options(cx: &Cx, choices: &[(String,String)], key: &str, destination: &str, pinned: &str, path: &str, page: PickerPage) -> Result {
+    let url = link("/workspace-options",&[("current",key),("destination",destination),("selected",pinned),("file",path)]);
+    let (rows, more) = page.slice(choices.iter().filter(|(k,_)| k == key).chain(choices.iter().filter(|(k,name)| k != key && name.to_lowercase().contains(&page.filter))));
+    view! {cx => <div class="picker-results" data-url=(url) data-more=(more.to_string())>for (k,name) in rows {
+        (workspace_option(cx,k,name,destination,k == key,pinned,path).await?)
+    }</div>}
+}
+
+fn picker_destination(cx: &Cx) -> &'static str {
+    match query(cx,"destination").as_deref() {Some("/issues") => "/issues", Some("/history") => "/history", _ => "/"}
+}
+
+#[page("/workspace-options")]
+pub(crate) async fn workspace_options_page(cx: &Cx) -> Result {
+    let choices = match app_context::<Sources>(cx).browse(None).await? {
+        repository::BrowserSelection::Selected(scope) => scope.choices,
+        repository::BrowserSelection::Empty(choices) => choices,
+    };
+    workspace_options(cx,&choices,&query(cx,"current").unwrap_or_default(),picker_destination(cx),&query(cx,"selected").unwrap_or_default(),&query(cx,"file").unwrap_or_default(),PickerPage::request(cx)).await
+}
+
+async fn revision_options(cx: &Cx, destination: &str, key: &str, revisions: &[Revision], reference: &str, target: Option<&str>, path: &str, op: &str, page: PickerPage) -> Result {
+    let url = link("/workspace-revisions",&[("workspace",key),("destination",destination),("selected",target.unwrap_or("")),("file",path),("ref",reference),("op",op)]);
+    // Keep the working copy, selected commit and active bookmark within keyboard reach.
+    let regular = revisions.iter().filter(|r| r.key != "@" && Some(r.key.as_str()) != target && (r.label.to_lowercase().contains(&page.filter) || r.change.as_deref().is_some_and(|c| short(c).contains(&page.filter))));
+    let (rows, more) = page.slice(revisions.iter().find(|r| r.key == "@").into_iter().map(Some)
+        .chain(target.map(|_| None)).chain(regular.clone().filter(|r| r.key == reference).chain(regular.filter(|r| r.key != reference)).map(Some)));
+    view! {cx => <div class="revision-options"><div class="picker-results" data-url=(url) data-more=(more.to_string())>for row in rows {
+        if let Some(rev) = row {
+            if rev.key == "@" {
+                <a class="working-copy" aria-current=(if reference == "@" {"true"} else {"false"}) href=(picker_url(destination,key,"@","",""))><span class="revision-label">(&rev.label)</span><small class="revision-meta">"@"</small></a>
+            } else {
+                <a aria-current=(if rev.key == reference {"true"} else {"false"}) href=(picker_url(destination,key,&rev.key,&rev.id.hex(),""))><span class="revision-label">(&rev.label)</span>
+                    if let Some(change) = &rev.change { <small class="revision-meta" title=(change)>(short(change))</small> }
+                </a>
+            }
+        } else if let Some(id) = target {
             <a class="viewing-commit" aria-current=(if reference == id {"true"} else {"false"}) href=(picker_url(destination,key,id,id,path))><span class="revision-label">"Selected commit"</span><small class="revision-meta" title=(id)>(short(id))</small></a>
         }
-        <div class="picker-results">for rev in revisions.iter().filter(|r| r.key != "@" && Some(r.key.as_str()) != target) {
-            <a aria-current=(if rev.key == reference {"true"} else {"false"}) href=(picker_url(destination,key,&rev.key,&rev.id.hex(),""))><span class="revision-label">(&rev.label)</span>
-                if let Some(change) = &rev.change { <small class="revision-meta" title=(change)>(short(change))</small> }
-            </a>
-        }</div>
-    </div>}
+    }</div></div>}
 }
 
 #[page("/workspace-revisions")]
 pub(crate) async fn workspace_revisions(cx: &Cx) -> Result {
     let scope = selection(cx).await?;
-    let revisions = nav_revisions(&scope, "").await?;
-    let destination = match query(cx,"destination").as_deref() {Some("/issues") => "/issues", Some("/history") => "/history", _ => "/"};
+    // Continue paging the same view even if the workspace advances mid-scroll.
+    let op = match query(cx,"op") {
+        Some(op) => op,
+        None => match scope.source.heads().await?.as_slice() {
+            [head] => head.hex(),
+            _ => String::new(),
+        },
+    };
+    let revisions = if op.is_empty() { vec![] } else { nav_revisions(&scope, &op).await? };
     let file = parse_path(query(cx,"file").unwrap_or_default())?;
-    revision_options(cx,destination,&scope.key,&revisions,"",query(cx,"selected").as_deref(),file.as_internal_file_string()).await
+    revision_options(cx,picker_destination(cx),&scope.key,&revisions,&query(cx,"ref").unwrap_or_default(),query(cx,"selected").as_deref().filter(|s| !s.is_empty()),file.as_internal_file_string(),&op,PickerPage::request(cx)).await
 }
 
 path_param!(*entries);
@@ -757,15 +797,24 @@ async fn revision_identity(cx: &Cx, links: &Links, change: &str, id: &str) -> Re
     view! {cx => <a class="revision-identity mono" href=(links.commit(id,None,None))><span title=(change)>(short(change))</span> " · " <span title=(id)>(short(id))</span></a>}
 }
 
+async fn elapsed(cx: &Cx, now: i64, timestamp: jj_lib::backend::Timestamp) -> Result {
+    view! {cx => <time datetime=(date(timestamp, "%Y-%m-%dT%H:%M:%S%:z")) title=(date(timestamp, "%Y-%m-%d %H:%M %:z"))>(relative_time(now, timestamp.timestamp.0))</time>}
+}
+
 async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &RepoPath, links: &Links) -> Result<(Option<View>, View)> {
     let checkout = if let Some(scope) = scope { match scope.source.heads().await?.as_slice() {
         [head] => scope.source.workspace.working_copy_commit(scope.source.load(&head.hex()).await?.view().store_view()).map(|id| id.hex()),
         _ => None,
     } } else { None };
     let workspace = scope.map_or("", |scope| scope.choices.iter().find(|(key,_)| key == &scope.key).map_or(scope.key.as_str(), |(_,name)| name.as_str()));
-    let crumbs = breadcrumbs(cx, links, path, workspace, checkout.as_deref()).await?;
     let identity = revision_identity(cx, links, &commit.change_id().reverse_hex(), &links.id).await?;
     let item = repository::content(commit, path).await?;
+    let editing = match (&item, query(cx,"view").as_deref()) {
+        (Content::Directory(_), Some("new")) if scope.is_some() && !is_root(commit) => Some(FileMode::New),
+        (Content::Text(_), Some("edit")) if scope.is_some() => Some(FileMode::Edit),
+        _ => None,
+    };
+    let crumbs = breadcrumbs(cx, links, path, workspace, checkout.as_deref(), editing).await?;
     let mut expanded = None;
     if path.parent().is_some() {
         if let Content::Directory(entries) = &item {
@@ -779,7 +828,10 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
         }
     }
     let content = match item {
+        Content::Directory(_) if editing.is_some() => editor::file(cx,path,links,"",true).await?,
         Content::Directory(entries) => {
+            let writable = scope.is_some() && !is_root(commit);
+            let create = view! {cx => <a class="entry-name create-file" href=(links.file_view(path,"new"))><span class="entry-icon" aria-hidden="true"></span><span>"Create new file"</span></a>}?;
             let changes = repository::last_changes(commit, path, &entries).await?;
             let now = jj_lib::backend::Timestamp::now().timestamp.0;
             let mut readme = None;
@@ -809,6 +861,7 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                     <div class="panel-heading commit-summary">
                         <a href=(links.commit(&links.id, None, None))>(summary(commit))</a>
                         (identity)
+                        (elapsed(cx, now, commit.committer().timestamp).await?)
                         <a class="button directory-history" href=(links.history(0))><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"></circle><path d="M8 4v4l3 2"></path></svg>"History"</a>
                     </div>
             }?;
@@ -822,8 +875,8 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                             let timestamp = changed.committer().timestamp;
                             <tr><td><a href=(links.tree(&entry.path)) title=(&entry.name)>(file_icons::icon(cx, entry).await?)(&entry.name)</a></td>
                                 <td><a href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a></td>
-                                <td title=(date(timestamp, "%Y-%m-%d %H:%M %:z"))>(relative_time(now, timestamp.timestamp.0))</td></tr>
-                        }</tbody>
+                                <td><span class="entry-time">(elapsed(cx, now, timestamp).await?)if writable {(editor::actions(cx,links,&entry.path,entry.kind).await?)}</span></td></tr>
+                        }if writable {<tr><td colspan="3">(create)</td></tr>}</tbody>
                     </table>if entries.is_empty() { <p class="message muted">"This directory is empty."</p> }</section>
                 } else { <section class="panel" aria-label="Directory contents">
                     (header)
@@ -834,11 +887,12 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                             <li>
                                 <a class="entry-name" href=(links.tree(&entry.path)) title=(&entry.name)><span class="entry-icon">(file_icons::icon(cx, entry).await?)</span><span>(&entry.name)</span></a>
                                 <a class="entry-summary" href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a>
-                                <span class="entry-time" title=(date(timestamp, "%Y-%m-%d %H:%M %:z"))>(relative_time(now, timestamp.timestamp.0))</span>
+                                <span class="entry-time">(elapsed(cx, now, timestamp).await?)if writable {(editor::actions(cx,links,&entry.path,entry.kind).await?)}</span>
                             </li>
-                        }
+                        }if writable {<li>(create)</li>}
                     </ul>
                 </section> }
+                if writable && !entries.is_empty() { (editor::action_menu(cx).await?) }
                 if let Some((name, rendered)) = readme {
                     <section class="panel readme"><h2 class="panel-heading">(name)</h2>
                         <div class="prose">(rendered)</div>
@@ -846,7 +900,7 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
                 }
             }?
         }
-        Content::Text(text) if scope.is_some() && query(cx,"view").as_deref() == Some("edit") => editor::file(cx, path, links, &text).await?,
+        Content::Text(text) if editing.is_some() => editor::file(cx, path, links, &text,false).await?,
         Content::Text(text) => {
             const LINE_LIMIT: usize = 10_000;
             let is_md = editor::is_markdown(path);
@@ -893,7 +947,7 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
 
 fn relative_time(now: i64, modified: i64) -> String {
     let seconds = now.abs_diff(modified) / 1000;
-    for (unit, scale) in [("year", 365 * 86400), ("month", 30 * 86400), ("week", 7 * 86400), ("day", 86400), ("hr", 3600), ("min", 60)] {
+    for (unit, scale) in [("year", 365 * 86400), ("month", 30 * 86400), ("week", 7 * 86400), ("day", 86400), ("hour", 3600), ("minute", 60)] {
         if seconds >= scale {
             let count = seconds / scale;
             let label = format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
@@ -1235,15 +1289,12 @@ async fn shell_layout(
                         <details class="switcher" id="workspace-selector"><summary class="button" aria-label="Select workspace and revision" aria-keyshortcuts="/" title="Select workspace and revision (/)"><span>if !key.is_empty() { (workspace) " / " (label) } else if !id.is_empty() { "Commit " (short(id)) } else { "Select workspace" }</span> " ▾"</summary>
                             <div class="switch-options workspace-options">
                                 <input class="picker-filter" type="search" aria-label="Filter workspaces" placeholder="Filter workspaces…" autocomplete="off">
-                                if !key.is_empty() { (workspace_option(cx,key,workspace,destination,true,pinned,&selected_path).await?) }
-                                <div class="picker-results">for (choice, name) in choices.iter().filter(|(choice,_)| choice != key) {
-                                    (workspace_option(cx,choice,name,destination,false,pinned,&selected_path).await?)
-                                }</div>
+                                (workspace_options(cx,choices,key,destination,pinned,&selected_path,PickerPage::default()).await?)
                                 (selector_action(cx,"create","Create empty workspace…",key,"",destination).await?)
                             </div>
                             <div class="switch-options revision-pane" id="revision-pane" hidden="hidden" aria-label="Workspace revisions">
                                 <div class="revision-filter-row"><button type="button" class="revision-back" aria-label="Back to workspaces">"‹"</button><input class="picker-filter" type="search" aria-label="Filter bookmarks" placeholder="Filter bookmarks" autocomplete="off"></div><div class="revision-body" data-current=(key)>
-                                    if !key.is_empty() { (revision_options(cx,destination,key,revisions,reference,Some(pinned).filter(|s| !s.is_empty()),&selected_path).await?) }
+                                    if !key.is_empty() { (revision_options(cx,destination,key,revisions,reference,Some(pinned).filter(|s| !s.is_empty()),&selected_path,links.map_or("", |l| l.op.as_str()),PickerPage::default()).await?) }
                                 </div>
                             </div>
                         </details>
@@ -1291,23 +1342,34 @@ async fn section_path(cx: &Cx, root: &str, url: &str, current: Option<&str>) -> 
     </nav> }
 }
 
-async fn breadcrumbs(cx: &Cx, links: &Links, path: &RepoPath, workspace: &str, checkout: Option<&str>) -> Result {
+#[derive(Copy, Clone, PartialEq)]
+enum FileMode { New, Edit }
+
+async fn breadcrumbs(cx: &Cx, links: &Links, path: &RepoPath, workspace: &str, checkout: Option<&str>, editing: Option<FileMode>) -> Result {
+    use crate::components::text_input;
     let mut parts = Vec::new();
     let mut current = RepoPathBuf::root();
     for component in path.components() {
         current = current.join(component);
         parts.push((component.as_internal_str(), links.tree(&current)));
     }
+    let filename = if editing == Some(FileMode::Edit) { parts.pop().map_or("", |(name, _)| name) } else { "" };
     view! { cx =>
         <div class="toolbar path-bar">
             <nav class="breadcrumb" aria-label="Repository path">
                 <a href=(links.tree(RepoPath::root()))>"Files"</a>
                 for (index, (name, url)) in parts.iter().enumerate() {
-                    <span class="muted">" / "</span>if index + 1 == parts.len() {
+                    <span class="muted">" / "</span>if editing.is_none() && index + 1 == parts.len() {
                         <h1 class="path-title" aria-current="page">(name)</h1>
                     } else { <a href=(url)>(name)</a> }
                 }
+                if editing.is_some() {
+                    <span class="muted">" / "</span>
+                    text_input(attrs: attributes! { form="file-editor" name="filename" class="breadcrumb-filename" required="required" aria-label="File name" placeholder="File name" value=(filename) })
+                }
             </nav>
+            if editing.is_some() { <div class="file-commit-actions"><a class="button" href=(links.tree(path))>"Cancel"</a>
+                button(attrs: attributes! { form="file-editor" name="commit" class="primary" type="submit" }, "Commit changes")</div> }
             if let Some(expected) = checkout.filter(|id| *id != links.id) {
                 button(attrs: attributes! { class="wc-control" type="button" popovertarget="wc-actions" }, "Working Copy ▾")
                 <div popover="auto" id="wc-actions" class="switch-options"><small>(workspace) " · " <code title=(&links.id)>(short(&links.id))</code></small>
@@ -1410,7 +1472,7 @@ fn link(path: &str, pairs: &[(&str, &str)]) -> String {
     }
 }
 
-fn query(cx: &Cx, name: &str) -> Option<String> {
+pub(super) fn query(cx: &Cx, name: &str) -> Option<String> {
     form_urlencoded::parse(uri(cx).query()?.as_bytes())
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
@@ -1436,32 +1498,5 @@ impl NodeViewParts for SafeMarkdown {
 }
 
 fn markdown(text: &str) -> SafeMarkdown {
-    let (mut output, text) = frontmatter::split(text).unwrap_or_else(|| (String::new(), text));
-    let mut parser = Parser::new_ext(
-        text,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    )
-    .filter_map(|event| match event {
-        Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
-        // README content cannot embed resources or supply arbitrary hrefs.
-        Event::Start(Tag::Image { .. } | Tag::Link { .. })
-        | Event::End(TagEnd::Image | TagEnd::Link) => None,
-        other => Some(other),
-    });
-    let rendered = std::iter::from_fn(|| match parser.next()? {
-        Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info))) => {
-            let mut code = String::new();
-            for event in parser.by_ref() {
-                match event {
-                    Event::Text(chunk) => code.push_str(&chunk),
-                    Event::End(TagEnd::CodeBlock) => break,
-                    _ => (),
-                }
-            }
-            Some(Event::Html(syntax::fence(&info, &code).into()))
-        }
-        other => Some(other),
-    });
-    html::push_html(&mut output, rendered);
-    SafeMarkdown(output)
+    SafeMarkdown(garnet_markdown::render(text, syntax::fence))
 }

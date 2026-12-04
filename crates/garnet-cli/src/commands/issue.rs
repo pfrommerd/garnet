@@ -178,9 +178,12 @@ pub(crate) async fn run(
         };
         let tags = query.tags();
         for id in ids {
-            let d = garnet_issues::document(&commit, &id)
+            let Some(d) = garnet_issues::issue_description(&commit, &id)
                 .await
-                .map_err(user_error)?;
+                .map_err(user_error)?
+            else {
+                continue;
+            };
             if d.matches(query.get("author"), query.get("status"), &tags) {
                 writeln!(
                     ui.stdout(),
@@ -227,12 +230,15 @@ pub(crate) async fn run(
                 d.tags.join(", "),
                 d.description
             )?;
-            for (i, (author, date, body)) in d.comments.iter().enumerate() {
+            for (i, comment) in d.comments.iter().enumerate() {
                 writeln!(
                     out,
-                    "\nComment {} · {author} · {date}{}\n{body}",
+                    "\nComment {} · {} · {}{}\n{}",
                     i + 1,
-                    history[i + 1].label()
+                    comment.author,
+                    comment.created,
+                    history[i + 1].label(),
+                    comment.body
                 )?;
             }
             return Ok(());
@@ -267,7 +273,7 @@ pub(crate) async fn run(
                         &d.comments
                             .get(index)
                             .ok_or_else(|| user_error("Unknown comment"))?
-                            .2,
+                            .body,
                     )?
                 }
             };

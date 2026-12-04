@@ -124,7 +124,10 @@ impl Sources {
                 .await
             }
             #[cfg(test)]
-            Self::Single(..) => Err(not_found().into()),
+            Self::Single(loader, _) => {
+                let loader = loader.clone();
+                local_query(move || async move { garnet_repo::file_edit::save(&loader, workspace, edit).await.map_err(|e| bad_request(e.to_string()).into()) }).await
+            }
         }
     }
     pub async fn workspace(&self, key: &str) -> Result<Arc<dyn garnet_repo::Workspace>> {

@@ -63,7 +63,7 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
             return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(&doc.title)).await?)</div>
                 <article class="panel"><div class="panel-heading"><span class="issue-state">(if doc.closed {"Closed"} else {"Open"})</span> " " (&doc.author) " " (&doc.created)
                 for tag in &doc.tags { " " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a> }</div><div class="prose">(markdown(&doc.description))</div></article>
-                for (i,(author,date,body)) in doc.comments.iter().enumerate() { <article class="panel" id=(format!("comment-{}",i+1))><div class="panel-heading">(author) " · " (date)</div><div class="prose">(markdown(body))</div></article> }
+                for (i,comment) in doc.comments.iter().enumerate() { <article class="panel" id=(format!("comment-{}",i+1))><div class="panel-heading">(&comment.author) " · " (&comment.created)</div><div class="prose">(markdown(&comment.body))</div></article> }
             };
         };
         let attribution = repository::local_query({
@@ -79,10 +79,10 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
         </div></div>
         <article class="panel"><div class="panel-heading"><span class=(if doc.closed{"issue-state closed"}else{"issue-state"})>(if doc.closed{"Closed"}else{"Open"})</span> " " (&doc.author) " " (&doc.created) <small class="muted">(attribution[0].label())</small>
         for tag in &doc.tags {" " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a>}</div><div class="prose">(markdown(&doc.description))</div></article>
-        for (i,(author,date,body)) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
-            <details class="comment-edit"><summary class="panel-heading"><span>(author) " · " (date) <small class="muted">(attribution[i+1].label())</small></span><span class="button flat-tab">"Edit comment"</span></summary>
-                <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)>(editor::composer(cx,body,"Edit comment",4,true).await?)<div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" }, "Save comment")</div></form>
-            </details><div class="prose">(markdown(body))</div></article>}
+        for (i,comment) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
+            <details class="comment-edit"><summary class="panel-heading"><span>(&comment.author) " · " (&comment.created) <small class="muted">(attribution[i+1].label())</small></span><span class="button flat-tab">"Edit comment"</span></summary>
+                <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)>(editor::composer(cx,&comment.body,"Edit comment",4,true).await?)<div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" }, "Save comment")</div></form>
+            </details><div class="prose">(markdown(&comment.body))</div></article>}
         <form class="issue-editor issue-compose" method="post" action="/issues">(hidden(cx,links,&id).await?)(editor::composer(cx,"","Add a comment",4,true).await?)
             <div class="issue-actions">
                 button(attrs: attributes! { class=(if doc.closed {""} else {"issue-positive"}) form="issue-state-form" name="action" value=(state_action) }, (state_label))
@@ -91,8 +91,7 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
         </form>
         <div class="issue-actions"><details><summary class="button issue-danger">"Delete issue"</summary><form method="post" action="/issues">(hidden(cx,links,&id).await?)<p>"Delete this issue and its comments?"</p>button(attrs: attributes! { class="issue-danger" name="action" value="delete" }, "Confirm deletion")</form></details></div>};
     }
-    let text = query(cx, "q")
-        .unwrap_or_else(|| query(cx, "state").map_or(String::new(), |s| format!(":status: {s}")));
+    let text = query(cx, "q").unwrap_or_default();
     let text = match query(cx, "tag").filter(|tag| !tag.is_empty()) {
         Some(tag) => Query::parse(&text).with("tag", &tag),
         None => text,
@@ -108,20 +107,19 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
     } else {
         None
     };
-    let ids = match issue_ids(cx, links, &Query::default()).await {
-        Ok(ids) => ids,
-        // A plain jj repository may have no workspace search service.
-        Err(_) => garnet_issues::ids(commit)
-            .await
-            .map_err(|e| bad_request(e.to_string()))?,
-    };
+    let ids = garnet_issues::ids(commit).await.map_err(|e| bad_request(e.to_string()))?;
     let mut authors = std::collections::BTreeSet::new();
     let mut available_tags = std::collections::BTreeMap::new();
     let mut rows = vec![];
     let mut counts = [0; 2];
     for id in &ids {
-        let doc = document(commit, id).await?;
-        if filtered && workspace.is_empty() && ![&doc.title,&doc.description].into_iter().chain(doc.comments.iter().map(|(_,_,body)| body)).any(|s| s.to_lowercase().contains(&q.text.to_lowercase())) { continue; }
+        let doc = if filtered && workspace.is_empty() {
+            document(commit, id).await?
+        } else {
+            let Some(doc) = garnet_issues::issue_description(commit, id).await.map_err(|e| bad_request(e.to_string()))? else { continue; };
+            doc
+        };
+        if filtered && workspace.is_empty() && ![&doc.title,&doc.description].into_iter().chain(doc.comments.iter().map(|c| &c.body)).any(|s| s.to_lowercase().contains(&q.text.to_lowercase())) { continue; }
         if !doc.author.is_empty() {
             authors.insert(doc.author.clone());
         }

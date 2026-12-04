@@ -2159,8 +2159,16 @@ dependencies = [
  "futures",
  "garnet-repo",
  "jj-lib",
- "rand 0.9.5",
  "type-safe-id",
+]
+
+[[package]]
+name = "garnet-markdown"
+version = "0.1.0"
+dependencies = [
+ "pulldown-cmark",
+ "pulldown-cmark-escape",
+ "serde_yaml_ng",
 ]
 
 [[package]]
@@ -2234,12 +2242,11 @@ dependencies = [
  "arborium-highlight",
  "futures",
  "garnet-issues",
+ "garnet-markdown",
  "garnet-repo",
  "jj-lib",
- "pulldown-cmark",
  "regex",
  "serde",
- "serde_yaml_ng",
  "similar",
  "tempfile",
  "tokio",

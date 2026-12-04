@@ -36,7 +36,6 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         id
     );
     let index = "workspaces/by-name/demo".into();
-    let old_index = "workspace_names/demo".into();
     assert_eq!(
         objects
             .get(&index)
@@ -48,9 +47,6 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
             .as_ref(),
         id.to_string().as_bytes()
     );
-    assert!(objects.get(&old_index).await.is_err());
-    // Simulate a store from before the name-index layout change.
-    objects.rename(&index, &old_index).await.unwrap();
     assert!(
         repo.create_workspace(
             "demo",
@@ -84,7 +80,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     assert_eq!(repo.list_workspaces().await.unwrap(), [info]);
     assert!(objects.get(&"workspaces/demo/info".into()).await.is_err());
     repo.abandon_workspace(id).await.unwrap();
-    assert!(objects.get(&old_index).await.is_err());
+    assert!(objects.get(&index).await.is_err());
     let recreated = repo
         .create_workspace(
             "demo",

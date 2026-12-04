@@ -44,9 +44,6 @@ impl CommitAliases for S3Backend {
         let Some(data) = self.odb().map_commit(id).await.map_err(io::Error::other)? else {
             return Ok(None);
         };
-        if !NativeCommit::is_native(&data) {
-            return Ok(None);
-        }
         Ok(NativeCommit::decode(&data)?
             .git_signature()?
             .map(|s| (s.data, s.sig)))

@@ -221,6 +221,85 @@ fn post_form(addr: &str, path: &str, fields: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn web_and_cli_use_the_same_agent_profiles() {
+    use garnet_store::local;
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::op_store::RefTarget;
+    use jj_lib::ref_name::{RefName, WorkspaceName};
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPathBuf;
+
+    let env = Env::new();
+    let cwd = env.root.path();
+    let url = format!("file://{}", cwd.join("store").display());
+    env.run(cwd, &["-S", &url, "workspace", "create", "agents-test"]);
+    let entries = env.run(cwd, &["-S", &url, "workspace", "list", "--full"]);
+    let ws = entries
+        .split('\t')
+        .next()
+        .unwrap()
+        .trim_start_matches(['@', ' ']);
+    let state = cwd.join("agent-state");
+    local::write_repo_dir(&state, &url, &garnet_store::op_heads::workspace_log(ws)).unwrap();
+    let id = env.runtime.block_on(async {
+        let loader = local::load_repo_loader(&env.settings(), &state).unwrap();
+        let repo = loader.load_at_head(None).await.unwrap();
+        let root = repo.store().root_commit();
+        let mut tree = MergedTreeBuilder::new(root.tree());
+        let path = RepoPathBuf::from_internal_string(".agents/builder/info.kdl").unwrap();
+        let mut bytes = &b"name \"Build Bot\"\nemail \"bot@example.org\"\nkind \"machine\"\n"[..];
+        let id = repo.store().write_file(&path, &mut bytes).await.unwrap();
+        tree.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        let mut tx = repo.start_transaction();
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![root.id().clone()], tree.write_tree().await.unwrap())
+            .set_description("Add builder profile\n\nCo-authored-by: Recorded Builder <bot@example.org>\n")
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut()
+            .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), commit.id().clone())
+            .unwrap();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new("main"),
+            RefTarget::normal(commit.id().clone()),
+        );
+        tx.commit("add agent").await.unwrap();
+        commit.id().hex()
+    });
+
+    let agents = |args: &[&str]| {
+        let mut command = vec!["-S", url.as_str(), "-W", ws];
+        command.extend_from_slice(args);
+        env.run(cwd, &command)
+    };
+    let listing = agents(&["a"]);
+    assert!(listing.contains("builder  Build Bot <bot@example.org>  machine"));
+    assert_eq!(listing, agents(&["agents", "list", "-r", "main"]));
+    assert_eq!(listing, agents(&["agents", "show", "builder", "-r", &id]));
+    assert!(agents(&["a", "-r", "root()"]).is_empty());
+    let missing = env.command(cwd, &["-S", &url, "-W", ws, "a", "show", "build"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No agent with that username"));
+
+    let (_server, addr) = start_web(&env, cwd, &["-S", &url, "-W", ws, "web"]);
+    let roster = web_get(&addr, &format!("/agents/{id}"));
+    assert!(roster.contains("Build Bot") && roster.contains("bot@example.org"));
+    let history = web_get(&addr, &format!("/history/{id}"));
+    assert!(history.contains("Add builder profile") && history.contains(">builder,</span>"));
+}
+
+#[test]
 fn web_browses_a_store_and_a_mounted_workspace() {
     use garnet_store::local;
     use jj_lib::backend::{CopyId, TreeValue};
@@ -239,7 +318,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         let (_server, addr) = start_web(&env, env.root.path(), &["web", "--store", &url]);
         assert!(!web_get(&addr, "/").contains("Directory contents"));
         let issues = web_get(&addr, "/issues");
-        assert!(issues.contains("New issue") && issues.contains("disabled=\"disabled\""));
+        assert!(issues.contains("Create Issue") && issues.contains("disabled=\"disabled\""));
         let created = post_form(
             &addr,
             "/selector",
@@ -427,6 +506,16 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                     &search.replace("type%3Aissue+status%3Aclosed+tag%3Abackend", "type%3Afile"),
                 );
                 assert!(files.contains("No matches."));
+                // File matches render as highlighted source excerpts, one card per file.
+                let hits = web_get(
+                    &addr,
+                    &search.replace("type%3Aissue+status%3Aclosed+tag%3Abackend+needle", "type%3Afile+Updated"),
+                );
+                let card = hits.split_once("class=\"panel search-hit\"").unwrap_or_else(|| panic!("{hits}")).1;
+                assert!(card.contains(">docs/example.txt</a>") && card.contains("1 match<"), "{card}");
+                assert!(card.contains("data-source-path=\"docs/example.txt\"") && card.contains("<template data-version=\"new\">Updated in browser</template>"));
+                assert!(card.contains("<li class=\"match\">") && card.contains("view=code#L1\""));
+                assert!(card.contains("data-new=\"0\" data-search-runs=\"0:7\">Updated in browser</code>"), "{card}");
                 revision = base.to_string();
             }
             detail = post_form(
@@ -830,6 +919,44 @@ fn global_store_operates_on_one_workspace_without_a_daemon() {
             .status
             .success()
     );
+}
+
+#[test]
+fn gndb_repository_follows_direct_cli_writes() {
+    let mut env = Env::new();
+    let cwd = env.root.path().to_owned();
+    let db = cwd.join("repo.gndb");
+    let url = url::Url::from_file_path(&db).unwrap().to_string();
+    env.run(&cwd, &["-S", &url, "workspace", "create", "demo"]);
+    assert!(db.is_file());
+
+    let mount = env.start_daemon_with_store("mounted", "demo", false, url.clone());
+    env.run(
+        &cwd,
+        &[
+            "-S",
+            &url,
+            "-W",
+            "demo",
+            "new",
+            "root()",
+            "-m",
+            "written directly",
+        ],
+    );
+    let latest = &["log", "--no-graph", "-r", "all()", "-T", "description"];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = env.run(&mount, latest);
+        if log.contains("written directly") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon still sees {log:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

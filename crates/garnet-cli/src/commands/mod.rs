@@ -15,6 +15,7 @@
 mod abandon;
 mod absorb;
 mod acl;
+mod agents;
 mod arrange;
 #[cfg(feature = "bench")]
 mod bench;
@@ -102,6 +103,8 @@ enum Command {
     Absorb(absorb::AbsorbArgs),
     #[command(subcommand)]
     Acl(acl::AclCommand),
+    #[command(visible_alias = "a")]
+    Agents(agents::AgentsArgs),
     Arrange(arrange::ArrangeArgs),
     #[cfg(feature = "bench")]
     #[command(subcommand)]
@@ -180,6 +183,7 @@ pub async fn run_command(ui: &mut Ui, command_helper: &CommandHelper) -> Result<
         Command::Abandon(args) => abandon::cmd_abandon(ui, command_helper, args).await,
         Command::Absorb(args) => absorb::cmd_absorb(ui, command_helper, args).await,
         Command::Acl(args) => acl::cmd_acl(ui, command_helper, args).await,
+        Command::Agents(args) => agents::run(ui, command_helper, args).await,
         #[cfg(feature = "bench")]
         Command::Bench(args) => bench::cmd_bench(ui, command_helper, args).await,
         Command::Bisect(args) => bisect::cmd_bisect(ui, command_helper, args).await,

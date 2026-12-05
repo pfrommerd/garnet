@@ -35,6 +35,7 @@ garnet-repo.workspace = true
 garnet-store.workspace = true
 garnet-web.workspace = true
 garnet-issues.workspace = true
+garnet-agents.workspace = true
 jj-lib.workspace = true
 
 ansi-to-tui = "8.0.1"

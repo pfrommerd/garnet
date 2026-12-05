@@ -17,6 +17,7 @@ async-trait.workspace = true
 bytes.workspace = true
 bincode = "1.3"
 blake3.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures.workspace = true
 # Pin boundary selection for stable chunk reuse across writers.
 fastcdc = { version = "=3.2.1", features = ["futures"] }
@@ -27,6 +28,7 @@ jj-lib.workspace = true
 notify = "8"
 object_store.workspace = true
 rand.workspace = true
+redb = "5.0.1"
 rkyv.workspace = true
 serde.workspace = true
 serde_with.workspace = true

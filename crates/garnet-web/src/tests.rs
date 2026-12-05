@@ -11,6 +11,8 @@ use jj_lib::workspace::Workspace;
 use topcoat::router::request::Request;
 use topcoat::router::{Body, Router, StatusCode, to_bytes};
 
+mod agents;
+mod attribution;
 mod file_actions;
 
 const HOST: &str = "127.0.0.1:12345";
@@ -95,8 +97,12 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
         assert!(remaining.contains(&commit_path));
         let detail = request(&app, &format!("{commit_path}?workspace={}", garnet_repo::WorkspaceId::from([1;16])), StatusCode::OK).await;
         assert!(detail.contains(&path) && detail.contains(version.description()));
+        assert!(detail.contains(">Authored by</span>") && detail.contains(">Committed by</span>"));
     }
     assert_eq!(page.matches(">Current<").count(), 1);
+    // Each version names its committer, even one who is also the author.
+    assert_eq!(page.matches("<span>committed by</span>").count(), versions.len());
+    assert!(page.contains(">unknown</span>") && !page.contains("<span>committed</span>"));
     assert!(!page.contains(&format!("/commit/{}", root.id().hex())));
     let old = request(&app, &format!("{path}?op={original_op}"), StatusCode::OK).await;
     assert!(old.contains("Original version") && !old.contains("amendment"));
@@ -211,7 +217,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(historical.contains("Go to working copy"));
     let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
     assert!(
-        editor.contains("Create issue")
+        editor.contains("Create Issue")
             && editor.contains("name=\"title\"")
             && editor.contains(&id)
     );
@@ -331,7 +337,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(
         !home.split_once("<main>").unwrap().1.contains("<script")
             && home.contains("src=\"/navigation.js\"")
-            && !home.contains("<img")
+            && !home.split_once("class=\"panel readme\"").unwrap().1.contains("<img")
             && !home.contains("javascript:"),
         "{home}"
     );
@@ -407,7 +413,9 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
             && history.contains("Add first files")
             && history.contains("Beginning of history")
             && !history.contains("1970-01-01")
-            && history.contains(&format!("<span title=\"{}\">", commit.change_id().reverse_hex())),
+            && history.contains(&format!("data-copy=\"{}\" aria-label=\"Copy change ID\"", commit.change_id().reverse_hex()))
+            && history.contains(&format!("data-copy=\"{id}\" aria-label=\"Copy commit ID\""))
+            && history.contains(&format!("class=\"button browse-code\" href=\"/tree/{id}")),
         "{history}"
     );
     let root_id = parent.id().hex();
@@ -423,9 +431,32 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     )
     .await;
     assert!(
-        diff.contains("Comparing against parent") && diff.contains("+<span data-new=\"0\">&lt;example&gt;</span>"),
+        diff.contains("from parent") && diff.contains("+<span data-new=\"0\">&lt;example&gt;</span>"),
         "{diff}"
     );
+    // The card ends with totals for the whole comparison; a rule separates it
+    // from the changed-files tree and the selected file's diff.
+    let (card, viewer) = diff.split_once("<hr class=\"diff-rule\">").unwrap();
+    assert!(card.contains("<strong>7</strong> files changed") && card.contains("class=\"additions\">+"));
+    assert!(!card.contains("diff-tree") && !card.contains("(partial)"));
+    let tree = viewer.split_once("class=\"diff-tree\"").unwrap().1.split_once("</nav>").unwrap().0;
+    assert_eq!(tree.matches("<a href=").count(), 7);
+    assert_eq!(tree.matches("aria-current=\"page\"").count(), 1);
+    assert!(tree.contains("title=\"src\"") && tree.contains("title=\".issues\"") && !tree.contains("title=\"docs"));
+    let selected = tree.split("<a href=").find(|link| link.contains("aria-current=\"page\"")).unwrap();
+    assert!(selected.contains("a + &amp;?.txt") && selected.starts_with("\"#diff-") && selected.contains("diff-status added"));
+    assert!(tree.find("title=\"src\"").unwrap() < tree.find("README.md (added)").unwrap());
+    // Every changed file's diff is on the page; the tree links jump to them.
+    assert_eq!(viewer.matches("class=\"panel patch\"").count(), 7);
+    for index in 0..7 {
+        assert!(tree.contains(&format!("href=\"#diff-{index}\"")) && viewer.contains(&format!("id=\"diff-{index}\"")));
+    }
+    assert!(viewer.contains("# Welcome") && viewer.contains("Binary file") && !viewer.contains("Load this diff"));
+    // Diffs are stacked in the tree's order: directories before the files beside them.
+    let anchors = |html: &str, prefix: &str| html.split(prefix).skip(1).map(|rest| rest.split('"').next().unwrap().to_owned()).collect::<Vec<_>>();
+    let listed = anchors(tree, "href=\"#");
+    assert_eq!(listed, anchors(viewer.split_once("class=\"diff-files\"").unwrap().1, "class=\"panel patch\" id=\""));
+    assert_ne!(listed, (0..7).map(|index| format!("diff-{index}")).collect::<Vec<_>>());
     request(
         &app,
         &format!("/tree/{id}?path=../bad"),

@@ -60,20 +60,35 @@ pub(crate) async fn read_commit(store: &Arc<Store>, hex: &str) -> Result<Commit>
 }
 
 impl Sources {
+    pub fn attribution_records(&self) -> Option<Arc<dyn garnet_repo::records::NativeObjects>> {
+        match self {
+            Self::Catalog { repository, .. } => Some(repository.aliases()),
+            #[cfg(test)] Self::Single(..) => None,
+        }
+    }
+
+    pub async fn detached_commit(&self, id: &str) -> Result<Commit> {
+        let store = match self {
+            Self::Catalog { repository, settings } => repository.import_store(settings)
+                .map_err(|e| read_error(std::io::Error::other(e)))?,
+            #[cfg(test)] Self::Single(loader, _) => loader.store().clone(),
+        };
+        read_commit(&store, id).await
+    }
+
     pub async fn detached(&self, id: &str) -> Result<(Commit, Vec<(String, String)>)> {
-        let (store, choices) = match self {
-            Self::Catalog { repository, settings } => {
-                let store = repository.import_store(settings).map_err(|e| read_error(std::io::Error::other(e)))?;
+        let commit = self.detached_commit(id).await?;
+        let choices = match self {
+            Self::Catalog { repository, .. } => {
                 let repository = repository.clone();
-                let choices = local_query(move || async move {
+                local_query(move || async move {
                     Ok(repository.list().await.map_err(|e| read_error(std::io::Error::other(e)))?
                         .into_iter().filter(|e| e.reachable).map(|e| (workspace_key(e.id), e.name)).collect())
-                }).await?;
-                (store, choices)
+                }).await?
             }
-            #[cfg(test)] Self::Single(loader, ws) => (loader.store().clone(), vec![(ws.to_string(), "Test".into())]),
+            #[cfg(test)] Self::Single(_, ws) => vec![(ws.to_string(), "Test".into())],
         };
-        Ok((read_commit(&store, id).await?, choices))
+        Ok((commit, choices))
     }
     pub async fn create_workspace(
         &self,
@@ -499,6 +514,8 @@ pub(crate) async fn content(commit: &Commit, path: &RepoPath) -> Result<Content>
     }
 }
 
+const TOO_LARGE: &str = "File exceeds the preview size limit.";
+
 async fn preview(
     store: &Arc<Store>,
     path: &RepoPath,
@@ -515,7 +532,7 @@ async fn preview(
                 .await
                 .map_err(read_error)?;
             if contents.len() as u64 > limit {
-                Ok(Err("File exceeds the preview size limit."))
+                Ok(Err(TOO_LARGE))
             } else if contents.contains(&0) {
                 Ok(Err("Binary file; no text preview available."))
             } else {
@@ -637,6 +654,8 @@ pub(crate) async fn history(
 pub(crate) struct Change {
     pub path: RepoPathBuf,
     pub status: &'static str,
+    /// `None` once the page's diff budget is spent; the file can be requested by path.
+    pub patch: Option<std::result::Result<Patch, &'static str>>,
 }
 
 pub(crate) enum PatchRow {
@@ -654,9 +673,15 @@ pub(crate) struct Patch {
 }
 
 pub(crate) struct Changes {
+    /// At most `FILE_LIMIT` paths, plus the selected one if it lies beyond.
     pub files: Vec<Change>,
     pub truncated: bool,
-    pub patch: Option<(RepoPathBuf, std::result::Result<Patch, &'static str>)>,
+    /// Totals for the whole comparison, not just the listed or selected files.
+    pub total: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// Line totals omit files that were too large or arrived after the time budget.
+    pub partial: bool,
 }
 
 pub(crate) async fn changes(
@@ -664,26 +689,41 @@ pub(crate) async fn changes(
     parent: Option<&Commit>,
     selected: Option<&RepoPath>,
 ) -> Result<Changes> {
-    const FILE_LIMIT: usize = 250;
+    const FILE_LIMIT: usize = 1000;
+    // One page renders every listed diff, so bound its size and the time to build it.
+    const ROW_LIMIT: usize = 20_000;
     let mut files = Vec::new();
-    let mut patch = None;
     let mut truncated = false;
+    let (mut total, mut added, mut removed, mut partial) = (0, 0, 0, false);
+    let (mut rows, mut found) = (0, false);
+    let start = Instant::now();
+    let stats_budget = start + Duration::from_millis(500);
+    let patch_budget = start + Duration::from_millis(1500);
     if let Some(parent) = parent {
         let mut diff = parent.tree().diff(&commit.tree(), &EverythingMatcher);
         while let Some(entry) = diff.next().await {
-            if files.len() == FILE_LIMIT {
-                truncated = true;
-                break;
-            }
             let values = entry.values.map_err(read_error)?;
-            if selected.map_or(files.is_empty(), |path| path == entry.path.as_ref()) {
-                let path = entry.path.clone();
-                patch = Some((
-                    path,
-                    unified_diff(commit.store(), &entry.path, &values.before, &values.after)
-                        .await?,
-                ));
+            let is_selected = selected.is_some_and(|path| path == entry.path.as_ref());
+            found |= is_selected;
+            total += 1;
+            if Instant::now() > stats_budget {
+                partial = true;
+            } else {
+                match line_changes(commit.store(), &entry.path, &values.before, &values.after).await? {
+                    Some((plus, minus)) => { added += plus; removed += minus; }
+                    None => partial = true,
+                }
             }
+            // Keep counting past the limit, and keep the requested file reachable.
+            if files.len() >= FILE_LIMIT && !is_selected {
+                truncated = true;
+                continue;
+            }
+            let patch = if is_selected || (rows < ROW_LIMIT && Instant::now() < patch_budget) {
+                let patch = unified_diff(commit.store(), &entry.path, &values.before, &values.after).await?;
+                rows += patch.as_ref().map_or(0, |patch| patch.rows.len());
+                Some(patch)
+            } else { None };
             let status = if !values.before.is_resolved() || !values.after.is_resolved() {
                 "Conflict"
             } else if values.before.is_absent() {
@@ -693,20 +733,49 @@ pub(crate) async fn changes(
             } else {
                 "Modified"
             };
-            files.push(Change {
-                path: entry.path,
-                status,
-            });
+            files.push(Change { path: entry.path, status, patch });
         }
     }
-    if selected.is_some() && patch.is_none() {
+    if selected.is_some() && !found {
         return Err(not_found().into());
     }
-    Ok(Changes {
-        files,
-        truncated,
-        patch,
-    })
+    Ok(Changes { files, truncated, total, added, removed, partial })
+}
+
+const STATS_LIMIT: u64 = 1024 * 1024;
+
+/// Added and removed lines for one path; `None` if a side exceeds the size limit.
+/// Binary, conflicted, and metadata-only changes contribute no lines.
+async fn line_changes(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    before: &MergedTreeValue,
+    after: &MergedTreeValue,
+) -> Result<Option<(usize, usize)>> {
+    let mut sides = Vec::new();
+    for value in [before, after] {
+        match preview(store, path, value, STATS_LIMIT).await? {
+            Ok(text) => sides.push(text),
+            Err(TOO_LARGE) => return Ok(None),
+            Err(_) => return Ok(Some((0, 0))),
+        }
+    }
+    let (before, after) = (&sides[0], &sides[1]);
+    if before.is_empty() || after.is_empty() {
+        return Ok(Some((after.lines().count(), before.lines().count())));
+    }
+    let diff = TextDiff::configure()
+        .deadline(Instant::now() + Duration::from_millis(50))
+        .diff_lines(before.as_str(), after.as_str());
+    let (mut added, mut removed) = (0, 0);
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    Ok(Some((added, removed)))
 }
 
 async fn unified_diff(
@@ -776,7 +845,7 @@ pub(crate) fn date(timestamp: Timestamp, format: &str) -> String {
         .unwrap_or_else(|_| "Unknown date".to_owned())
 }
 
-fn read_error(error: impl std::error::Error + Send + Sync + 'static) -> topcoat::Error {
+pub(crate) fn read_error(error: impl std::error::Error + Send + Sync + 'static) -> topcoat::Error {
     tracing::debug!(%error, "repository read failed");
     internal_server_error(std::io::Error::other("Could not read the repository")).into()
 }

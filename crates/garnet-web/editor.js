@@ -39,7 +39,7 @@ async function paintLines(path,text,cells,lineNumber) {
     if (!lines) return;
     cells.forEach((cell,i) => {
         const html = lines[lineNumber(cell,i)];
-        if (html?.includes('<a-')) nearViewport(cell, () => { cell.innerHTML = html; });
+        if (html?.includes('<a-')) nearViewport(cell, () => { cell.innerHTML = html; markSearchRuns(cell); });
     });
 }
 function highlightPreviews(root) {
@@ -49,7 +49,7 @@ function highlightPreviews(root) {
             if (block.matches('code')) {
                 renderLocal({kind:'fence',language:block.dataset.fenceLanguage,text:block.textContent})
                     .then(html => { if (html) block.innerHTML = html; }).catch(()=>{});
-            } else if (block.matches('.source')) {
+            } else if (block.matches('.source') && !block.querySelector('template[data-version]')) {
                 const cells = [...block.querySelectorAll('li > code')];
                 paintLines(path,cells.map(cell=>cell.textContent).join('\n'),cells,(_,i)=>i).catch(()=>{});
             } else {

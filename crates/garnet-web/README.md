@@ -38,17 +38,57 @@ conflicted, select a bookmark explicitly. Code, History, and Issues share the sa
 | Pinned commit, no workspace | `/tree/<commit-id>` |
 | Pinned commit with workspace context | `/tree/<commit-id>?workspace=<WS-ID>` |
 
+**Agents** uses the same target syntax with `/agents`. Each immediate directory
+under `.agents/` defines one profile, with the directory name as its exact,
+case-sensitive username. For example, `.agents/release-bot/info.kdl` contains:
+
+```kdl
+name "Release Bot"
+email "releases@example.org"
+kind "machine"
+```
+
+`name` and `email` are required; `kind` can be omitted or set to `human` or
+`machine`. Invalid or conflicted profiles are omitted. Profiles are self-declared
+repository data visible to anyone who can browse the revision; they don't grant
+access or configure anything that Garnet executes.
+
+Use **Create Agent** on a workspace revision to create `info.kdl` from the web.
+
+Add an optional `icon.png` beside `info.kdl` (at most 256 KiB and 512 × 512 pixels,
+not animated). `/agent/<commit-id>/<username>/icon` serves it from that revision
+or returns the built-in PNG placeholder if the icon is missing or unusable.
+Unknown usernames return `404`.
+
+From the CLI, use `gn agents` (or `gn a`) to list profiles and
+`gn agents show <username>` to look up one profile. Use `-r` to select a revision.
+
+History, Browse, commit pages, and a change's version list use the selected
+revision's roster for commit attribution. A commit page lists every author and
+the committer on separate rows, followed by the number of changed files and the
+lines added and removed against the selected parent. Below it, a tree of only
+the changed paths sits beside every changed file's unified diff, and clicking a
+file in the tree jumps to its diff; directories
+with a single changed child are shown as one node, such as `src/foo/bar`.
+Authors and co-authors are matched by unique email, ignoring ASCII case.
+Co-authors come from `Co-authored-by: Name <email>` trailers and Garnet's native
+author credits. Edit `info.kdl` to add a `signing-key "<OpenSSH public key>"`
+node for each signing key. A valid SSH commit signature attributes the signer
+only if its key belongs to exactly one profile; otherwise the commit is shown as
+committed by `unknown`, whatever committer it records. Unmatched authors use
+their recorded names. Both get a placeholder icon.
+
 File paths follow the target directly: `/tree/<commit-id>/src/main.rs`,
 `/tree/<WS-ID>/main/src/main.rs`, or `/tree/<WS-ID>/@/src/main.rs` for the working copy.
 The `@` distinguishes a working-copy directory from a bookmark of the same name.
 Encode a slash inside a bookmark name as `%2F`, e.g. `feature%2Fui`.
 Workspace and bookmark URLs follow their current revisions. A commit URL stays pinned;
 **Workspace → Selected commit** adds workspace context without changing the commit or file.
-History includes the selected working-copy commit even when it is empty. The **Working Copy** control beside the file breadcrumbs is a muted badge when the displayed commit is the working copy. At another commit, use **Switch** to edit it, **New** to create an empty child, or **Rebase** to move the current change onto it. These actions affect the selected workspace; browsing alone does not take snapshots or reconcile operation heads. Each directory renders its README beneath the file list. Markdown files open in **Preview**; choose **Code** for the highlighted source or the pencil to edit a text file. **Commit changes** saves the file against the displayed workspace and revision. File previews, diffs, Markdown fences, and the live editor all use Arborium in a local Web Worker. The server sends escaped plain code first, so line links and diffs work without JavaScript. The browser highlights each source version with multiline context and paints rows near the viewport. **Create new file** at the bottom of a directory opens an unsaved draft; naming the file selects its language. Use a row’s **⋯** menu to rename or delete a file or directory. Directory deletion includes its contents. A stale edit leaves the draft open. Markdown file, issue, and comment editors share **Write** and **Rendered preview** tabs; previews are rendered in the browser using the same Markdown renderer as saved pages. Draft text is not sent when typing or switching tabs.
+History includes the selected working-copy commit even when it is empty. The **Working Copy** control beside the file breadcrumbs is a muted badge when the displayed commit is the working copy. At another commit it becomes a **Make Working Copy** button: use **Switch** to edit it, **New** to create an empty child, or **Rebase** to move the current change onto it. These actions affect the selected workspace; browsing alone does not take snapshots or reconcile operation heads. Each directory renders its README beneath the file list. Markdown files open in **Preview**; choose **Code** for the highlighted source or the pencil to edit a text file. **Commit changes** saves the file against the displayed workspace and revision. File previews, diffs, Markdown fences, and the live editor all use Arborium in a local Web Worker. The server sends escaped plain code first, so line links and diffs work without JavaScript. The browser highlights each source version with multiline context and paints rows near the viewport. **Create new file** at the bottom of a directory opens an unsaved draft; naming the file selects its language. Use a row’s **⋯** menu to rename or delete a file or directory. Directory deletion includes its contents. A stale edit leaves the draft open. Markdown file, issue, and comment editors share **Write** and **Rendered preview** tabs; previews are rendered in the browser using the same Markdown renderer as saved pages. Draft text is not sent when typing or switching tabs.
 
 Building `garnet-web` requires Node.js 18+ with npm and the Rust `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown` with rustup). If your Rust distribution uses an external WASM linker (as in the Nix jail), put LLVM's `lld` on `PATH`. Run `cargo build -p garnet-web` from the workspace root. Cargo installs the locked npm dependencies, builds the Markdown preview and bundles the editor under its `OUT_DIR/browser/`. Changes to the inputs trigger a rebuild. The server embeds the resulting assets and needs neither npm nor a CDN at runtime. To test the generated preview, run `npm test` in that build's `OUT_DIR/browser/`.
 
-Search the selected revision from the header. Choose **Files**, **Issues**, or **Commits** in the sidebar, or type a filter such as `:type: issue :status: open :tag: backend :author: dan.pfrommer timeout`. Filters are highlighted inline and can be edited as ordinary text. Type `:` to see filter types, then type the second colon for value suggestions. Use ↑/↓ and Enter to choose a suggestion. Moving the caret does not open filter help. Multiple tag filters require all listed tags. Quotes preserve literal phrases; slash-delimited patterns enable regex search. File searches support `path:`, `-path:`, and `language:`; commit searches support `author:`, `id:`, and `change:`. Search results link to their immutable revision. File cards show neighboring lines and issue cards show the matching description or comment. Explicit file searches exclude the issue folder. Issue searches use the ordinary file index scoped to that folder.
+Search the selected revision from the header. Choose **Files**, **Issues**, or **Commits** in the sidebar, or type a filter such as `:type: issue :status: open :tag: backend :author: dan.pfrommer timeout`. Filters are highlighted inline and can be edited as ordinary text. Type `:` to see filter types, then type the second colon for value suggestions. Use ↑/↓ and Enter to choose a suggestion. Moving the caret does not open filter help. Multiple tag filters require all listed tags. Quotes preserve literal phrases; slash-delimited patterns enable regex search. File searches support `path:`, `-path:`, and `language:`; commit searches support `author:`, `id:`, and `change:`. Search results link to their immutable revision. Matches in the same file share one card: each match is shown in the source viewer with two lines above and below, syntax highlighted, and nearby excerpts are merged; and issue cards show the matching description or comment. Explicit file searches exclude the issue folder. Issue searches use the ordinary file index scoped to that folder.
 
 **Issues** stores each issue description as `.issues/<issue-id>.md` at the repository root. Its ID is a [TypeID](https://github.com/jetify-com/typeid) with the `issue_` prefix, for example `issue_01h5fskfskefp8qwnsyz5hj55t`. **All**, **Open**, and **Closed** update the highlighted status filter. In the issue editor, Space turns a tag into a pill; quote multi-word tags. At the bottom of a thread, **Close issue** or **Reopen issue** sits beside **Comment**. New issues and comments carry the configured jj identity and timestamp. Each comment lives in `.issues/<issue-id>/<comment-id>.md`, with `author` and `created` in leading frontmatter followed by the Markdown body. Comment IDs use the `comment_` TypeID prefix and remain stable across edits. Threads display comments in TypeID order. Editing a comment preserves its claimed author. The thread uses jj history to show `(edited)` and names the introducing committer or latest editor when their recorded identity differs from the claimed author.
 

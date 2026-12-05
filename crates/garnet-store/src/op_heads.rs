@@ -154,10 +154,7 @@ impl S3OpHeadsStore {
     }
 
     async fn local_lock(&self, kind: &str) -> Result<Option<LocalLock>, OpHeadsStoreError> {
-        let Some(path) = self
-            .remote
-            .local_path(&format!("{}/.{kind}.lock", self.log))
-        else {
+        let Some(path) = self.remote.lock_path(&format!("{}/.{kind}.lock", self.log)) else {
             return Ok(None);
         };
         crate::remote::runtime()
@@ -209,7 +206,8 @@ impl S3OpHeadsStore {
         let data = stored
             .encode_record()
             .map_err(|err| write_error(err.into()))?;
-        let key = format!("{}/{hex}", self.dir());
+        let dir = self.dir();
+        let key = format!("{dir}/{hex}");
         let created = self.remote.put_if_absent(&key, data).await.map_err(|err| {
             OpHeadsStoreError::Write {
                 new_op_id: id.clone(),
@@ -217,7 +215,7 @@ impl S3OpHeadsStore {
             }
         })?;
         if created {
-            self.remote.changed(&key);
+            self.remote.changed(&dir, &key).await;
         }
         Ok(())
     }
@@ -236,8 +234,9 @@ impl OpHeadsStore for S3OpHeadsStore {
     ) -> Result<(), OpHeadsStoreError> {
         let _publish = self.local_lock("publish").await?;
         self.add_head(new_id).await?;
+        let dir = self.dir();
         for old_id in old_ids.iter().filter(|id| *id != new_id) {
-            let key = format!("{}/{}", self.dir(), old_id.hex());
+            let key = format!("{dir}/{}", old_id.hex());
             self.remote
                 .delete(&key)
                 .await
@@ -245,7 +244,7 @@ impl OpHeadsStore for S3OpHeadsStore {
                     new_op_id: new_id.clone(),
                     source: err.into(),
                 })?;
-            self.remote.changed(&key);
+            self.remote.changed(&dir, &key).await;
         }
         Ok(())
     }

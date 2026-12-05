@@ -120,14 +120,16 @@ pub async fn save(
         return Err("file changed since this editor was opened; reload before saving".into());
     }
     let folder = path.parent().ok_or("cannot edit repository root")?;
-    if !folder.is_root() {
-        let v = current.tree().path_value(folder).await?;
-        if creating && v.is_absent() && !base.tree().path_value(folder).await?.is_absent() {
+    let mut parent = Some(folder);
+    while let Some(dir) = parent.filter(|dir| !dir.is_root()) {
+        let v = current.tree().path_value(dir).await?;
+        if creating && v.is_absent() && !base.tree().path_value(dir).await?.is_absent() {
             return Err("parent directory was removed; reload before saving".into());
         }
         if !matches!(v.as_resolved(), Some(None | Some(TreeValue::Tree(_)))) {
             return Err("parent is not a resolved directory".into());
         }
+        parent = if creating { dir.parent() } else { None };
     }
     let destination = if let Some(Rename::Move(name) | Rename::Edit(name)) = &edit.rename {
         let component = jj_lib::repo_path::RepoPathComponent::new(name)?;

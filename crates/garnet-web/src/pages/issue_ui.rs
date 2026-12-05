@@ -51,12 +51,12 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
             document(commit, &id).await?
         };
         if new || query(cx, "edit").is_some() {
-            return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(if new {"New issue"} else {"Edit issue"})).await?)</div>
+            return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(if new {"Create Issue"} else {"Edit issue"})).await?)</div>
             <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)
             <input class="issue-title" name="title" aria-label="Issue title" placeholder="Issue title" maxlength="240" required="required" value=(&doc.title)>
             (editor::composer(cx,&doc.description,"Description",12,false).await?)
             <div><label for="issue-tags">"Tags"</label><input id="issue-tags" name="tags" placeholder="Space-separated tags" value=(garnet_issues::format_tags(&doc.tags))></div>
-            <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class=(if new {"issue-positive"} else {"primary"}) name="action" value=(if new{"create"}else{"edit"}) }, (if new{"Create issue"}else{"Save changes"}))</div></form>};
+            <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class=(if new {"issue-positive"} else {"primary"}) name="action" value=(if new{"create"}else{"edit"}) }, (if new{"Create Issue"}else{"Save changes"}))</div></form>};
         }
         let doc = std::sync::Arc::new(doc);
         let Some(repo) = repo else {
@@ -158,6 +158,6 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
     if fragment {
         return Ok(results);
     }
-    view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,None).await?)if !workspace.is_empty() { <a class="button issue-positive" href=(url("","new"))>"New issue"</a> }</div><form action=(action_path) class="issue-filter">if scoped { <input type="hidden" name="workspace" value=(workspace)> }<input type="search" name="q" value=(&text) placeholder="Filter issues by text, author, tag, or status" aria-label="Search issues">
+    view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,None).await?)if !workspace.is_empty() { <a class="button issue-positive" href=(url("","new"))>"Create Issue"</a> }</div><form action=(action_path) class="issue-filter">if scoped { <input type="hidden" name="workspace" value=(workspace)> }<input type="search" name="q" value=(&text) placeholder="Filter issues by text, author, tag, or status" aria-label="Search issues">
     </form><small id="issue-search-status" role="status"></small>(results)}
 }

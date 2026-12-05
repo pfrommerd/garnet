@@ -1,0 +1,17 @@
+[package]
+name = "garnet-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures.workspace = true
+garnet-acl.workspace = true
+garnet-repo.workspace = true
+jj-lib.workspace = true
+kdl.workspace = true
+png = "0.18"
+
+[dev-dependencies]
+ssh-key.workspace = true

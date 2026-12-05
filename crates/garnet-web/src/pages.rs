@@ -1,6 +1,9 @@
+mod attribution_ui;
+mod diff_tree;
 pub(crate) mod editor;
 mod file_icons;
 mod issue_ui;
+mod search_ui;
 use similar::DiffableStr as _;
 
 use repository::PatchRow;
@@ -239,7 +242,7 @@ pub(crate) async fn save_selector(cx: &Cx, Form(form): Form<SelectorForm>) -> Re
         }
         _ => return Err(bad_request("Unknown selector action").into()),
     };
-    let path = match form.destination.as_str() { "/issues" => "/issues", "/history" => "/history", _ => "/" };
+    let path = match form.destination.as_str() { "/agents" => "/agents", "/issues" => "/issues", "/history" => "/history", _ => "/" };
     Ok(Response::builder()
         .status(303)
         .header(
@@ -346,15 +349,7 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
 
 async fn search_excerpt(cx: &Cx, text: &str, pattern: Option<&regex::Regex>) -> Result {
     // Preserve the search engine's regex semantics; the client paints the hits.
-    let mut runs = Vec::new();
-    let mut end = 0;
-    if let Some(pattern) = pattern {
-        for m in pattern.find_iter(text).filter(|m| !m.is_empty()) {
-            runs.push(format!("{}:{}",text[end..m.start()].encode_utf16().count(),m.as_str().encode_utf16().count()));
-            end = m.end();
-        }
-    }
-    view! {cx => <span data-search-runs=(runs.join(","))>(text)</span>}
+    view! {cx => <span data-search-runs=(search_ui::runs(text, pattern))>(text)</span>}
 }
 #[page("/search")]
 pub(crate) async fn search(cx: &Cx) -> Result {
@@ -486,6 +481,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                     }
                     let mut snippet = snippet;
                     let mut meta = None;
+                    let mut file = None;
                     let (url, label) = if let Some(p) = path.as_deref()
                         && p.starts_with(".issues/")
                     {
@@ -510,6 +506,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                         meta = Some((doc.closed, doc.author, doc.tags));
                         (url, doc.title)
                     } else if let Some(p) = path {
+                        file = Some((commit.clone(), p.clone(), line));
                         let mut url = tree_url(&selected.key, "", &commit, &p, if line.is_some() {"code"} else {""}, "");
                         if let Some(n) = line {
                             url.push_str(&format!("#L{n}"))
@@ -539,7 +536,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                         next = offset.checked_add(50);
                         break;
                     }
-                    rows.push((url, label, snippet, meta));
+                    rows.push((url, label, snippet, meta, file));
                     if preview && rows.len() == 6 {
                         break;
                     }
@@ -552,7 +549,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             if pending { <span class="indexing">"Indexing this revision…"</span> }
             else if error.is_some() { <span>"Preview unavailable"</span> }
             else if rows.is_empty() { <span>"No matches"</span> }
-            for (url,label,snippet,meta) in rows {<a href=(url)>(label) if let Some((closed,author,_))=meta {<small>(if closed{"Closed"}else{"Open"}) " · " (author)</small><small>(snippet)</small>}</a>}
+            for (url,label,snippet,meta,_) in rows {<a href=(url)>(label) if let Some((closed,author,_))=meta {<small>(if closed{"Closed"}else{"Open"}) " · " (author)</small><small>(snippet)</small>}</a>}
         </div> };
     }
     let page_link = |offset: u32| {
@@ -586,13 +583,40 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             }
         </aside>
     }?;
+    // Matches in the same file share one card, read once from that revision.
+    let mut cards = Vec::new();
+    for (url, label, text, meta, file) in rows {
+        let Some((commit, path, line)) = file else {
+            cards.push((None, url, label, text, meta));
+            continue;
+        };
+        if let Some((Some(last), ..)) = cards.last_mut() {
+            let last: &mut search_ui::FileHits = last;
+            if last.commit == commit && last.path == path {
+                last.lines.extend(line);
+                continue;
+            }
+        }
+        let contents = match repository::content(&selected.source.commit(&commit).await?, &parse_path(path.clone())?).await? {
+            Content::Text(text) => Some(text),
+            _ => None,
+        };
+        let hits = search_ui::FileHits {
+            url: tree_url(&selected.key, "", &commit, &path, "code", ""),
+            lines: line.into_iter().collect(),
+            text: contents,
+            commit,
+            path,
+        };
+        cards.push((Some(hits), url, label, text, meta));
+    }
     let body = view! {
         <section class="search-results"><h2>"Search results"</h2>
             if !searched { <p>"Enter a query to search this repository."</p> }
             if pending { <p>"Indexing this revision. "<a href=(page_link(offset))>"Refresh"</a></p> }
-            if searched && !pending && error.is_none() && rows.is_empty() { <p>"No matches."</p> }
+            if searched && !pending && error.is_none() && cards.is_empty() { <p>"No matches."</p> }
             if let Some(err)=error { <p>(err)</p> }
-            <ul>for (url,label,text,meta) in rows { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> }</ul>
+            <ul>for (file,url,label,text,meta) in cards { if let Some(file) = &file { (search_ui::file_card(cx, file, pattern.as_ref(), mode == "history").await?) } else { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> } }</ul>
             if let Some(n)=next { <a class="button" href=(page_link(n))>"Next page"</a> }
         </section>
     }?;
@@ -660,7 +684,7 @@ async fn workspace_options(cx: &Cx, choices: &[(String,String)], key: &str, dest
 }
 
 fn picker_destination(cx: &Cx) -> &'static str {
-    match query(cx,"destination").as_deref() {Some("/issues") => "/issues", Some("/history") => "/history", _ => "/"}
+    match query(cx,"destination").as_deref() {Some("/agents") => "/agents", Some("/issues") => "/issues", Some("/history") => "/history", _ => "/"}
 }
 
 #[page("/workspace-options")]
@@ -781,6 +805,157 @@ pub(crate) async fn targeted_issues(cx: &Cx) -> Result {
     shell_layout(cx,target.browser(),&revisions,"Issues",Some(&target.links),None,None,body).await
 }
 
+#[page("/agents")]
+pub(crate) async fn agents(cx: &Cx) -> Result {
+    let scope = match app_context::<Sources>(cx).browse(query(cx, "workspace")).await? {
+        repository::BrowserSelection::Selected(scope) => scope,
+        repository::BrowserSelection::Empty(choices) => return empty_page(cx, &choices, "Agents").await,
+    };
+    let repo = history_snapshot(cx, &scope.source).await?;
+    let (links, revisions) = inspection_context(cx, &scope, &repo).await?;
+    let body = if links.id.is_empty() {
+        view! {cx => <p class="panel message">"Choose a revision to browse agents."</p>}?
+    } else {
+        let commit = scope.source.commit(&links.id).await?;
+        agents_roster(cx, &commit, &links).await?
+    };
+    shell(cx, &scope, &revisions, "Agents", Some(&links), None, body).await
+}
+
+#[page("/agents/{*entries}")]
+pub(crate) async fn targeted_agents(cx: &Cx) -> Result {
+    let target = resolve_target(cx, false).await?;
+    let body = agents_roster(cx, &target.commit, &target.links).await?;
+    shell_layout(cx, target.browser(), &[], "Agents", Some(&target.links), None, None, body).await
+}
+
+async fn agents_roster(cx: &Cx, commit: &Commit, links: &Links) -> Result {
+    let url = links.route("/agents", &[("op", &links.op)]);
+    let can_create = !links.workspace.is_empty() && !is_root(commit);
+    if query(cx, "new").is_some() {
+        if !can_create {
+            return Err(bad_request("Select a workspace revision to create an agent").into());
+        }
+        use crate::components::{field, radio_group, radio_group_item, text_input};
+        return view! {cx =>
+            <div class="toolbar path-bar">(section_path(cx, "Agents", &url, Some("Create Agent")).await?)</div>
+            <section class="agent-create" aria-labelledby="agent-create-title">
+                <header class="agent-create-heading">
+                    <h1 id="agent-create-title">"Create Agent"</h1>
+                    <p>"Add a profile for a person or machine at this repository revision."</p>
+                </header>
+                <form method="post" action="/agents" class="agent-form" autocomplete="off">
+                    <input type="hidden" name="workspace" value=(&links.workspace)>
+                    <input type="hidden" name="base" value=(&links.id)>
+                    <input type="hidden" name="reference" value=(links.browsing_ref())>
+                    <div class="agent-form-fields">
+                        <p class="field-description">"Fields marked with an asterisk (*) are required."</p>
+                        field(id: "agent-username", label: "Username", required: true,
+                            description: "This becomes the profile’s directory name under .agents/.",
+                            text_input(attrs: attributes! { id="agent-username" name="username" required="required" aria-describedby="agent-username-description" autocapitalize="none" spellcheck="false" }))
+                        <div class="agent-form-row">
+                            field(id: "agent-name", label: "Display name", required: true,
+                                description: "The name shown in the Agents tab.",
+                                text_input(attrs: attributes! { id="agent-name" name="name" required="required" aria-describedby="agent-name-description" }))
+                            field(id: "agent-email", label: "Email", required: true,
+                                description: "Visible to anyone who can browse this revision.",
+                                text_input(input_type: Some("email"), attrs: attributes! { id="agent-email" name="email" required="required" aria-describedby="agent-email-description" }))
+                        </div>
+                        <div class="field">
+                            <span class="field-label" id="profile-type-label">"Profile type"</span>
+                            radio_group(attrs: attributes! { aria-labelledby="profile-type-label" },
+                                radio_group_item(label: "Machine", attrs: attributes! { name="kind" value="machine" checked="checked" })
+                                radio_group_item(label: "Human", attrs: attributes! { name="kind" value="human" }))
+                        </div>
+                    </div>
+                    <footer class="agent-form-actions">
+                        <a class="button" href=(&url)>"Cancel"</a>
+                        button(attrs: attributes! { class="primary" type="submit" }, "Create Agent")
+                    </footer>
+                </form>
+            </section>
+        };
+    }
+    let profiles = garnet_agents::list(commit).await.map_err(|e| repository::read_error(std::io::Error::other(e)))?;
+    view! {cx =>
+        <div class="toolbar path-bar">(section_path(cx, "Agents", &url, None).await?)
+            if can_create {
+                <a class="button issue-positive" href=(links.route("/agents", &[("op", &links.op), ("new", "1")]))>"Create Agent"</a>
+            } else { button(attrs: attributes! { disabled="disabled" }, "Create Agent") }
+        </div>
+        <section class="panel">
+            if profiles.is_empty() {
+                <p class="message muted">"No agents in this revision."</p>
+            } else {
+                <ul class="agents-list">for agent in &profiles {
+                    <li>
+                        <img class="agent-icon" alt="" width="40" height="40" loading="lazy"
+                            src=(attribution_ui::icon_url(&links.id, &agent.username))>
+                        <div>
+                            <strong>(&agent.name)</strong> " " <span class="muted">"@" (&agent.username)</span>
+                            if let Some(kind) = agent.kind { " " badge((kind.as_str())) }
+                            <div class="muted">(&agent.email)</div>
+                        </div>
+                    </li>
+                }</ul>
+            }
+        </section>
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CreateAgentForm {
+    workspace: String,
+    base: String,
+    reference: String,
+    username: String,
+    name: String,
+    email: String,
+    kind: String,
+}
+
+#[route(POST "/agents")]
+pub(crate) async fn create_agent(cx: &Cx, Form(form): Form<CreateAgentForm>) -> Result<Response> {
+    if !topcoat::router::request::headers(cx).contains_key("origin") {
+        return Err(topcoat::router::error::forbidden().into());
+    }
+    let sources = app_context::<Sources>(cx);
+    let scope = sources.select(Some(form.workspace.clone())).await?;
+    let commit = scope.source.commit(&form.base).await?;
+    let edit = garnet_agents::prepare_create(&commit, &form.reference, &form.username, &form.name, &form.email, &form.kind)
+        .map_err(|e| bad_request(e.to_string()))?;
+    let saved = sources.edit_file(scope.source.workspace, edit).await?;
+    Ok(Response::builder().status(303)
+        .header("location", revision_url("/agents", &form.workspace, &form.reference, &saved.commit, "", &[]))
+        .body(Body::empty())?)
+}
+
+path_param!(username);
+
+#[route(GET "/agent/{id}/{username}/icon")]
+pub(crate) async fn agent_icon(cx: &Cx) -> Result<Response> {
+    let commit = app_context::<Sources>(cx).detached_commit(path_param::<Id>(cx)).await?;
+    let bytes = garnet_agents::icon(&commit, path_param::<Username>(cx)).await
+        .map_err(|e| repository::read_error(std::io::Error::other(e)))?.ok_or_else(not_found)?;
+    let body = match bytes {
+        std::borrow::Cow::Borrowed(bytes) => Body::from(bytes),
+        std::borrow::Cow::Owned(bytes) => Body::from(bytes),
+    };
+    agent_icon_response(body)
+}
+
+#[route(GET "/agent/placeholder.png")]
+pub(crate) async fn placeholder_icon() -> Result<Response> {
+    agent_icon_response(Body::from(garnet_agents::PLACEHOLDER_ICON))
+}
+
+fn agent_icon_response(body: Body) -> Result<Response> {
+    Ok(Response::builder()
+        .header("content-type", "image/png")
+        .header("cache-control", "private, max-age=3600")
+        .body(body)?)
+}
+
 // Only the ancestor chain of the current path has children inline.
 async fn branch(cx: &Cx, links: &Links, entries: &[repository::Entry], current: Option<&RepoPath>, mut expanded: Option<(&RepoPath, View)>) -> Result {
     view! { cx => <ul class="tree-branch">for entry in entries {
@@ -796,6 +971,17 @@ async fn branch(cx: &Cx, links: &Links, entries: &[repository::Entry], current: 
 
 async fn revision_identity(cx: &Cx, links: &Links, change: &str, id: &str) -> Result {
     view! {cx => <a class="revision-identity mono" href=(links.commit(id,None,None))><span title=(change)>(short(change))</span> " · " <span title=(id)>(short(id))</span></a>}
+}
+
+async fn copyable_id(cx: &Cx, kind: &str, id: &str, url: &str) -> Result {
+    let label = format!("Copy {kind} ID");
+    view! {cx => <div>
+        <a href=(url) title=(id)><span class="muted">(kind)</span> " " (short(id))</a>
+        <button type="button" class="copy-id" data-copy=(id) aria-label=(&label) title=(&label)>
+            <svg class="copy-icon" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"></rect><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"></path></svg>
+            <svg class="copied-icon" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8.5 3.5 3.5L13 4.5"></path></svg>
+        </button>
+    </div>}
 }
 
 async fn elapsed(cx: &Cx, now: i64, timestamp: jj_lib::backend::Timestamp) -> Result {
@@ -835,6 +1021,12 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
             let create = view! {cx => <a class="entry-name create-file" href=(links.file_view(path,"new"))><span>"Create new file"</span></a>}?;
             let changes = repository::last_changes(app_context::<Sources>(cx),commit, path, &entries).await?;
             let now = jj_lib::backend::Timestamp::now().timestamp.0;
+            let attribution = if is_root(commit) { None } else {
+                let roster = attribution_ui::roster(commit).await?;
+                let records = app_context::<Sources>(cx).attribution_records();
+                let authors = attribution_ui::resolve(&roster, records.as_deref(), commit).await?;
+                Some(attribution_ui::compact(cx, &authors, &links.id).await?)
+            };
             let mut readme = None;
             if let Some(entry) = entries
                 .iter()
@@ -860,9 +1052,10 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
             }
             let header = view! { cx =>
                     <div class="panel-heading commit-summary">
-                        <a href=(links.commit(&links.id, None, None))>(summary(commit))</a>
+                        if let Some(attribution) = attribution { (attribution) }
+                        <a class="summary" href=(links.commit(&links.id, None, None))>(summary(commit))</a>
                         (identity)
-                        (elapsed(cx, now, commit.committer().timestamp).await?)
+                        (attribution_ui::time(cx, commit.committer().timestamp, now).await?)
                         <a class="button directory-history" href=(links.history(0))><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"></circle><path d="M8 4v4l3 2"></path></svg>"History"</a>
                     </div>
             }?;
@@ -942,7 +1135,7 @@ async fn browse(cx: &Cx, scope: Option<&Selection>, commit: &Commit, path: &Repo
         }
     };
     let sidebar = if let Some((_, children)) = expanded {
-        Some(view! { cx => <nav id="file-tree" class="file-tree" aria-label="File tree"><strong>"Files"</strong>(children)<div class="tree-divider" role="separator" tabindex="0" aria-label="File tree width" aria-controls="file-tree" aria-orientation="vertical" aria-valuenow="21"></div></nav> }?)
+        Some(view! { cx => <nav id="file-tree" class="file-tree" aria-label="File tree">(children)<div class="tree-divider" role="separator" tabindex="0" aria-label="File tree width" aria-controls="file-tree" aria-orientation="vertical" aria-valuenow="21"></div></nav> }?)
     } else { None };
     Ok((sidebar, view! { cx => (crumbs)(content) }?))
 }
@@ -976,11 +1169,24 @@ pub(crate) async fn history(cx: &Cx) -> Result {
     } else { (repository::object_history(&target.commit, offset).await?, vec![]) };
     let more = commits.len() > HISTORY_LENGTH && offset + HISTORY_LENGTH <= 10_000;
     commits.truncate(HISTORY_LENGTH);
+    let roster = attribution_ui::roster(&target.commit).await?;
+    let records = app_context::<Sources>(cx).attribution_records();
+    use futures::{StreamExt as _, TryStreamExt as _};
+    let credits: Vec<_> = futures::stream::iter(commits.iter().cloned().map(|commit| {
+        let roster = &roster;
+        let records = records.as_deref();
+        async move {
+            if is_root(&commit) { Ok(None) } else {
+                attribution_ui::resolve(roster, records, &commit).await.map(Some)
+            }
+        }
+    })).buffered(8).try_collect().await?;
+    let now = jj_lib::backend::Timestamp::now().timestamp.0;
     let body = view! {
         <div class="toolbar path-bar">(section_path(cx, "History", &links.history(0), None).await?)</div>
         <section class="panel">
             <ul class="history-list">
-                for commit in &commits {
+                for (commit, authors) in commits.iter().zip(&credits) {
                     let id = commit.id().hex();
                     let change_id = commit.change_id().reverse_hex();
                     <li>
@@ -989,9 +1195,16 @@ pub(crate) async fn history(cx: &Cx) -> Result {
                             for rev in revisions.iter().filter(|rev| rev.id == *commit.id()) {
                                 badge((&rev.label))
                             }
-                            if !is_root(commit) { <div class="muted">(&commit.author().name) " · " (date(commit.author().timestamp, "%Y-%m-%d"))</div> }
+                            if let Some(authors) = authors { (attribution_ui::line(cx, authors, commit, &links.id, now, false).await?) }
                         </div>
-                        (revision_identity(cx, links, &change_id, &id).await?)
+                        <div class="history-revision">
+                            <div class="history-ids mono">
+                                (copyable_id(cx, "change", &change_id, &links.commit(&id, None, None)).await?)
+                                (copyable_id(cx, "commit", &id, &links.commit(&id, None, None)).await?)
+                            </div>
+                            <a class="button browse-code" href=(tree_url(&links.workspace, "", &id, "", "", "")) title="Browse files at this commit">
+                                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5l3.5 3.5-3.5 3.5"></path></svg>"Browse"</a>
+                        </div>
                     </li>
                 }
             </ul>
@@ -1033,6 +1246,20 @@ async fn inspection_context(cx: &Cx, scope: &Selection, repo: &jj_lib::repo::Rea
     Ok((Links {workspace: scope.key.clone(), reference, id, op: repo.op_id().hex()}, revisions))
 }
 
+// Attribution uses the roster of the revision being browsed, so a commit reads
+// the same here as in History. Falls back to the roster in the commit itself.
+async fn attribution_roster(sources: &Sources, scope: Option<&Selection>, browsing: &str, commit: &Commit) -> Result<(garnet_agents::Roster, String)> {
+    let own = commit.id().hex();
+    let selected = if browsing.is_empty() || browsing == own { None } else {
+        match scope {
+            Some(scope) => scope.source.commit(browsing).await.ok(),
+            None => sources.detached_commit(browsing).await.ok(),
+        }
+    };
+    let source = selected.as_ref().unwrap_or(commit);
+    Ok((attribution_ui::roster(source).await?, source.id().hex()))
+}
+
 #[page("/revisions/{id}")]
 pub(crate) async fn change_page(cx: &Cx) -> Result {
     let scope = selection(cx).await?;
@@ -1041,15 +1268,23 @@ pub(crate) async fn change_page(cx: &Cx) -> Result {
     let versions = repository::change_versions(repo.clone(), change).await?;
     if versions.is_empty() { return Err(not_found().into()); }
     let (links, revisions) = inspection_context(cx, &scope, &repo).await?;
+    let sources = app_context::<Sources>(cx);
+    let (roster, roster_id) = attribution_roster(sources, Some(&scope), &links.id, &versions[0].0).await?;
+    let records = sources.attribution_records();
+    let now = jj_lib::backend::Timestamp::now().timestamp.0;
+    let mut credits = Vec::new();
+    for (commit, _) in &versions {
+        credits.push(if is_root(commit) { None } else { Some(attribution_ui::resolve(&roster, records.as_deref(), commit).await?) });
+    }
     let body = view! {
         <h2>"Versions of change " <code title=(change)>(short(change))</code></h2>
         <section class="panel"><ul class="history-list">
-            for (commit, current) in &versions {
+            for ((commit, current), credit) in versions.iter().zip(&credits) {
                 let id = commit.id().hex();
                 <li><div class="history-detail">
                     <a class="summary" href=(links.commit(&id, None, None))>(summary(commit))</a>
                     if *current { badge("Current") }
-                    if !is_root(commit) { <div class="muted">(&commit.committer().name) " · " (date(commit.committer().timestamp, "%Y-%m-%d %H:%M %:z"))</div> }
+                    if let Some(credit) = credit { (attribution_ui::line(cx, credit, commit, &roster_id, now, true).await?) }
                 </div><a class="mono" title=(&id) href=(links.commit(&id, None, None))>(short(&id))</a></li>
             }
         </ul></section>
@@ -1099,21 +1334,33 @@ pub(crate) async fn commit_page(cx: &Cx) -> Result {
     };
     let selected = query(cx, "path").map(parse_path).transpose()?;
     let changes = repository::changes(&commit, base.as_ref(), selected.as_deref()).await?;
+    let credit = if is_root(&commit) { None } else {
+        let (roster, roster_id) = attribution_roster(sources, scope.as_ref(), &links.id, &commit).await?;
+        let credit = attribution_ui::resolve(&roster, sources.attribution_records().as_deref(), &commit).await?;
+        let now = jj_lib::backend::Timestamp::now().timestamp.0;
+        Some(attribution_ui::detail(cx, &credit, &commit, &roster_id, now).await?)
+    };
+    let paths: Vec<&str> = changes.files.iter().map(|change| change.path.as_internal_file_string()).collect();
+    let changed_tree = diff_tree::build(&paths);
+    let file_url = |index: usize| format!("#diff-{index}");
     let body = view! {
         <section class="panel commit-detail">
             <div class="panel-heading commit-summary"><h2>"Change " <code title=(&change_id)>(short(&change_id))</code></h2><a class="button" href=(browse_url)>"Browse files"</a></div>
             <pre>(if is_root(&commit) || commit.description().is_empty() { summary(&commit) } else { commit.description() })</pre>
             <div class="commit-meta">
-                if !is_root(&commit) { <div><strong>(&commit.author().name)</strong> " · " (date(commit.author().timestamp, "%Y-%m-%d %H:%M %:z"))</div> }
+                if let Some(credit) = credit { (credit) }
                 <div><span class="mono muted" title=(&id)>"commit " (short(&id))</span> if scope.is_some() { " · " <a href=(links.change(&change_id))>"View all versions"</a> }</div>
             </div>
+            <div class="commit-stats">
+                <span><strong>(changes.total)</strong> (if changes.total == 1 { " file changed" } else { " files changed" })
+                    if let Some(parent) = &parent { <span class="muted">" from parent " <a class="mono" href=(links.commit(parent, None, None))>(short(parent))</a></span> }
+                </span>
+                <span class="diff-totals mono" title=(if changes.partial { "Some files were too large or too many to count" } else { "Lines added and removed" })>
+                    <span class="additions">"+" (changes.added)</span> " " <span class="deletions">"−" (changes.removed)</span>
+                    if changes.partial { " " <span class="muted">"(partial)"</span> }
+                </span>
+            </div>
         </section>
-        <div class="toolbar changes-heading">
-            <h2>"Changed files"</h2>
-            if let Some(parent) = &parent {
-                <span class="muted">"Comparing against parent " <a class="mono" href=(links.commit(parent, None, None))>(short(parent))</a></span>
-            }
-        </div>
         if parents.len() > 1 {
             <div class="toolbar parent-picker"><span class="muted">"Choose parent:"</span>
                 for parent_id in parents {
@@ -1123,23 +1370,25 @@ pub(crate) async fn commit_page(cx: &Cx) -> Result {
                 }
             </div>
         }
-        <section class="panel">
-            if changes.files.is_empty() { <p class="message muted">"No file changes."</p> }
-            <ul class="file-list">
-                for change in &changes.files {
-                    let active = changes.patch.as_ref().is_some_and(|(path, _)| *path == change.path);
-                    <li class=(if active { "selected" } else { "" })>
-                        <a class="mono" href=(links.commit(&id, Some(&change.path), parent.as_deref()))>(change.path.as_internal_file_string())</a>
-                        badge((change.status))
-                    </li>
-                }
-            </ul>
-            if changes.truncated { <p class="message muted">"Only the first 250 changed files are shown."</p> }
-        </section>
-        if let Some((path, patch)) = &changes.patch {
-            <section class="panel patch">
-                <h3 class="panel-heading mono">(path.as_internal_file_string())</h3>
-                match patch {
+        <hr class="diff-rule">
+        if changes.files.is_empty() { <p class="panel message muted">"No file changes."</p> }
+        else { <div class="diff-viewer" id="changes">
+        <nav id="file-tree" class="diff-tree" aria-label="Changed files">
+            <div class="diff-tree-scroll">
+                (diff_tree::branch(cx, &changed_tree, &changes.files, selected.as_deref(), &file_url).await?)
+                if changes.truncated { <p class="muted">"Only the first 1000 changed files are listed."</p> }
+            </div>
+            <div class="tree-divider" role="separator" tabindex="0" aria-label="File tree width" aria-controls="file-tree" aria-orientation="vertical" aria-valuenow="21"></div>
+        </nav>
+        <div class="diff-files">
+        for index in diff_tree::order(&changed_tree) {
+            let change = &changes.files[index];
+            let path = &change.path;
+            <section class="panel patch" id=(format!("diff-{index}")) data-path=(path.as_internal_file_string())>
+                <h3 class="panel-heading mono"><span>(path.as_internal_file_string())</span> badge((change.status))</h3>
+                match &change.patch {
+                    None => { <p class="message muted">"Too many changes to show at once. " <a href=(format!("{}#diff-{index}", links.commit(&id, Some(path), parent.as_deref())))>"Load this diff"</a></p> }
+                    Some(patch) => { match patch {
                     Ok(patch) => {
                         let old = patch.before.tokenize_lines();
                         let new = patch.after.tokenize_lines();
@@ -1157,9 +1406,12 @@ pub(crate) async fn commit_page(cx: &Cx) -> Result {
                         </div>
                     }
                     Err(message) => { <p class="message muted">(*message)</p> }
+                    } }
                 }
             </section>
         }
+        </div>
+        </div> }
     }?;
     shell_layout(cx,scope.as_ref().map_or(BrowserScope::Catalog(&choices),BrowserScope::Workspace),&revisions,"Commit",Some(&links),None,None,body).await
 }
@@ -1196,7 +1448,9 @@ enum BrowserScope<'a> {
 }
 
 async fn empty_page(cx: &Cx, choices: &[(String, String)], page: &str) -> Result {
-    let body = view! {cx => if page == "Issues" { <div class="toolbar path-bar">(section_path(cx, "Issues", "/issues", None).await?)button(attrs: attributes! { disabled="disabled" }, "New issue")</div> }}?;
+    let body = view! {cx => if page == "Issues" { <div class="toolbar path-bar">(section_path(cx, "Issues", "/issues", None).await?)button(attrs: attributes! { disabled="disabled" }, "Create Issue")</div> }
+        if page == "Agents" { <div class="toolbar path-bar">(section_path(cx, "Agents", "/agents", None).await?)button(attrs: attributes! { disabled="disabled" }, "Create Agent")</div><p class="panel message">"Select a workspace to browse agents."</p> }
+    }?;
     shell_layout(
         cx,
         BrowserScope::Catalog(choices),
@@ -1220,7 +1474,7 @@ async fn shell_layout(
     sidebar: Option<View>,
     body: View,
 ) -> Result {
-    let destination = match page { "Issues" => "/issues", "History" => "/history", _ => "/" };
+    let destination = match page { "Agents" => "/agents", "Issues" => "/issues", "History" => "/history", _ => "/" };
     let loaded;
     let revisions = if revisions.is_empty()
         && let Some(links) = links
@@ -1307,6 +1561,7 @@ async fn shell_layout(
                                 (nav_tab(cx, &picker_url("/history",key,reference,&history_id,""), "History", page == "History").await?)
                             } else { <span class="repo-tab" role="link" aria-disabled="true" title="Select a revision to view history"><span>"History"</span></span> }
                             (nav_tab(cx, &if id.is_empty() { "/issues".into() } else { picker_url("/issues",key,reference,id,"") }, "Issues", page == "Issues").await?)
+                            (nav_tab(cx, &if id.is_empty() { link("/agents", &[("workspace", key)]) } else { revision_url("/agents", key, reference, id, "", &[("op", links.map_or("", |l| l.op.as_str()))]) }, "Agents", page == "Agents").await?)
                         </nav>
                         <form action="/search" role="search" class="quick-search">
                             <input type="hidden" name="workspace" value=(key)>
@@ -1318,7 +1573,7 @@ async fn shell_layout(
                         button(attrs: attributes! { class="theme-toggle" type="button" hidden="hidden" aria-label="Dark mode" aria-pressed="false" title="Toggle dark mode" }, "◐")
                     </div>
                 </header>
-                <div class="page-grid">if let Some(sidebar) = sidebar { (sidebar) }<main>(body)</main></div>
+                <div class="page-grid" tabindex="-1">if let Some(sidebar) = sidebar { (sidebar) }<main>(body)</main></div>
             </body>
         </html>
     }
@@ -1374,7 +1629,7 @@ async fn breadcrumbs(cx: &Cx, links: &Links, path: &RepoPath, workspace: &str, c
             if editing.is_some() { <div class="file-commit-actions"><a class="button" href=(links.tree(path))>"Cancel"</a>
                 button(attrs: attributes! { form="file-editor" name="commit" class="primary" type="submit" }, "Commit changes")</div> }
             if let Some(expected) = checkout.filter(|id| *id != links.id) {
-                button(attrs: attributes! { class="wc-control" type="button" popovertarget="wc-actions" }, "Working Copy ▾")
+                button(attrs: attributes! { class="wc-control" type="button" popovertarget="wc-actions" }, "Make Working Copy ▾")
                 <div popover="auto" id="wc-actions" class="switch-options"><small>(workspace) " · " <code title=(&links.id)>(short(&links.id))</code></small>
                     <form method="post" action="/working-copy"><input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="target" value=(&links.id)><input type="hidden" name="expected" value=(expected)>
                         for (action,label,hint) in [("switch","Switch","Make this the working copy"),("new","New","Start a fresh working copy here"),("rebase","Rebase","Rebase on top of this commit")] {

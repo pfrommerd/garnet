@@ -1,13 +1,45 @@
-for (const snippet of document.querySelectorAll('[data-search-runs]:not([data-search-runs=""])')) {
-    const text = snippet.textContent, parts = document.createDocumentFragment();
+// Wrap the server's match positions in <mark>, across whatever elements the
+// syntax highlighter has put inside. Called again after a line is repainted.
+function markSearchRuns(el) {
+    if (!el.dataset.searchRuns) return;
+    const spans = [];
     let offset = 0;
-    for (const run of snippet.dataset.searchRuns.split(',')) {
+    for (const run of el.dataset.searchRuns.split(',')) {
         const [skip,take] = run.split(':').map(Number);
-        parts.append(text.slice(offset,offset+skip)); offset += skip;
-        const mark = document.createElement('mark'); mark.textContent = text.slice(offset,offset+take);
-        parts.append(mark); offset += take;
+        spans.push([offset + skip, offset + skip + take]); offset += skip + take;
     }
-    parts.append(text.slice(offset)); snippet.replaceChildren(parts);
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    let position = 0;
+    for (const node of nodes) {
+        const start = position, end = position += node.data.length;
+        // Last first: wrapping splits the node, which leaves earlier offsets valid.
+        for (const [from,to] of spans.filter(([from,to]) => from < end && to > start).reverse()) {
+            const range = document.createRange();
+            range.setStart(node, Math.max(from,start) - start); range.setEnd(node, Math.min(to,end) - start);
+            range.surroundContents(document.createElement('mark'));
+        }
+    }
+}
+for (const el of document.querySelectorAll('[data-search-runs]')) markSearchRuns(el);
+
+// The page, not the window, scrolls. Give it what the window had for free:
+// keyboard scrolling without clicking first, and its position on Back or reload.
+// Beside a file tree, the content column scrolls instead of the whole page.
+const pageScroller = [document.querySelector('.file-tree + main'), document.querySelector('.page-grid')]
+    .find(el => el && getComputedStyle(el).overflowY === 'auto');
+if (pageScroller) {
+    const key = `garnet.scroll:${location.pathname}${location.search}`;
+    const kind = performance.getEntriesByType('navigation')[0]?.type;
+    try {
+        const saved = Number(sessionStorage.getItem(key));
+        if (saved && (kind === 'back_forward' || kind === 'reload')) pageScroller.scrollTop = saved;
+        window.addEventListener('pagehide', () => {
+            try { sessionStorage.setItem(key, String(pageScroller.scrollTop)); } catch { /* Storage unavailable. */ }
+        });
+    } catch { /* Storage unavailable. */ }
+    pageScroller.tabIndex = -1;
+    if (document.activeElement === document.body) pageScroller.focus({preventScroll: true});
 }
 
 const divider = document.querySelector('.tree-divider');
@@ -52,8 +84,9 @@ if (divider) {
         rememberWidth();
     });
 }
-document.querySelector('.file-tree')?.addEventListener('click', async event => {
-    const toggle = event.target.closest('button[data-branch]');
+document.querySelector('.file-tree, .diff-tree')?.addEventListener('click', async event => {
+    // A changed-files tree has no directory pages, so its folder names toggle too.
+    const toggle = event.target.closest('button[data-branch]') ?? event.target.closest('.tree-label')?.previousElementSibling;
     if (!toggle || toggle.disabled) return;
     const row = toggle.closest('.tree-row');
     let children = row.nextElementSibling;
@@ -76,6 +109,35 @@ document.querySelector('.file-tree')?.addEventListener('click', async event => {
     children.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
 });
+
+// The changed-files tree marks whichever diff is at the top of the viewport.
+const diffTree = document.querySelector('.diff-tree');
+if (diffTree) {
+    const panels = [...document.querySelectorAll('.diff-files .patch')];
+    const links = new Map([...diffTree.querySelectorAll('a[href^="#diff-"]')].map(a => [a.getAttribute('href').slice(1), a]));
+    let current;
+    const mark = id => {
+        const link = links.get(id);
+        if (!link || link === current) return;
+        current?.setAttribute('aria-current', 'false');
+        link.setAttribute('aria-current', 'page');
+        // Keep the mark in view without moving the page itself.
+        const pane = diffTree.querySelector('.diff-tree-scroll'), box = link.getBoundingClientRect(), frame = pane.getBoundingClientRect();
+        if (box.top < frame.top) pane.scrollTop -= frame.top - box.top;
+        else if (box.bottom > frame.bottom) pane.scrollTop += box.bottom - frame.bottom;
+        current = link;
+    };
+    const visible = new Set();
+    const observer = new IntersectionObserver(entries => {
+        for (const entry of entries) entry.isIntersecting ? visible.add(entry.target) : visible.delete(entry.target);
+        const top = panels.find(panel => visible.has(panel));
+        if (top) mark(top.id);
+    }, {rootMargin: '0px 0px -60% 0px'});
+    for (const panel of panels) observer.observe(panel);
+    // A link to one file's diff arrives with ?path= and no fragment.
+    const path = new URLSearchParams(location.search).get('path');
+    if (path && !location.hash) panels.find(panel => panel.dataset.path === path)?.scrollIntoView();
+}
 
 const editors = new Map();
 for (const field of document.querySelectorAll('input[type=search][name=q], #issue-tags')) {
@@ -190,7 +252,7 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
     const focused = document.activeElement;
-    if (!focused || focused === document.body) return;
+    if (!focused || focused === document.body || focused === pageScroller) return;
     e.preventDefault();
     const picker = focused.closest('.switcher');
     if (picker) {
@@ -200,11 +262,35 @@ document.addEventListener('keydown', e => {
     focused.closest('[popover]:popover-open')?.hidePopover();
     // Closing a popover can restore focus to its trigger.
     document.activeElement?.blur();
+    pageScroller?.focus({preventScroll: true});
 });
 document.addEventListener('click', e => {
     const label = e.target.closest('.create-label');
     if (label) label.parentElement.querySelector('summary').click();
+    const copy = e.target.closest('[data-copy]');
+    if (copy) copyText(copy.dataset.copy).then(() => {
+        const label = copy.dataset.label ??= copy.getAttribute('aria-label');
+        copy.classList.add('copied');
+        copy.setAttribute('aria-label', 'Copied');
+        clearTimeout(copy.copiedTimer);
+        copy.copiedTimer = setTimeout(() => {
+            copy.classList.remove('copied');
+            copy.setAttribute('aria-label', label);
+        }, 1500);
+    }, () => {});
 });
+// The async clipboard API needs a secure context; `gn web --host` may serve plain HTTP.
+async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand('copy');
+    area.remove();
+    if (!copied) throw new Error('copy failed');
+}
 function bindSelector(panel) {
     const form = panel.querySelector('form');
     const field = form.elements.namedItem('name');
@@ -271,13 +357,12 @@ for (const switcher of switchers) {
         const list = filter === wsFilter ? workspaceList : body.querySelector('.picker-results');
         if (!list) return;
         const wasActive = activeRows.has(filter);
-        if (reset) {
-            cancelLoad(filter); selectRow(filter, null);
-            list.replaceChildren(); list.scrollTop = 0; list.dataset.more = 'true';
-        }
-        if (loads.has(filter) || list.dataset.more !== 'true') return;
+        // A new filter keeps the old rows on screen until its results arrive;
+        // emptying the list first makes the picker collapse and flicker.
+        if (reset) cancelLoad(filter);
+        else if (loads.has(filter) || list.dataset.more !== 'true') return;
         const height = list.querySelector('a')?.getBoundingClientRect().height;
-        const offset = list.childElementCount;
+        const offset = reset ? 0 : list.childElementCount;
         const limit = reset || !height ? 18 : Math.min(18, Math.ceil((list.scrollTop + list.clientHeight) / height) + 9 - offset);
         if (limit <= 0) return;
         const controller = new AbortController(); loads.set(filter, controller);
@@ -289,6 +374,7 @@ for (const switcher of switchers) {
             if (!response.ok) throw Error();
             const page = new DOMParser().parseFromString(await response.text(),'text/html').querySelector('.picker-results');
             if (controller.signal.aborted || !list.isConnected) return;
+            if (reset) { selectRow(filter, null); list.replaceChildren(); list.scrollTop = 0; }
             appendRows(list, page);
             if (reset && wasActive) selectRow(filter, rowsFor(filter).find(el => el.matches('a')));
         } catch {

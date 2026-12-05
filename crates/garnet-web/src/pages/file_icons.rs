@@ -6,11 +6,15 @@ use crate::repository::Entry;
 
 // Classification uses directory metadata only, including for lazy tree fragments.
 pub(super) async fn icon(cx: &Cx, entry: &Entry) -> Result {
-    let name = entry.name.to_ascii_lowercase();
+    named(cx, &entry.name, entry.directory, entry.kind == "Symlink").await
+}
+
+pub(super) async fn named(cx: &Cx, name: &str, directory: bool, symlink: bool) -> Result {
+    let name = name.to_ascii_lowercase();
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    let (tone, glyph, label) = if entry.directory {
+    let (tone, glyph, label) = if directory {
         ("folder", "M2 5h6l2 2h8v9H2z", "")
-    } else if entry.kind == "Symlink" {
+    } else if symlink {
         ("code", "M3 15v-3a4 4 0 0 1 4-4h9m-5-5 5 5-5 5", "")
     } else if name.starts_with("readme") || matches!(ext, "md" | "mdx" | "rst") {
         ("docs", "M2 4q4-1 8 1 4-2 8-1v12q-4-1-8 1-4-2-8-1z M10 5v12", "")

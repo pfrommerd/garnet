@@ -9,6 +9,7 @@ rust-version.workspace = true
 serde.workspace = true
 garnet-markdown = { path = "../garnet-markdown" }
 garnet-issues.workspace = true
+garnet-agents.workspace = true
 futures.workspace = true
 garnet-repo.workspace = true
 jj-lib.workspace = true
@@ -21,4 +22,5 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+ssh-key.workspace = true
 tempfile.workspace = true

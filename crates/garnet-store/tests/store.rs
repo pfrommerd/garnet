@@ -81,6 +81,13 @@ fn roundtrip_in_directory_store() {
 }
 
 #[test]
+fn roundtrip_in_redb_store() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let url = url::Url::from_file_path(store_dir.path().join("repo.gndb")).unwrap();
+    block_on(roundtrip(url.as_str()));
+}
+
+#[test]
 fn concurrent_operations_are_merged() {
     block_on(async {
         let url = common::memory_url();

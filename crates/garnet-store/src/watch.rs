@@ -78,7 +78,31 @@ pub(crate) fn memory_stream(
     ))
 }
 
+const HEAD_SIGNAL: &str = ".changed";
+
+/// Database commits are not a portable filesystem notification source.
+/// Atomically replace a marker after committing so other processes can wake up.
+pub(crate) fn signal(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    tempfile::NamedTempFile::new_in(dir)?.persist(dir.join(HEAD_SIGNAL))?;
+    Ok(())
+}
+
+pub(crate) fn signal_directory(path: &Path) -> Result<HeadSubscription> {
+    watch_directory(path, |name| name == HEAD_SIGNAL)
+}
+
 pub(crate) fn filesystem(path: &Path) -> Result<HeadSubscription> {
+    watch_directory(path, |name| {
+        name.len() == crate::op_archive::OPERATION_ID_LENGTH * 2
+            && name.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn watch_directory(
+    path: &Path,
+    matches_file: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<HeadSubscription> {
     // The head directory is created before registering. Garnet never removes
     // these directories when advancing a log.
     std::fs::create_dir_all(path)?;
@@ -95,10 +119,10 @@ pub(crate) fn filesystem(path: &Path) -> Result<HeadSubscription> {
                     && event.paths.iter().any(|path| {
                         path == &dir
                             || (path.parent() == Some(dir.as_path())
-                                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                    n.len() == crate::op_archive::OPERATION_ID_LENGTH * 2
-                                        && n.bytes().all(|b| b.is_ascii_hexdigit())
-                                }))
+                                && path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(&matches_file))
                     }) =>
             {
                 tx.send_replace(HeadEvent::Changed);

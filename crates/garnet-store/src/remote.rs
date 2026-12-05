@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -24,6 +25,7 @@ use tokio::sync::broadcast;
 use url::Url;
 
 use crate::mmap_store::{MapObjectError, MappableObjectStore, MappingCache, MmapStore};
+use crate::redb_store::RedbStore;
 
 #[derive(Debug, Error)]
 pub enum RemoteError {
@@ -103,6 +105,15 @@ pub struct Remote {
     store: Arc<dyn MappableObjectStore>,
     prefix: ObjPath,
     events: Option<broadcast::Sender<ObjPath>>,
+    redb_coordination: Option<PathBuf>,
+}
+
+fn is_redb_path(url: &Url, path: &Path) -> bool {
+    url.scheme() == "file"
+        && !url.path().ends_with('/')
+        && path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".gndb"))
 }
 
 impl Remote {
@@ -144,6 +155,7 @@ impl Remote {
     ///
     /// Supported schemes are whatever `object_store` was built with (`s3://`,
     /// `file://`), plus `memory://<name>[/<prefix>]` for in-process stores.
+    /// `file://` paths ending in `.gndb` use redb instead of a directory.
     /// A `file://` directory must be trusted: never edit or truncate published
     /// object files in place while Garnet is using the store.
     pub fn open(url: &str) -> RemoteResult<Arc<Self>> {
@@ -158,23 +170,34 @@ impl Remote {
     }
 
     pub(crate) fn for_objects(url: &str, store: Arc<dyn MappableObjectStore>) -> Arc<Self> {
+        let parsed = Url::parse(url).ok();
+        let redb_coordination = parsed
+            .as_ref()
+            .and_then(|url| {
+                url.to_file_path()
+                    .ok()
+                    .filter(|path| is_redb_path(url, path))
+            })
+            .map(|path| {
+                path.canonicalize()
+                    .unwrap_or(path)
+                    .with_added_extension("coord")
+            });
         Arc::new(Self {
             url: url.to_owned(),
             store,
             prefix: ObjPath::default(),
-            events: Url::parse(url)
-                .ok()
-                .filter(|url| url.scheme() == "memory")
-                .map(|url| {
-                    let prefix = ObjPath::parse(url.path()).expect("valid memory prefix");
-                    let key = format!("{}/{}", url.host_str().unwrap_or_default(), prefix);
-                    MEMORY_EVENTS
-                        .lock()
-                        .unwrap()
-                        .entry(key)
-                        .or_insert_with(|| broadcast::channel(256).0)
-                        .clone()
-                }),
+            redb_coordination,
+            events: parsed.filter(|url| url.scheme() == "memory").map(|url| {
+                let prefix = ObjPath::parse(url.path()).expect("valid memory prefix");
+                let key = format!("{}/{}", url.host_str().unwrap_or_default(), prefix);
+                MEMORY_EVENTS
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert_with(|| broadcast::channel(256).0)
+                    .clone()
+            }),
         })
     }
 
@@ -193,6 +216,7 @@ impl Remote {
             store,
             prefix: ObjPath::from(prefix),
             events: None,
+            redb_coordination: None,
         })
     }
 
@@ -212,9 +236,17 @@ impl Remote {
         path
     }
 
-    pub(crate) fn local_path(&self, key: &str) -> Option<std::path::PathBuf> {
-        let root = Url::parse(&self.url).ok()?.to_file_path().ok()?;
-        Some(root.join(key))
+    pub(crate) fn local_path(&self, key: &str) -> Option<PathBuf> {
+        let url = Url::parse(&self.url).ok()?;
+        let root = url.to_file_path().ok()?;
+        (!is_redb_path(&url, &root)).then(|| root.join(key))
+    }
+
+    pub(crate) fn lock_path(&self, key: &str) -> Option<PathBuf> {
+        self.redb_coordination
+            .as_ref()
+            .map(|root| root.join(key))
+            .or_else(|| self.local_path(key))
     }
 
     pub(crate) fn subscribe(
@@ -226,6 +258,8 @@ impl Remote {
                 events.subscribe(),
                 self.path(key),
             )))
+        } else if let Some(root) = &self.redb_coordination {
+            Ok(Some(crate::watch::signal_directory(&root.join(key))?))
         } else if let Some(path) = self.local_path(key) {
             Ok(Some(crate::watch::filesystem(&path)?))
         } else {
@@ -233,9 +267,19 @@ impl Remote {
         }
     }
 
-    pub(crate) fn changed(&self, key: &str) {
+    pub(crate) async fn changed(&self, dir: &str, key: &str) {
         if let Some(events) = &self.events {
             let _ = events.send(self.path(key));
+        } else if let Some(root) = &self.redb_coordination {
+            let path = root.join(dir);
+            match runtime()
+                .spawn_blocking(move || crate::watch::signal(&path))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(%err, %dir, "could not notify workspace watchers"),
+                Err(err) => tracing::warn!(%err, %dir, "workspace notification task failed"),
+            }
         }
     }
 
@@ -259,6 +303,11 @@ impl Remote {
 
     /// Reads immutable contents, using mmap where the backend supports it.
     pub async fn get_immutable(&self, key: &str) -> RemoteResult<Option<Bytes>> {
+        // redb read guards are tied to a transaction. Use the owned copy
+        // directly instead of asking the filesystem mapping wrapper first.
+        if self.redb_coordination.is_some() {
+            return self.get(key).await;
+        }
         let store = self.store.clone();
         let path = self.path(key);
         let owned_key = key.to_owned();
@@ -396,6 +445,21 @@ pub fn open_object_store(url: &str) -> RemoteResult<Arc<MmapStore>> {
         source,
     };
     let parsed = Url::parse(url).map_err(|err| invalid(err.into()))?;
+    if parsed.scheme() == "file" {
+        match parsed.to_file_path() {
+            Ok(path) if is_redb_path(&parsed, &path) => {
+                let store = RedbStore::open(&path).map_err(|source| RemoteError::Store {
+                    key: path.display().to_string(),
+                    source,
+                })?;
+                return Ok(Arc::new(MmapStore::new(Arc::new(store), None)));
+            }
+            Err(()) if parsed.path().ends_with(".gndb") => {
+                return Err(invalid("expected a local file path".into()));
+            }
+            _ => {}
+        }
+    }
     let (store, prefix): (Arc<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "memory" {
         let name = parsed.host_str().unwrap_or("").to_owned();
         let store = MEMORY_STORES

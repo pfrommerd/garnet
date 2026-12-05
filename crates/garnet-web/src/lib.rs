@@ -51,6 +51,11 @@ fn router(authority: String, sources: Sources) -> Router {
         .page(pages::search)
         .page(pages::issues)
         .page(pages::targeted_issues)
+        .page(pages::agents)
+        .page(pages::targeted_agents)
+        .route(pages::create_agent)
+        .route(pages::agent_icon)
+        .route(pages::placeholder_icon)
         .route(pages::save_issue)
         .route(pages::editor::save)
         .route(pages::save_selector)
@@ -108,13 +113,13 @@ impl Layer for LocalBrowser {
             }
             let mut response = next.run(cx, body).await?;
             let headers = response.headers_mut();
+            headers.entry("cache-control").or_insert(HeaderValue::from_static("no-store"));
             for (name, value) in [
-                ("cache-control", "no-store"),
                 ("x-content-type-options", "nosniff"),
                 ("referrer-policy", "same-origin"),
                 (
                     "content-security-policy",
-                    "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                    "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
                 ),
             ] {
                 headers.insert(name, HeaderValue::from_static(value));

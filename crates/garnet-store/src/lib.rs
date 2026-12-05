@@ -12,6 +12,7 @@ pub mod op_heads;
 pub mod op_store;
 pub mod workspaces;
 
+mod redb_store;
 pub mod remote;
 pub mod repository;
 pub mod session;

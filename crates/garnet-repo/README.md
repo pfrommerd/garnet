@@ -29,6 +29,13 @@ reachable entry can be opened directly at that workspace. There is no
 filesystem checkout to snapshot or update.
 Use `-R <mount-path>` instead to target a mounted workspace.
 
+Use `file:///path/to/repo.gndb` to keep repository objects in a single redb
+database instead of a directory. Garnet opens it in `MultiWriter` mode so the
+CLI and a mount daemon can use it concurrently on a local filesystem. Garnet
+keeps workspace locks and change notifications in a sibling `repo.gndb.coord`
+directory; local indexes and caches remain separate. Existing directory stores
+are not converted automatically.
+
 Workspace remotes map local aliases to full workspace IDs. See
 [workspace bookmarks](../garnet-cli/docs/bookmarks.md#workspace-remotes).
 There is no repository-wide trunk head. Before upgrading an old store, use

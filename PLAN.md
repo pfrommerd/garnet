@@ -31,6 +31,7 @@ a git remote for archival and restoration.
 | Daemon socket | `<mount>/.gn/daemon.sock`, inside the mounted filesystem itself |
 | Daemon protocol | tarpc with length-delimited bincode frames over the Unix socket. The RPC clients implement jj’s store interfaces. |
 | Permissions | `.owner` files per directory, KDL, listing SSH signing keys with `read`, `write`, `create` and `own`. Each file grants or restricts relative to its parent. Checking is the job of store implementations that wrap the low-level stores; the object-store-backed stores do not check |
+| Agents and permissions | Signing keys stay the only principal that is checked. An agent is a name for a set of keys, listed in `.agents/<username>/keys.kdl`; `.owner` files may name an agent instead of a key. Changing a `keys.kdl` needs `own` |
 
 ## Background findings
 
@@ -64,6 +65,7 @@ a git remote for archival and restoration.
 | `garnet-repo` | Repository/workspace interfaces and generic jj `RepoLoader` adapter |
 | `garnet-store` | `S3Backend` and `S3OpStore` implement jj’s backend and operation store. Owns object formats, packs and mmap cache; provides ranged file reads to FUSE. |
 | `garnet-acl` | `.owner` file parsing and evaluation, signing keys and commit signatures. No I/O, no enforcement |
+| `garnet-agents` | Agent profiles under `.agents/<username>/` (`info.kdl`, `icon.png`), read from a revision. Planned: `keys.kdl`, and the username-to-keys map that `garnet-acl` evaluates agent subjects against |
 | `garnet-git` | translates between SHA-1 or SHA-256 Git and native objects; fetch/import and push |
 | `garnet-fuse` | Filesystem core plus the `fractal-fuse` io_uring binding. The core is a tree of inodes over the checked-out tree; written contents sit in sparse scratch files until a snapshot uploads them. Reconciling concurrent edits from several mounts is still planned |
 | `garnet-api` | tarpc service, serde wire types, and the client-side jj store and workspace implementations. |
@@ -328,6 +330,69 @@ of standalone copies are not implemented.
   changes, judged against the parent commit's `.owner` files. A key granted
   `read` can read older commits too.
 
+### Agents and permissions
+
+Planned; none of this is implemented. Today a profile is self-declared data
+with no keys, and `.owner` files name only keys.
+
+- Keys remain the only principal that is checked. An agent is a name for a
+  set of keys, so a signature still identifies a key, and the key identifies
+  at most one agent.
+- `.agents/<username>/keys.kdl` lists the agent's SSH signing keys, apart
+  from `info.kdl` and `icon.png`, which stay ordinary files:
+
+  ```kdl
+  key "ssh-ed25519 AAAAC3Nz..."
+  key "ssh-ed25519 AAAAC3Nz..." name=laptop
+  ```
+
+- An `.owner` entry may take an agent as its subject. Entries naming a key
+  keep working.
+
+  ```kdl
+  restrict * write create own
+  grant "@release-bot" write create
+  ```
+
+- Precedence, per key and permission: an entry naming the key, then an entry
+  naming the key's agent, then `*`, then the parent directory.
+- `garnet-acl` stays free of I/O and evaluates keys. `Policy` is given a map
+  from username to keys alongside the `.owner` files; the enforcing layer
+  builds it with `garnet-agents`. `garnet-agents` depends on `garnet-acl`
+  for `Key`, and the names `.agents` and `keys.kdl` are constants of
+  `garnet-acl`, beside `OWNER_FILE`.
+- The map comes from the same tree as the `.owner` files: the parent
+  commit's. Otherwise a commit could add its signer to an agent and use the
+  agent's access at once.
+- `Change::requires` asks for `own` in `.agents/<username>` for any change
+  (added, modified or removed) to `.agents/<username>/keys.kdl`, as it does
+  for `.owner`. Only that exact depth counts: a `keys.kdl` elsewhere, or
+  deeper in an agent's directory, is an ordinary file. Removing an agent's
+  directory removes its `keys.kdl`, so it needs `own` too.
+- So a key with `create` in `.agents` can register a profile, which has no
+  keys until a key with `own` there adds `keys.kdl`. An agent rotates its
+  own keys only where `.agents/<username>/.owner` grants it `own`.
+- A commit is refused if its `keys.kdl` adds a key that another agent holds
+  in the parent tree. Without this, an agent could claim someone else's key
+  and void their access. If a merge still ends up with one key under two
+  agents (each side claimed it), the key belongs to neither.
+- Everything fails closed. An agent that is unknown, or whose `keys.kdl` is
+  missing, malformed or conflicted, has no keys, so entries granting to it
+  grant nothing. This depends on the tree and so is not an `.owner` parse
+  error; `gn acl show` warns about it instead.
+- Restricting an agent only means something below a `restrict *`: a key
+  taken out of the agent, or a new key, is judged as `*`. The same holds for
+  restricting a key today.
+- `kind` (`human` or `machine`) stays descriptive and has no bearing on
+  access.
+- Attribution: a commit whose signer is one of an agent's keys can be shown
+  as verified for that agent.
+- Open: which key signs commits made through the web (for one, **Create
+  Agent**). That key is the one that needs `create` in `.agents`.
+- The `garnet-web` README (profiles "don't grant access") and the
+  `garnet-agents` crate docs ("not authenticated identities") need rewording
+  once keys exist.
+
 ## Milestones
 
 ### Phase 0: Scaffold
@@ -462,6 +527,12 @@ of standalone copies are not implemented.
 - [x] `garnet-acl`: `.owner` parsing with `grant` and `restrict`, evaluation of a path's access, SSH keys and commit signatures
 - [x] `gn acl show [-r <rev>] [<path>]`, with tests headless and in a kernel mount
 - [ ] Network server that wraps a store and checks permissions (not started; design under Architecture)
+- [ ] `keys.kdl` in `garnet-agents`: parse, list an agent's keys, build the username-to-keys map
+- [ ] Agent subjects in `.owner` files; `Policy` evaluates them against a supplied map
+- [ ] `Change::requires` asks for `own` on `.agents/<username>/keys.kdl`
+- [ ] Check for refusing a `keys.kdl` change that adds a key another agent holds
+- [ ] `gn acl show` resolves agent subjects and warns about ones with no keys
+- [ ] Decide which key signs web edits
 
 ## Open items
 

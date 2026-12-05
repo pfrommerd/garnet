@@ -31,9 +31,10 @@
 }
 :root[data-theme=light] { color-scheme: light; }
 :root[data-theme=dark] { color-scheme: dark; }
-html { background: var(--page-background); scrollbar-gutter: stable; }
+html { background: var(--page-background); }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--page-background); color: var(--foreground); }
+/* The header never scrolls: the page below it is the only scrolling area. */
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; background: var(--page-background); color: var(--foreground); }
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
@@ -42,7 +43,14 @@ ul { margin: 0; }
 pre, code, .mono { font-family: var(--mono); }
 pre { overflow: auto; }
 .muted { color: var(--muted-foreground); }
-.site-header { background: var(--card); border-bottom: 1px solid var(--border); }
+/* theme.js measures the scrollbar so the header's columns stay over the page's. */
+.site-header { flex: none; position: relative; z-index: 20; padding-inline-end: var(--scrollbar-width, 0px); background: var(--card); border-bottom: 1px solid var(--border); }
+.page-grid { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; align-content: start; }
+.page-grid:focus { outline: none; }
+@media print {
+    body { height: auto; display: block; overflow: visible; }
+    .page-grid { overflow: visible; }
+}
 /* Shared columns keep the switcher and filters in the outer rail. Tabs, results
    and other page content start and end at the same guides. */
 .header-inner, .page-grid { --rail: clamp(12rem, 16vw, 16rem); display: grid; grid-template-columns: var(--tree-track, minmax(var(--rail), 1fr)) minmax(0, 1156px) minmax(2.5rem, 1fr); column-gap: 16px; padding-inline: 12px; }
@@ -188,12 +196,50 @@ form .query-editor :is(input[type=search], #issue-tags) { flex: 1 1 5rem; width:
 .issue-list li + li { border-top: 1px solid var(--border); }
 .issue-list li:hover { background: var(--muted); }
 .issue-list small { display: block; }
+.agents-list { list-style: none; margin: 0; padding: 0; }
+.agents-list li { display: flex; align-items: center; gap: 12px; padding: 12px 16px; overflow-wrap: anywhere; }
+.agents-list li + li { border-top: 1px solid var(--border); }
+.agent-icon { flex: none; border-radius: 50%; object-fit: contain; }
+.commit-attribution { display: flex; align-items: center; flex-wrap: wrap; gap: 2px .3em; color: var(--muted-foreground); font-size: .85rem; font-weight: normal; line-height: 20px; min-width: 0; overflow-wrap: anywhere; }
+.commit-attribution time { font-size: inherit; }
+.commit-person { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; color: var(--foreground); font-weight: 550; }
+.commit-person .agent-icon { display: block; }
+.avatar-stack { display: inline-flex; flex: none; }
+.avatar-stack .agent-icon { display: block; background: var(--card); box-shadow: 0 0 0 2px var(--muted); }
+.avatar-stack .agent-icon + .agent-icon { margin-inline-start: -7px; }
+.commit-person > span { min-width: 0; }
+.agent-create { max-width: 46rem; margin-inline: auto; }
+.agent-create-heading { border-bottom: 1px solid var(--border); padding-block: 8px 16px; }
+.agent-create-heading h1 { margin: 0; font-size: 1.65rem; line-height: 1.3; font-weight: 650; }
+.agent-create-heading p { margin: 6px 0 0; color: var(--muted-foreground); }
+.agent-form-fields { display: grid; gap: 20px; padding-block: 16px 24px; }
+.agent-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.agent-form-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; padding-block: 16px; border-top: 1px solid var(--border); }
+.field { display: grid; gap: 6px; min-width: 0; }
+.field-label { font-weight: 550; }
+.radio-segments { display: inline-flex; justify-self: start; gap: 2px; padding: 3px; background: var(--muted); color: var(--muted-foreground); border-radius: var(--radius); }
+.radio-segments label { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: calc(var(--radius) - 2px); cursor: pointer; }
+.radio-segments input { margin: 0; accent-color: var(--primary); }
+.radio-segments label:has(:checked) { background: var(--background); color: var(--foreground); box-shadow: 0 1px 3px #0002; }
+.radio-segments label:has(:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; }
+.field-description { margin: 0; color: var(--muted-foreground); font-size: .875rem; }
+.field :is(.text-input, .native-select) { min-block-size: 2.25rem; }
+select.native-select { justify-self: start; max-width: 100%; background: var(--background); color: var(--foreground); border-color: var(--input); padding-inline: 10px; }
+@media (max-width: 540px) { .agent-form-row { grid-template-columns: 1fr; } }
 .issue-state, .issue-icon { color: var(--issue-foreground); background: var(--issue-open); border-radius: 99px; }
 .issue-state { padding: 2px 10px; }
 .issue-icon { flex: none; width: 16px; line-height: 16px; text-align: center; font-size: 10px; }
 .closed { background: var(--issue-closed); }
 .search-results ul { list-style: none; padding: 0; margin-block: 14px; }
-.search-results li { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.search-results > ul > li { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.search-results > ul > li.search-hit { padding: 0; margin-bottom: 14px; }
+.search-hit-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 8px; font-weight: 550; }
+.search-hit-heading .muted { font-weight: normal; white-space: nowrap; }
+.search-hit .source li.match { background: color-mix(in srgb, var(--link) 9%, transparent); }
+.search-hit .source li.match .line-number { color: var(--link); font-weight: 650; }
+.search-hit .source li.gap { min-height: 1.2em; background: var(--muted); color: var(--muted-foreground); border-block: 1px solid var(--border); }
+.search-hit .source li.gap .line-number { background: transparent; border: 0; line-height: 1.2; }
+.search-results mark { background: light-dark(#ffe58a, #7a5c00); color: inherit; border-radius: 2px; }
 .search-results pre { background: var(--muted); padding: 8px; margin-bottom: 0; }
 @media (max-width: 760px) {
     .header-inner { grid-template-columns: minmax(0, 1fr) max-content 2.5rem; gap: 6px; padding-block: 6px; }
@@ -231,9 +277,9 @@ main > h2 { margin-bottom: 12px; }
 .button:hover { border-color: var(--muted-foreground); text-decoration: none; }
 .button[aria-current="true"] { background: var(--accent); color: var(--accent-foreground); border-color: var(--primary); }
 .badge { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 0 7px; color: var(--muted-foreground); white-space: nowrap; font-size: .85rem; font-weight: 550; }
-.path-bar { margin-top: 10px; overflow-wrap: anywhere; }
+.path-bar { min-block-size: 2.25rem; margin-top: 10px; overflow-wrap: anywhere; }
 .wc-control { display: inline-grid; place-items: center; width: 8.5rem; height: 2.25rem; padding: 0; margin-inline-start: auto; font-weight: 550; }
-button.wc-control[popovertarget] { anchor-name: --wc-trigger; color: var(--issue-foreground); background: var(--issue-open); border-color: transparent; }
+button.wc-control[popovertarget] { anchor-name: --wc-trigger; width: auto; min-width: 8.5rem; padding-inline: 12px; white-space: nowrap; color: var(--issue-foreground); background: var(--issue-open); border-color: transparent; }
 button.wc-control[popovertarget]:hover { background: color-mix(in srgb, var(--issue-open) 90%, black); }
 .wc-badge { color: light-dark(#286439, #91c89f); background: light-dark(#e1efe4, #223b29); border-radius: var(--radius); }
 #wc-actions { position: fixed; position-anchor: --wc-trigger; inset: auto; top: anchor(bottom); right: anchor(right); margin: 5px 0 0; }
@@ -259,11 +305,16 @@ button.wc-control[popovertarget]:hover { background: color-mix(in srgb, var(--is
 .file-tree { --marker-width: 4px; --marker-gutter: calc(var(--marker-width) + .25rem); align-self: start; display: flex; flex-direction: column; padding: 1rem .75rem; padding-inline-start: .5rem; background: var(--page-background); }
 /* The tree extends 12px into the grid's outer padding. */
 .page-grid:has(> .file-tree) { --tree-track: var(--file-tree-track); }
-.file-tree > strong { flex: none; margin: 0 0 .6rem; }
 .file-tree > .tree-branch { min-height: 0; overflow: auto; padding-inline-start: var(--marker-gutter); }
 .tree-divider { display: none; }
 @media (min-width: 761px) {
-    .file-tree { position: sticky; top: 0; width: calc(100% + 12px); height: 100dvh; border-right: 1px solid var(--border); }
+    /* Beside a file tree the page stays put: the tree and the content each scroll on their own. */
+    .page-grid:has(> .file-tree) { grid-template-rows: minmax(0, 1fr); overflow: hidden; scrollbar-gutter: auto; padding-inline-end: 0; }
+    .file-tree { position: relative; align-self: stretch; width: calc(100% + 12px); border-right: 1px solid var(--border); }
+    /* Vertical only: containing the horizontal axis too would swallow the back/forward swipe. */
+    .file-tree > .tree-branch { overscroll-behavior-y: contain; }
+    .file-tree + main { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; padding-inline-end: 12px; }
+    .file-tree + main:focus { outline: none; }
     .tree-divider { display: block; position: absolute; inset: 0 -4px 0 auto; width: 8px; cursor: col-resize; touch-action: none; user-select: none; }
     .tree-divider:is(:hover,:focus-visible,:active)::after { content: ""; display: block; width: 2px; height: 100%; margin: auto; background: var(--link); }
     .file-tree + main { grid-column: 2 / -1; }
@@ -278,7 +329,7 @@ button.wc-control[popovertarget]:hover { background: color-mix(in srgb, var(--is
 .directory-table tr > :first-child:not([colspan]) { width: 40%; }
 .directory-table :is(th,td).modified-column { width: 10rem; text-align: right; }
 .directory-table .modified-column:has(+ .actions-column) { padding-inline-end: .2rem; }
-.directory-table .actions-column { width: var(--action-width); padding-inline: 0; text-align: center; }
+.directory-table .actions-column { width: calc(var(--action-width) + .8rem); padding-inline: .4rem; text-align: center; }
 .directory-table td { border-top: 1px solid var(--border); color: var(--muted-foreground); }
 .directory-table td:first-child { color: var(--foreground); }
 .directory-table td a { color: inherit; }
@@ -290,8 +341,40 @@ button.wc-control[popovertarget]:hover { background: color-mix(in srgb, var(--is
 .tree-branch { --indent: calc(var(--parent-indent, -7.5px) + 7.5px); list-style: none; margin: 0; padding: 0; }
 .tree-branch > li { --parent-indent: var(--indent); }
 .tree-row { position: relative; padding-block: 1px; }
-.tree-row a { display: block; line-height: 1.9rem; overflow: hidden; text-overflow: ellipsis; color: var(--foreground); white-space: nowrap; border-radius: .3rem; margin-inline-start: calc(var(--indent) + 1.5rem); padding-inline: .375rem; }
-.tree-row a[aria-current=page], .tree-row a:hover { background: var(--accent); }
+.tree-row :is(a, .tree-label) { display: block; line-height: 1.9rem; overflow: hidden; text-overflow: ellipsis; color: var(--foreground); white-space: nowrap; border-radius: .3rem; margin-inline-start: calc(var(--indent) + 1.5rem); padding-inline: .375rem; }
+.tree-row a[aria-current=page], .tree-row :is(a, .tree-label):hover { background: var(--accent); }
+.tree-label { cursor: pointer; }
+.diff-rule { border: 0; border-top: 1px solid var(--border); margin: 0; }
+.diff-viewer { scroll-margin-top: 0; }
+.diff-tree { --marker-width: 4px; --marker-gutter: calc(var(--marker-width) + .25rem); position: relative; min-width: 0; }
+.diff-tree-scroll { padding: 14px .75rem 14px calc(.5rem + var(--marker-gutter)); }
+.diff-files { min-width: 0; padding-block: 16px; }
+.diff-files .patch { scroll-margin-top: 12px; }
+.diff-files .patch:target { border-color: var(--link); }
+.patch > .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+.patch > .panel-heading > span:first-child { min-width: 0; }
+@media (min-width: 761px) {
+    /* The card keeps the centered column; the rule and the viewer use the whole page width. */
+    .page-grid main:has(> .diff-viewer) { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-content: start; padding-bottom: 0; }
+    main:has(> .diff-viewer) > * { grid-column: 2; min-width: 0; }
+    main:has(> .diff-viewer) > :is(.diff-rule, .diff-viewer) { grid-column: 1 / -1; }
+    .diff-rule { margin-inline: -12px; }
+    .diff-viewer { display: grid; grid-template-columns: var(--file-tree-track, var(--rail)) minmax(0, 1fr); column-gap: 16px; min-height: 70dvh; }
+    /* As for the page-level tree, the pane is 12px wider than its track and reaches the page edge. */
+    .diff-tree { margin-inline-start: -12px; border-right: 1px solid var(--border); }
+    .diff-tree-scroll { position: sticky; top: 0; max-height: var(--page-height, calc(100dvh - 3.3rem)); overflow: auto; }
+}
+@media (max-width: 760px) {
+    .diff-tree { border-bottom: 1px solid var(--border); }
+    .diff-tree-scroll { max-height: 12rem; overflow: auto; }
+}
+.diff-status { float: inline-end; margin-inline-start: 8px; font-family: var(--mono); font-weight: 650; color: var(--muted-foreground); }
+.diff-status.added, .diff-totals .additions { color: light-dark(#1a7f37, #3fb950); }
+.diff-status.deleted, .diff-totals .deletions { color: light-dark(#cf222e, #f85149); }
+.diff-status.modified { color: light-dark(#9a6700, #d29922); }
+.commit-stats { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+.diff-totals { font-weight: 650; }
+
 .tree-row:has(> a[aria-current=page])::after,
 li:has(> .tree-branch[hidden] a[aria-current=page]) > .tree-row::after { content: ""; position: absolute; inset-block: .2rem; inset-inline-start: calc(0px - var(--marker-gutter)); width: var(--marker-width); border-radius: 2px; background: var(--link); pointer-events: none; }
 .tree-row button { position: absolute; inset-inline-start: var(--indent); top: 50%; translate: 0 -50%; width: 1.5rem; height: 1.5rem; padding: 0; border: 0; background: none; color: var(--muted-foreground); cursor: pointer; }
@@ -315,7 +398,7 @@ li:has(> .tree-branch[hidden] a[aria-current=page]) > .tree-row::after { content
 .save-error { color: light-dark(#a51a28,#ff929a); }
 .panel-heading { background: var(--muted); border-bottom: 1px solid var(--border); padding: 11px 16px; font-weight: 600; }
 .commit-summary { display: flex; gap: 12px; justify-content: space-between; }
-.commit-summary a:first-child { color: var(--foreground); overflow-wrap: anywhere; }
+.commit-summary :is(a:first-child, .summary) { color: var(--foreground); overflow-wrap: anywhere; }
 .file-list, .history-list { list-style: none; padding: 0; }
 .file-list li, .history-list li { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 16px; }
 .file-list li + li, .history-list li + li { border-top: 1px solid var(--border); }
@@ -339,7 +422,8 @@ li:has(> .tree-branch[hidden] a[aria-current=page]) > .tree-row::after { content
 .cm-editor .cm-content:focus { outline: none; }
 .cm-editor .cm-scroller { min-height: 24em; max-height: 70vh; font-family: inherit; line-height: 1.5; }
 .cm-editor .cm-scroller .cm-gutters { background: var(--card); border: 0; }
-.cm-editor .cm-content { padding: 0; caret-color: var(--foreground); }
+/* CodeMirror assumes a light theme and sets a black caret from a stylesheet that loads after this one. */
+.cm-editor .cm-content { padding: 0; caret-color: var(--foreground) !important; }
 .entry-icon { flex: 0 0 16px; display: grid; place-items: center; color: var(--muted-foreground); }
 .entry-icon .file-icon { margin: 0; }
 .entry-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -405,10 +489,23 @@ a-dd, a-er { color: light-dark(#a40e26, #ff7b72); }
 .history-list li { padding-block: 13px; }
 .history-detail { min-width: 0; overflow-wrap: anywhere; }
 .history-detail .badge { margin-inline-start: 6px; }
+.history-detail .commit-attribution { margin-top: 4px; }
+.history-revision { display: flex; align-items: center; gap: 14px; flex: none; }
+.history-ids { display: grid; gap: 2px; font-size: .78rem; }
+.history-ids > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.history-ids a { color: var(--foreground); white-space: nowrap; }
+.history-ids a:is(:hover, :focus-visible) { color: var(--link); }
+.copy-id { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.copy-id:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--foreground) 12%, var(--card)); color: var(--foreground); }
+.copy-id:not(.copied) .copied-icon, .copy-id.copied .copy-icon { display: none; }
+.copy-id.copied { color: var(--issue-open); }
+.button.browse-code { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
 .summary { color: var(--foreground); font-weight: 650; }
 .pagination { display: flex; justify-content: center; gap: 8px; }
 .commit-detail pre { margin: 0; padding: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.commit-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+.commit-credits { display: grid; gap: 6px; }
+.credit-role { min-width: 7em; margin-inline-end: 12px; }
+.commit-meta { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
 .parent-picker { justify-content: start; }
 .patch-lines > div { min-height: 1.5em; min-width: max-content; padding: 0 12px; }
 .patch-lines .addition { background: var(--add); }

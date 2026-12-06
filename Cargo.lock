@@ -1837,7 +1837,8 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "garnet-acl",
- "garnet-repo",
+ "garnet-core",
+ "garnet-store",
  "jj-lib",
  "kdl",
  "png",
@@ -1848,9 +1849,12 @@ dependencies = [
 name = "garnet-api"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "async-trait",
+ "bytes",
  "futures",
- "garnet-repo",
+ "garnet-core",
+ "garnet-search",
  "garnet-store",
  "jj-lib",
  "serde",
@@ -1869,6 +1873,7 @@ name = "garnet-cli"
 version = "0.1.0"
 dependencies = [
  "ansi-to-tui",
+ "async-trait",
  "bstr",
  "clap",
  "clap-markdown",
@@ -1885,10 +1890,10 @@ dependencies = [
  "garnet-acl",
  "garnet-agents",
  "garnet-api",
+ "garnet-core",
  "garnet-daemon",
  "garnet-git",
  "garnet-issues",
- "garnet-repo",
  "garnet-store",
  "garnet-web",
  "globset",
@@ -1934,13 +1939,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "garnet-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "jj-lib",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "garnet-daemon"
 version = "0.1.0"
 dependencies = [
  "futures",
  "garnet-api",
+ "garnet-core",
  "garnet-fuse",
- "garnet-repo",
+ "garnet-search",
  "garnet-store",
  "jj-lib",
  "libc",
@@ -1960,9 +1978,10 @@ dependencies = [
 name = "garnet-fuse"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "fractal-fuse",
  "futures",
- "garnet-repo",
+ "garnet-core",
  "garnet-store",
  "jj-lib",
  "libc",
@@ -1976,7 +1995,7 @@ name = "garnet-git"
 version = "0.1.0"
 dependencies = [
  "futures",
- "garnet-repo",
+ "garnet-core",
  "garnet-store",
  "gix 0.91.0",
  "jj-lib",
@@ -1993,7 +2012,9 @@ name = "garnet-issues"
 version = "0.1.0"
 dependencies = [
  "futures",
- "garnet-repo",
+ "garnet-core",
+ "garnet-search",
+ "garnet-store",
  "jj-lib",
  "type-safe-id",
 ]
@@ -2008,34 +2029,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "garnet-repo"
+name = "garnet-search"
 version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
- "bincode",
- "blake3",
- "bytes",
  "futures",
- "jj-lib",
- "rand 0.9.5",
- "rkyv",
- "serde",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "garnet-search"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "garnet-repo",
+ "garnet-core",
  "globset",
  "jj-lib",
  "regex",
  "rusqlite",
+ "serde",
  "tempfile",
  "tokio",
 ]
@@ -2044,6 +2049,7 @@ dependencies = [
 name = "garnet-store"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "async-trait",
  "bincode",
  "blake3",
@@ -2051,7 +2057,7 @@ dependencies = [
  "chrono",
  "fastcdc",
  "futures",
- "garnet-repo",
+ "garnet-core",
  "garnet-search",
  "gix-hash 0.29.0",
  "gix-object 0.67.0",
@@ -2080,11 +2086,14 @@ dependencies = [
 name = "garnet-web"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures",
  "garnet-agents",
+ "garnet-core",
  "garnet-issues",
  "garnet-markdown",
- "garnet-repo",
+ "garnet-search",
+ "garnet-store",
  "jj-lib",
  "regex",
  "serde",

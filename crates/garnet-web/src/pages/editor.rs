@@ -92,7 +92,11 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
     let delete = form.action == "delete";
     let rename = form.action == "rename";
     let filename = form.filename.as_deref();
-    if !delete && (create || rename || filename.is_some()) && filename.is_none_or(|name| name.contains(['/', '\\', '\0']) || matches!(name, "" | "." | "..")) {
+    if !delete
+        && (create || rename || filename.is_some())
+        && filename
+            .is_none_or(|name| name.contains(['/', '\\', '\0']) || matches!(name, "" | "." | ".."))
+    {
         return Err(bad_request("Enter a single file name").into());
     }
     let original = match form.action.as_str() {
@@ -136,16 +140,24 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
     let saved = sources
         .edit_file(
             scope.source.workspace,
-            garnet_repo::file_edit::FileEdit {
+            garnet_store::file_edit::FileEdit {
                 base: form.base,
                 path: path.as_internal_file_string().into(),
                 create,
                 delete,
                 rename: if rename {
-                    Some(garnet_repo::file_edit::Rename::Move(filename.unwrap().into()))
-                } else if !create && !delete && let Some(name) = filename && path.split().map(|(_, n)| n.as_internal_str()) != Some(name) {
-                    Some(garnet_repo::file_edit::Rename::Edit(name.into()))
-                } else { None },
+                    Some(garnet_store::file_edit::Rename::Move(
+                        filename.unwrap().into(),
+                    ))
+                } else if !create
+                    && !delete
+                    && let Some(name) = filename
+                    && path.split().map(|(_, n)| n.as_internal_str()) != Some(name)
+                {
+                    Some(garnet_store::file_edit::Rename::Edit(name.into()))
+                } else {
+                    None
+                },
                 related: None,
                 content,
                 reference: reference.clone(),
@@ -164,7 +176,8 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
         id,
         op: saved.operation,
     };
-    let saved_path = RepoPathBuf::from_internal_string(saved.path).map_err(|e| bad_request(e.to_string()))?;
+    let saved_path =
+        RepoPathBuf::from_internal_string(saved.path).map_err(|e| bad_request(e.to_string()))?;
     let mut path = &*saved_path;
     if delete || rename {
         path = path.parent().unwrap_or(RepoPath::root());

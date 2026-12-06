@@ -7,6 +7,8 @@ jail.mkJail {
   sandbox = true;
   packages = with pkgs; [
     uv nodejs rustc cargo rustfmt gnumake cmake clang clang-tools
+    # rustc includes wasm32-unknown-unknown; provide its external WASM linker.
+    rustc.llvmPackages.lld
     zip tree file jujutsu git-lfs fd less openssl pkg-config
   ];
   network = true;

@@ -1,8 +1,8 @@
 //! Attribute each rendered section to the commits that introduced and last edited it.
 //! At a merge prefer a parent containing the unchanged section over the first parent.
 use crate::IssueDocument;
-use futures::{StreamExt as _, TryStreamExt as _};
-use garnet_repo::Result;
+use futures::TryStreamExt as _;
+use garnet_core::Result;
 use jj_lib::backend::{CommitId, FileId, Signature, TreeValue};
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::{
@@ -51,8 +51,7 @@ impl History<'_> {
         // Attribute edits within a change before crossing into its parent changes.
         if !self.parents.contains_key(commit.id()) {
             let mut entries =
-                jj_lib::evolution::walk_predecessors(self.repo, std::slice::from_ref(commit.id()))
-                    .boxed_local();
+                garnet_store::index::evolution(self.repo, std::slice::from_ref(commit.id()));
             while let Some(entry) = entries.try_next().await? {
                 let prior = entry
                     .predecessors()

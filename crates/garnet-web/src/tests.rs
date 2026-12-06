@@ -95,13 +95,24 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
         remaining = remaining.split_once(version.description()).unwrap().1;
         let commit_path = format!("/commit/{}", version.id().hex());
         assert!(remaining.contains(&commit_path));
-        let detail = request(&app, &format!("{commit_path}?workspace={}", garnet_repo::WorkspaceId::from([1;16])), StatusCode::OK).await;
+        let detail = request(
+            &app,
+            &format!(
+                "{commit_path}?workspace={}",
+                garnet_core::WorkspaceId::from([1; 16])
+            ),
+            StatusCode::OK,
+        )
+        .await;
         assert!(detail.contains(&path) && detail.contains(version.description()));
         assert!(detail.contains(">Authored by</span>") && detail.contains(">Committed by</span>"));
     }
     assert_eq!(page.matches(">Current<").count(), 1);
     // Each version names its committer, even one who is also the author.
-    assert_eq!(page.matches("<span>committed by</span>").count(), versions.len());
+    assert_eq!(
+        page.matches("<span>committed by</span>").count(),
+        versions.len()
+    );
     assert!(page.contains(">unknown</span>") && !page.contains("<span>committed</span>"));
     assert!(!page.contains(&format!("/commit/{}", root.id().hex())));
     let old = request(&app, &format!("{path}?op={original_op}"), StatusCode::OK).await;
@@ -119,21 +130,39 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
     assert_eq!(divergent.matches(">Current<").count(), 2);
     assert!(divergent.contains("Divergent version"));
     request(&app, "/revisions/not-a-change", StatusCode::NOT_FOUND).await;
-    request(&app, &format!("/change/{}", change.reverse_hex()), StatusCode::NOT_FOUND).await;
+    request(
+        &app,
+        &format!("/change/{}", change.reverse_hex()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 
     // The same URLs follow workspace refs across operations, but not commit IDs.
-    let ws = garnet_repo::WorkspaceId::from([1;16]);
+    let ws = garnet_core::WorkspaceId::from([1; 16]);
     for version in [&versions[0], &versions[2]] {
         let mut tx = repo.start_transaction();
-        tx.repo_mut().set_wc_commit(WorkspaceName::DEFAULT.to_owned(), version.id().clone()).unwrap();
-        tx.repo_mut().set_local_bookmark_target(RefName::new("release/test"), RefTarget::normal(version.id().clone()));
+        tx.repo_mut()
+            .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), version.id().clone())
+            .unwrap();
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new("release/test"),
+            RefTarget::normal(version.id().clone()),
+        );
         repo = tx.commit("move browsing targets").await.unwrap();
         for path in [format!("/tree/{ws}"), format!("/tree/{ws}/release%2Ftest")] {
-            assert!(request(&app, &path, StatusCode::OK).await.contains(version.description()));
+            assert!(
+                request(&app, &path, StatusCode::OK)
+                    .await
+                    .contains(version.description())
+            );
         }
         let pinned = format!("/tree/{}", versions[0].id().hex());
         for path in [pinned.clone(), format!("{pinned}?workspace={ws}")] {
-            assert!(request(&app, &path, StatusCode::OK).await.contains(versions[0].description()));
+            assert!(
+                request(&app, &path, StatusCode::OK)
+                    .await
+                    .contains(versions[0].description())
+            );
         }
     }
 }
@@ -141,22 +170,41 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
 #[tokio::test]
 async fn selector_pages_and_filters_beyond_its_preload() {
     let dir = tempfile::tempdir().unwrap();
-    let settings = UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
-    let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT).await.unwrap();
+    let settings =
+        UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
+        .await
+        .unwrap();
     let mut tx = repo.start_transaction();
     let id = repo.store().root_commit_id();
     for i in 0..30 {
-        tx.repo_mut().set_local_bookmark_target(RefName::new(&format!("branch-{i:02}")), RefTarget::normal(id.clone()));
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new(&format!("branch-{i:02}")),
+            RefTarget::normal(id.clone()),
+        );
     }
     tx.commit("populate picker").await.unwrap();
-    let app = super::router(HOST.into(), super::Sources::Single(workspace.repo_loader().clone(), [1;16].into()));
+    let app = super::router(
+        HOST.into(),
+        super::Sources::Single(workspace.repo_loader().clone(), [1; 16].into()),
+    );
     let first = request(&app, "/workspace-revisions", StatusCode::OK).await;
     assert_eq!(first.matches("class=\"revision-label\"").count(), 18);
     assert!(first.contains("data-more=\"true\"") && !first.contains(">branch-29<"));
-    let next = request(&app, "/workspace-revisions?offset=18&limit=1", StatusCode::OK).await;
+    let next = request(
+        &app,
+        "/workspace-revisions?offset=18&limit=1",
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(next.matches("class=\"revision-label\"").count(), 1);
     assert!(next.contains(">branch-17<") && !first.contains(">branch-17<"));
-    let filtered = request(&app, "/workspace-revisions?filter=BRANCH-29", StatusCode::OK).await;
+    let filtered = request(
+        &app,
+        "/workspace-revisions?filter=BRANCH-29",
+        StatusCode::OK,
+    )
+    .await;
     assert!(filtered.contains(">branch-29<") && filtered.contains("data-more=\"false\""));
 }
 
@@ -200,11 +248,14 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .unwrap();
     tx.repo_mut()
         .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(commit.id().clone()));
-    tx.repo_mut().set_local_bookmark_target(RefName::new("feature/ui"), RefTarget::normal(commit.id().clone()));
+    tx.repo_mut().set_local_bookmark_target(
+        RefName::new("feature/ui"),
+        RefTarget::normal(commit.id().clone()),
+    );
     let tip = tx.commit("add files").await.unwrap();
     let id = commit.id().hex();
     let op = tip.op_id().hex();
-    let ws = garnet_repo::WorkspaceId::from([1;16]);
+    let ws = garnet_core::WorkspaceId::from([1; 16]);
     let loader = workspace.repo_loader().clone();
     let app = super::router(
         HOST.to_owned(),
@@ -213,7 +264,12 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
 
     let bookmark = request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
     assert!(!bookmark.contains("Go to working copy"));
-    let historical = request(&app, &format!("/issues?ref={}", parent.id().hex()), StatusCode::OK).await;
+    let historical = request(
+        &app,
+        &format!("/issues?ref={}", parent.id().hex()),
+        StatusCode::OK,
+    )
+    .await;
     assert!(historical.contains("Go to working copy"));
     let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
     assert!(
@@ -246,7 +302,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(detail.contains("committed by Author") && !detail.contains("(edited)"));
     // A later manual Markdown edit is attributed to its actual committer, too.
     let issue_id = "issue_01h5fskfskefp8qwnsyz5hj55t";
-    let issue_path = RepoPathBuf::from_internal_string(".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md").unwrap();
+    let issue_path = RepoPathBuf::from_internal_string(
+        ".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md",
+    )
+    .unwrap();
     let mut changed = MergedTreeBuilder::new(commit.tree());
     let mut updated = &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nUpdated comment"[..];
     let blob = repo
@@ -277,12 +336,40 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .write()
         .await
         .unwrap();
-    let listing = request(&app, &format!("/tree/{}", edited.id().hex()), StatusCode::OK).await;
-    let rows = listing.split_once("<table class=\"directory-table\"").unwrap().1.split_once("</table>").unwrap().0.split("</tr>").collect::<Vec<_>>();
+    let listing = request(
+        &app,
+        &format!("/tree/{}", edited.id().hex()),
+        StatusCode::OK,
+    )
+    .await;
+    let rows = listing
+        .split_once("<table class=\"directory-table\"")
+        .unwrap()
+        .1
+        .split_once("</table>")
+        .unwrap()
+        .0
+        .split("</tr>")
+        .collect::<Vec<_>>();
     let issue_dir = rows.iter().find(|row| row.contains("/.issues\"")).unwrap();
-    assert!(issue_dir.contains("Update issue thread") && issue_dir.contains(&super::repository::date(edited.committer().timestamp, "%Y-%m-%d %H:%M %:z")));
-    let readme = rows.iter().find(|row| row.contains("/README.md\"")).unwrap();
-    assert!(readme.contains("Add first files") && readme.contains(&super::repository::date(commit.committer().timestamp, "%Y-%m-%d %H:%M %:z")));
+    assert!(
+        issue_dir.contains("Update issue thread")
+            && issue_dir.contains(&super::repository::date(
+                edited.committer().timestamp,
+                "%Y-%m-%d %H:%M %:z"
+            ))
+    );
+    let readme = rows
+        .iter()
+        .find(|row| row.contains("/README.md\""))
+        .unwrap();
+    assert!(
+        readme.contains("Add first files")
+            && readme.contains(&super::repository::date(
+                commit.committer().timestamp,
+                "%Y-%m-%d %H:%M %:z"
+            ))
+    );
     assert!(!listing.contains("href=\"/revisions/"));
     let thread = request(
         &app,
@@ -325,19 +412,32 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     }
     let home = request(&app, "/", StatusCode::OK).await;
     assert!(home.contains("<h1>Welcome</h1>"), "{home}");
-    assert!(home.contains("type=\"checkbox\"") && home.contains("data-fence-language=\"rs\">fn main()"));
+    assert!(
+        home.contains("type=\"checkbox\"") && home.contains("data-fence-language=\"rs\">fn main()")
+    );
     let source = request(&app, &format!("/tree/{id}/src/demo.rs"), StatusCode::OK).await;
-    let patch = request(&app, &format!("/commit/{id}?path=src/demo.rs"), StatusCode::OK).await;
+    let patch = request(
+        &app,
+        &format!("/commit/{id}?path=src/demo.rs"),
+        StatusCode::OK,
+    )
+    .await;
     let continued = "&lt;continued&gt; */";
     assert!(source.contains("id=\"L2\"") && source.contains(continued));
     assert!(patch.contains(&format!("data-new=\"1\">{continued}</span>")));
-    for page in [&home,&source,&patch] { assert!(!page.contains("<a-k>") && !page.contains("<a-c>")); }
+    for page in [&home, &source, &patch] {
+        assert!(!page.contains("<a-k>") && !page.contains("<a-c>"));
+    }
     assert!(patch.contains("\\ No newline at end of file"));
     assert!(home.contains("&lt;script&gt;"), "{home}");
     assert!(
         !home.split_once("<main>").unwrap().1.contains("<script")
             && home.contains("src=\"/navigation.js\"")
-            && !home.split_once("class=\"panel readme\"").unwrap().1.contains("<img")
+            && !home
+                .split_once("class=\"panel readme\"")
+                .unwrap()
+                .1
+                .contains("<img")
             && !home.contains("javascript:"),
         "{home}"
     );
@@ -357,43 +457,99 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(main.contains("name=\"ref\" value=\"local:main\""));
     assert!(after_tabs.contains("class=\"quick-search\""));
     assert!(!tabs.contains("/search") && !tabs.contains("/commit/"));
-    let dir_page = request(
-        &app,
-        &format!("/tree/{ws}/@/src"),
-        StatusCode::OK,
-    )
-    .await;
+    let dir_page = request(&app, &format!("/tree/{ws}/@/src"), StatusCode::OK).await;
     assert!(
         dir_page.contains(&format!("/tree/{ws}/@/src/a%20%2B%20%26%3F.txt")),
         "{dir_page}"
     );
     assert!(dir_page.contains("<h1>Source layout</h1>") && !dir_page.contains("<h1>Welcome</h1>"));
-    let sidebar = dir_page.split_once("aria-label=\"File tree\"").unwrap().1.split_once("</nav>").unwrap().0;
+    let sidebar = dir_page
+        .split_once("aria-label=\"File tree\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
     assert!(sidebar.contains("Toggle .issues") && sidebar.contains("demo.rs"));
     assert!(!sidebar.contains("issue_01h5")); // Sibling folder's children are fetched on expansion.
-    let branch = request(&app, &format!("/tree/{id}/.issues?op={op}&view=branch"), StatusCode::OK).await;
+    let branch = request(
+        &app,
+        &format!("/tree/{id}/.issues?op={op}&view=branch"),
+        StatusCode::OK,
+    )
+    .await;
     assert!(branch.contains("issue_01h5") && branch.contains(&op) && !branch.contains("demo.rs"));
-    request(&app, &format!("/tree/{id}/image.bin?view=branch"), StatusCode::NOT_FOUND).await;
+    request(
+        &app,
+        &format!("/tree/{id}/image.bin?view=branch"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     let preview = request(&app, &format!("/tree/{id}/src/README.md"), StatusCode::OK).await;
-    assert!(preview.contains("<h1>Source layout</h1>") && !preview.contains("Edit file") && !preview.contains("popovertarget=\"wc-actions\""));
+    assert!(
+        preview.contains("<h1>Source layout</h1>")
+            && !preview.contains("Edit file")
+            && !preview.contains("popovertarget=\"wc-actions\"")
+    );
     assert!(preview.contains(&format!("selected={id}&amp;file=src%2FREADME.md")));
-    let picker = request(&app, &format!("/workspace-revisions?workspace={ws}&selected={id}&file=src%2FREADME.md"), StatusCode::OK).await;
-    assert!(picker.contains("Selected commit") && picker.contains(&format!("/tree/{id}/src/README.md?workspace={ws}")));
-    let slash = request(&app, &format!("/tree/{ws}/feature%2Fui/src/README.md"), StatusCode::OK).await;
-    assert!(slash.contains("<h1>Source layout</h1>") && slash.contains(&format!("/history/{ws}/feature%2Fui")));
+    let picker = request(
+        &app,
+        &format!("/workspace-revisions?workspace={ws}&selected={id}&file=src%2FREADME.md"),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        picker.contains("Selected commit")
+            && picker.contains(&format!("/tree/{id}/src/README.md?workspace={ws}"))
+    );
+    let slash = request(
+        &app,
+        &format!("/tree/{ws}/feature%2Fui/src/README.md"),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        slash.contains("<h1>Source layout</h1>")
+            && slash.contains(&format!("/history/{ws}/feature%2Fui"))
+    );
     for target in [ws.to_string(), format!("{ws}/feature%2Fui"), id.clone()] {
         let history = request(&app, &format!("/history/{target}"), StatusCode::OK).await;
-        assert!(history.contains("Add first files") && history.contains(&format!("/issues/{target}")));
-        let issues = request(&app, &format!("/issues/{target}?id=issue_01h5fskfskefp8qwnsyz5hj55t"), StatusCode::OK).await;
+        assert!(
+            history.contains("Add first files") && history.contains(&format!("/issues/{target}"))
+        );
+        let issues = request(
+            &app,
+            &format!("/issues/{target}?id=issue_01h5fskfskefp8qwnsyz5hj55t"),
+            StatusCode::OK,
+        )
+        .await;
         assert!(issues.contains("Original comment"));
         assert_eq!(issues.contains("Edit issue"), target != id);
     }
-    let md_code = request(&app, &format!("/tree/{id}/src/README.md?view=code"), StatusCode::OK).await;
-    let md_patch = request(&app, &format!("/commit/{id}?path=src/README.md"), StatusCode::OK).await;
+    let md_code = request(
+        &app,
+        &format!("/tree/{id}/src/README.md?view=code"),
+        StatusCode::OK,
+    )
+    .await;
+    let md_patch = request(
+        &app,
+        &format!("/commit/{id}?path=src/README.md"),
+        StatusCode::OK,
+    )
+    .await;
     for page in [&md_code, &md_patch] {
-        assert!(page.contains("# Source layout") && !page.contains("<a-tt>"), "{page}");
+        assert!(
+            page.contains("# Source layout") && !page.contains("<a-tt>"),
+            "{page}"
+        );
     }
-    let edit = request(&app, &format!("/tree/{id}/src/README.md?workspace={ws}&view=edit"), StatusCode::OK).await;
+    let edit = request(
+        &app,
+        &format!("/tree/{id}/src/README.md?workspace={ws}&view=edit"),
+        StatusCode::OK,
+    )
+    .await;
     assert!(edit.contains("Rendered preview") && edit.contains("/files/save"));
     let file = request(
         &app,
@@ -413,17 +569,37 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
             && history.contains("Add first files")
             && history.contains("Beginning of history")
             && !history.contains("1970-01-01")
-            && history.contains(&format!("data-copy=\"{}\" aria-label=\"Copy change ID\"", commit.change_id().reverse_hex()))
+            && history.contains(&format!(
+                "data-copy=\"{}\" aria-label=\"Copy change ID\"",
+                commit.change_id().reverse_hex()
+            ))
             && history.contains(&format!("data-copy=\"{id}\" aria-label=\"Copy commit ID\""))
             && history.contains(&format!("class=\"button browse-code\" href=\"/tree/{id}")),
         "{history}"
     );
     let root_id = parent.id().hex();
-    let inspected = request(&app, &format!("/commit/{root_id}?workspace={ws}&viewed={id}&ref=local%3Amain&op={op}"), StatusCode::OK).await;
-    let nav = inspected.split_once("<nav aria-label=\"Repository\">").unwrap().1.split_once("</nav>").unwrap().0;
-    assert!(nav.contains(&format!("/tree/{ws}/main")) && nav.contains(&format!("/history/{ws}/main")));
+    let inspected = request(
+        &app,
+        &format!("/commit/{root_id}?workspace={ws}&viewed={id}&ref=local%3Amain&op={op}"),
+        StatusCode::OK,
+    )
+    .await;
+    let nav = inspected
+        .split_once("<nav aria-label=\"Repository\">")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
+    assert!(
+        nav.contains(&format!("/tree/{ws}/main")) && nav.contains(&format!("/history/{ws}/main"))
+    );
     assert!(inspected.contains(&format!("/tree/{root_id}?workspace={ws}")));
-    assert!(inspected.contains("Beginning of history") && !inspected.contains("(No description)") && !inspected.contains("1970-01-01"));
+    assert!(
+        inspected.contains("Beginning of history")
+            && !inspected.contains("(No description)")
+            && !inspected.contains("1970-01-01")
+    );
     let diff = request(
         &app,
         &format!("/commit/{id}?op={op}&path=src%2Fa+%2B+%26%3F.txt"),
@@ -431,32 +607,75 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     )
     .await;
     assert!(
-        diff.contains("from parent") && diff.contains("+<span data-new=\"0\">&lt;example&gt;</span>"),
+        diff.contains("from parent")
+            && diff.contains("+<span data-new=\"0\">&lt;example&gt;</span>"),
         "{diff}"
     );
     // The card ends with totals for the whole comparison; a rule separates it
     // from the changed-files tree and the selected file's diff.
     let (card, viewer) = diff.split_once("<hr class=\"diff-rule\">").unwrap();
-    assert!(card.contains("<strong>7</strong> files changed") && card.contains("class=\"additions\">+"));
+    assert!(
+        card.contains("<strong>7</strong> files changed") && card.contains("class=\"additions\">+")
+    );
     assert!(!card.contains("diff-tree") && !card.contains("(partial)"));
-    let tree = viewer.split_once("class=\"diff-tree\"").unwrap().1.split_once("</nav>").unwrap().0;
+    let tree = viewer
+        .split_once("class=\"diff-tree\"")
+        .unwrap()
+        .1
+        .split_once("</nav>")
+        .unwrap()
+        .0;
     assert_eq!(tree.matches("<a href=").count(), 7);
     assert_eq!(tree.matches("aria-current=\"page\"").count(), 1);
-    assert!(tree.contains("title=\"src\"") && tree.contains("title=\".issues\"") && !tree.contains("title=\"docs"));
-    let selected = tree.split("<a href=").find(|link| link.contains("aria-current=\"page\"")).unwrap();
-    assert!(selected.contains("a + &amp;?.txt") && selected.starts_with("\"#diff-") && selected.contains("diff-status added"));
+    assert!(
+        tree.contains("title=\"src\"")
+            && tree.contains("title=\".issues\"")
+            && !tree.contains("title=\"docs")
+    );
+    let selected = tree
+        .split("<a href=")
+        .find(|link| link.contains("aria-current=\"page\""))
+        .unwrap();
+    assert!(
+        selected.contains("a + &amp;?.txt")
+            && selected.starts_with("\"#diff-")
+            && selected.contains("diff-status added")
+    );
     assert!(tree.find("title=\"src\"").unwrap() < tree.find("README.md (added)").unwrap());
     // Every changed file's diff is on the page; the tree links jump to them.
     assert_eq!(viewer.matches("class=\"panel patch\"").count(), 7);
     for index in 0..7 {
-        assert!(tree.contains(&format!("href=\"#diff-{index}\"")) && viewer.contains(&format!("id=\"diff-{index}\"")));
+        assert!(
+            tree.contains(&format!("href=\"#diff-{index}\""))
+                && viewer.contains(&format!("id=\"diff-{index}\""))
+        );
     }
-    assert!(viewer.contains("# Welcome") && viewer.contains("Binary file") && !viewer.contains("Load this diff"));
+    assert!(
+        viewer.contains("# Welcome")
+            && viewer.contains("Binary file")
+            && !viewer.contains("Load this diff")
+    );
     // Diffs are stacked in the tree's order: directories before the files beside them.
-    let anchors = |html: &str, prefix: &str| html.split(prefix).skip(1).map(|rest| rest.split('"').next().unwrap().to_owned()).collect::<Vec<_>>();
+    let anchors = |html: &str, prefix: &str| {
+        html.split(prefix)
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
     let listed = anchors(tree, "href=\"#");
-    assert_eq!(listed, anchors(viewer.split_once("class=\"diff-files\"").unwrap().1, "class=\"panel patch\" id=\""));
-    assert_ne!(listed, (0..7).map(|index| format!("diff-{index}")).collect::<Vec<_>>());
+    assert_eq!(
+        listed,
+        anchors(
+            viewer.split_once("class=\"diff-files\"").unwrap().1,
+            "class=\"panel patch\" id=\""
+        )
+    );
+    assert_ne!(
+        listed,
+        (0..7)
+            .map(|index| format!("diff-{index}"))
+            .collect::<Vec<_>>()
+    );
     request(
         &app,
         &format!("/tree/{id}?path=../bad"),

@@ -42,14 +42,14 @@ fn ident(s: gix::actor::SignatureRef<'_>) -> Result<backend::Signature> {
         },
     })
 }
-struct Import<'a> {
-    bridge: &'a GitBridge,
+struct Import<'a, R> {
+    bridge: &'a GitBridge<R>,
     settings: &'a jj_lib::settings::UserSettings,
     git: &'a Repository,
     trees: HashMap<GitId, TreeId>,
     stats: FetchStats,
 }
-impl Import<'_> {
+impl<R: garnet_store::native::NativeBackend + garnet_core::AliasStore> Import<'_, R> {
     fn tree(
         &mut self,
         id: GitId,
@@ -127,20 +127,22 @@ impl Import<'_> {
                         } else {
                             TreeValue::File {
                                 id: {
-                                    let mut input = futures::io::Cursor::new(blob.data.as_slice());
-                                    let base = old
-                                        .and_then(|(_, v)| match v {
-                                            TreeValue::File { id, .. } => {
-                                                garnet_repo::blob_reference(id)
-                                            }
-                                            _ => None,
-                                        })
-                                        .map(|(id, _)| id);
-                                    block_on(self.bridge.writer.write_sized_blob(
-                                        &mut input,
-                                        blob.data.len() as u64,
-                                        base.as_ref(),
-                                    ))
+                                    use futures::AsyncWriteExt as _;
+                                    use garnet_core::{FileWriter as _, JjId};
+                                    let like = old.and_then(|(_, v)| match v {
+                                        TreeValue::File { id, .. } => {
+                                            Some(JjId::from_jj(id.clone()))
+                                        }
+                                        _ => None,
+                                    });
+                                    let size = Some(blob.data.len() as u64);
+                                    block_on(async {
+                                        let objects = &self.bridge.objects;
+                                        let mut file =
+                                            objects.write_file(&child, like.as_ref(), size).await?;
+                                        file.write_all(&blob.data).await?;
+                                        Ok::<_, garnet_core::Error>(file.finish().await?.into_jj())
+                                    })
                                     .map_err(other)?
                                 },
                                 executable: mode == 0o100755,
@@ -176,7 +178,13 @@ impl Import<'_> {
         }
         let tree = backend::Tree::from_sorted_entries(entries);
         let result = if let Some(base) = base_id {
-            block_on(self.bridge.writer.write_tree_from_base(&tree, &base)).map_err(other)?
+            block_on(self.bridge.objects.write_tree(
+                path,
+                garnet_core::Tree::<R>::from_jj(&tree),
+                Some(&garnet_core::JjId::from_jj(base)),
+            ))
+            .map(garnet_core::JjId::into_jj)
+            .map_err(other)?
         } else {
             block_on(self.bridge.store.write_tree(path, tree))
                 .map_err(other)?
@@ -229,7 +237,7 @@ impl Import<'_> {
         conflict.conflict_labels = Merge::from_vec(labels);
         let mut projector = garnet_store::git_projection::Projector::new(
             self.bridge.store.backend(),
-            self.bridge.aliases.as_ref(),
+            self.bridge.objects.as_ref(),
             self.git.object_hash(),
             None,
         );
@@ -267,13 +275,10 @@ impl Import<'_> {
         };
         self.restore_conflict(git.tree_id()?.detach(), &mut c)?;
         let metadata = Metadata::from(&c);
-        let roots = block_on(garnet_repo::history::prepare(
-            self.bridge.store.backend(),
-            self.bridge.aliases.as_ref(),
+        let mut native = Revision::from_jj(
             &c,
-        ))
-        .map_err(other)?;
-        let mut native = Revision::from_jj(&c, roots, Metadata::id(&metadata.encode()?))?;
+            garnet_store::native::metadata_id(&garnet_store::native::encode_metadata(&metadata)?),
+        )?;
         crate::import_metadata::attach(
             &mut native,
             &c.author,
@@ -298,7 +303,8 @@ impl Import<'_> {
         )
         .map_err(other)?;
         if render(
-            self.bridge.aliases.as_ref(),
+            self.bridge.objects.as_ref(),
+            written.id(),
             written.store_commit(),
             git.tree_id()?.detach(),
             gp,
@@ -313,8 +319,8 @@ impl Import<'_> {
         id32(written.id())
     }
 }
-pub(crate) fn import(
-    bridge: &GitBridge,
+pub(crate) fn import<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+    bridge: &GitBridge<R>,
     repo: &Repository,
     settings: &jj_lib::settings::UserSettings,
     tips: &[GitId],
@@ -334,7 +340,7 @@ pub(crate) fn import(
             continue;
         }
         if !expanded
-            && let Some(n) = block_on(bridge.aliases.resolve(ALIASES, fmt, &id.to_string()))?
+            && let Some(n) = block_on(bridge.objects.resolve(ALIASES, fmt, &id.to_string()))?
         {
             match block_on(bridge.store.get_commit_async(&CommitId::from_bytes(&n))) {
                 Ok(_) => {
@@ -375,7 +381,7 @@ pub(crate) fn import(
             .map_err(|e| other(format!("Cannot import Git commit {id} losslessly: {e}")))?;
         block_on(
             bridge
-                .aliases
+                .objects
                 .cache_reverse(ALIASES, fmt, &id.to_string(), &n),
         )?;
         mapped.insert(id, n);
@@ -388,10 +394,10 @@ pub(crate) struct GitTarget<'a>(
     pub Option<&'a std::collections::HashSet<GitId>>,
 );
 impl garnet_store::git_projection::Sink for GitTarget<'_> {
-    fn write(&self, kind: ObjectType, data: &[u8]) -> garnet_repo::Result<GitId> {
+    fn write(&self, kind: ObjectType, data: &[u8]) -> garnet_core::Result<GitId> {
         Ok(self.0.objects.write_buf(kind, data)?)
     }
-    fn read_commit(&self, id: GitId) -> garnet_repo::Result<Vec<u8>> {
+    fn read_commit(&self, id: GitId) -> garnet_core::Result<Vec<u8>> {
         Ok(self.0.find_commit(id)?.data.clone())
     }
     fn contains(&self, id: GitId) -> bool {

@@ -17,6 +17,7 @@ mod snapshot;
 
 pub use mount::Mount;
 
+use garnet_core::JjBackend;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -85,8 +86,8 @@ pub struct CheckoutCounts {
 pub type SyncRequest = oneshot::Sender<Result<(), String>>;
 
 /// The state of one mounted tree.
-pub struct Filesystem {
-    state: Mutex<State>,
+pub struct Filesystem<B> {
+    state: Mutex<State<B>>,
     scratch: Scratch,
     /// Snapshots and checkouts take turns.
     serial: tokio::sync::Mutex<()>,
@@ -96,15 +97,10 @@ pub struct Filesystem {
     root_rules: Arc<GitIgnoreFile>,
 }
 
-impl Filesystem {
+impl<B: JjBackend> Filesystem<B> {
     /// Creates a filesystem that shows `tree`. Unsnapshotted file contents
     /// are kept in anonymous files under `scratch_dir`.
-    pub fn new(
-        tree: MergedTree,
-        raw: Arc<dyn garnet_repo::RawBackend>,
-        scratch_dir: PathBuf,
-        read_only: bool,
-    ) -> Self {
+    pub fn new(tree: MergedTree, raw: Arc<B>, scratch_dir: PathBuf, read_only: bool) -> Self {
         Self {
             state: Mutex::new(State::new(tree, raw, read_only)),
             scratch: Scratch::new(scratch_dir),
@@ -153,12 +149,7 @@ impl Filesystem {
 
     /// Points the mount at another workspace. Existing inodes go stale, and
     /// changes that were never snapshotted are dropped.
-    pub fn replace_attachment(
-        &self,
-        tree: MergedTree,
-        raw: Arc<dyn garnet_repo::RawBackend>,
-        read_only: bool,
-    ) {
+    pub fn replace_attachment(&self, tree: MergedTree, raw: Arc<B>, read_only: bool) {
         let mut state = self.state.lock().unwrap();
         if !state.dirty.is_empty() {
             tracing::warn!("discarding unsnapshotted changes while switching workspaces");

@@ -1,6 +1,14 @@
 //! A daemon served in-process, driven through the `garnet-api` client the
 //! way the command line drives it.
 
+use garnet_core::graph_index::{GraphIndex as _, GraphIndexStore as _};
+#[allow(unused_imports)]
+use garnet_core::{AliasStore as _, Backend as _, JjId};
+use garnet_core::{MappedFile as _, data_index::DataIndexStore as _};
+#[allow(unused_imports)]
+use garnet_store::session::Session as _;
+#[allow(unused_imports)]
+use jj_lib::workspace::WorkspaceLoader as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +20,6 @@ use garnet_api::wire::Id;
 use garnet_api::wire::WireCommit;
 use garnet_daemon::DaemonConfig;
 use garnet_daemon::RunningDaemon;
-use jj_lib::backend::Backend as _;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::TreeValue;
 use jj_lib::config::ConfigLayer;
@@ -121,8 +128,7 @@ impl TestDaemon {
 
     /// Loads the mounted workspace the way the command line does.
     fn workspace(&self) -> Workspace {
-        garnet_api::client::workspace_loader_factory()
-            .create(&self.mount())
+        garnet_api::client::Client::connect(&self.mount())
             .unwrap()
             .load(
                 &settings(),
@@ -135,12 +141,14 @@ impl TestDaemon {
 
 #[test]
 fn direct_and_mounted_command_repositories_share_the_same_contract() {
-    use garnet_repo::session::{CommandRepository, Heads};
-    async fn exercise(repo: &dyn CommandRepository) {
+    use garnet_core::WorkspaceManagerExt as _;
+    use garnet_store::session::{Heads, Session};
+    async fn exercise<S: Session>(repo: &S) {
         let settings = settings();
         repo.create_workspace("contract".into()).await.unwrap();
         let id = repo
-            .list()
+            .repository()
+            .workspaces(garnet_core::WorkspaceFilter::All)
             .await
             .unwrap()
             .into_iter()
@@ -154,9 +162,13 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             trunk.op_heads_store().get_op_heads().await.unwrap(),
             workspace.op_heads_store().get_op_heads().await.unwrap()
         );
-        use garnet_repo::file_edit::FileEdit;
+        use garnet_store::file_edit::FileEdit;
         use jj_lib::{object_id::ObjectId as _, op_store::RefTarget, ref_name::RefName};
-        let entries = repo.list().await.unwrap();
+        let entries = repo
+            .repository()
+            .workspaces(garnet_core::WorkspaceFilter::All)
+            .await
+            .unwrap();
         assert!(entries.contains(&other));
         let fork_heads = workspace.op_heads_store().get_op_heads().await.unwrap();
         let before = trunk.load_at_head(None).await.unwrap();
@@ -198,6 +210,40 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         assert_eq!(file_commit.parent_ids(), original.parent_ids());
         assert_eq!(file_commit.change_id(), original.change_id());
         assert_eq!(file_commit.description(), original.description());
+        // The index answers how the change evolved without the operation log.
+        use futures::TryStreamExt as _;
+        assert!(garnet_store::index::LocalIndex::of(&after).is_some());
+        let evolved: Vec<_> = garnet_store::index::evolution(&after, std::slice::from_ref(tip))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(evolved[0].commit.id(), tip);
+        assert!(evolved[0].operation.is_some());
+        assert!(!evolved[0].predecessor_ids().is_empty());
+        assert!(evolved.iter().any(|entry| entry.commit.id() == &base));
+        // It also answers which commit last changed a path, absent paths included.
+        let objects = repo
+            .repository()
+            .index_at_operation(after.operation())
+            .await
+            .unwrap();
+        let at = JjId::from_jj(file_commit.id().clone());
+        let kind = garnet_core::graph_index::Origin::Path;
+        let path = |p| jj_lib::repo_path::RepoPath::from_internal_string(p).unwrap();
+        for changed in ["notes/test.md", "notes"] {
+            let origin = objects.last_change(&at, path(changed), kind).await;
+            assert_eq!(origin.unwrap().map(JjId::into_jj).as_ref(), Some(tip));
+        }
+        let absent = objects.last_change(&at, path("notes/absent"), kind).await;
+        assert!(absent.unwrap().is_none());
+        let children: Vec<_> = objects
+            .last_changes_in(&at, path("notes"), kind, None)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].0.as_internal_str(), "test.md");
+        assert_eq!(children[0].1.as_jj(), tip);
         assert_eq!(
             other.id.default_commit(after.view().store_view()).unwrap(),
             tip
@@ -231,16 +277,27 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .await
             .unwrap();
         assert_eq!(output, b"shared bytes");
-        let (base, _) = garnet_repo::blob_reference(&file).unwrap();
-        let file = repo
-            .import_writer()
-            .write_sized_blob(
-                &mut b"edited shared bytes".as_slice(),
-                b"edited shared bytes".len() as u64,
-                Some(&base),
-            )
+        let mapped = repo
+            .repository()
+            .map_file(&path, &JjId::from_jj(file.clone()))
             .await
             .unwrap();
+        assert_eq!(mapped.size(), 12);
+        assert_eq!(mapped.map(7..12).await.unwrap().concat(), b"bytes");
+        assert!(mapped.map(12..13).await.is_err());
+        let file = {
+            use futures::AsyncWriteExt as _;
+            use garnet_core::FileWriter as _;
+            let like = JjId::from_jj(file.clone());
+            let contents = b"edited shared bytes";
+            let mut writer = repo
+                .repository()
+                .write_file(&path, Some(&like), Some(contents.len() as u64))
+                .await
+                .unwrap();
+            writer.write_all(contents).await.unwrap();
+            writer.finish().await.unwrap().into_jj()
+        };
         output.clear();
         workspace
             .store()
@@ -251,42 +308,28 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .await
             .unwrap();
         assert_eq!(output, b"edited shared bytes");
-        let root = file_commit.tree().tree_ids().as_resolved().unwrap().clone();
-        let routed = garnet_store::content_archive::lookup_path(
-            repo.aliases().as_ref(),
-            &root,
-            RepoPath::from_internal_string(&saved.path).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(routed, Some(TreeValue::File { .. })));
     }
     let d = TestDaemon::start();
-    let session = garnet_api::client::workspace_loader_factory()
-        .create(&d.mount())
-        .unwrap();
-    exercise(session.repository().as_ref()).block_on();
+    let session = garnet_api::client::Client::connect(&d.mount()).unwrap();
+    exercise(&session).block_on();
     let cache = tempfile::tempdir().unwrap();
     let direct =
-        garnet_store::session::open("memory://direct-contract", cache.path(), &settings()).unwrap();
-    exercise(direct.as_ref()).block_on();
+        garnet_store::session::Direct::open("memory://direct-contract", cache.path(), &settings())
+            .unwrap();
+    exercise(&direct).block_on();
 }
 
 #[test]
 fn generated_file_is_scoped_and_searchable_through_the_mount() {
     use futures::TryStreamExt as _;
-    use garnet_repo::{
-        file_edit::FileEdit,
-        search::{Event, FileQuery},
-        session::Heads,
-    };
+    use garnet_core::data_index::{Event, FileQuery};
+    use garnet_search::Heads;
+    use garnet_store::file_edit::FileEdit;
     use jj_lib::object_id::ObjectId as _;
     let daemon = TestDaemon::start();
-    let session = garnet_api::client::workspace_loader_factory()
-        .create(&daemon.mount())
-        .unwrap();
-    let selected = session.selected().unwrap();
-    let repository = session.repository();
+    let session = garnet_api::client::Client::connect(&daemon.mount()).unwrap();
+    let selected = session.current_workspace().unwrap();
+    let repository = &session;
     daemon.runtime.block_on(async {
         let loader = repository
             .loader(&settings(), Heads::Workspace(selected))
@@ -358,15 +401,29 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
         assert_eq!(amended.change_id(), original.change_id());
         assert_eq!(amended.parent_ids(), original.parent_ids());
         assert_eq!(amended.author(), original.author());
-        let revision = garnet_repo::native::Revision::decode(
-            &amended.store_commit().secure_sig.as_ref().unwrap().data,
-        )
-        .unwrap();
         let meta = repository
-            .aliases()
-            .read_meta(revision.metadata_id)
+            .repository()
+            .read_metadata(&amended.id().into())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = repository
+            .repository()
+            .search_commits(
+                selected,
+                garnet_core::data_index::CommitQuery {
+                    from: Some(amended.id().into()),
+                    description: "Notes".into(),
+                    commit_prefix: Some(amended.id().hex()[..7].parse().unwrap()),
+                    change_prefix: Some(amended.change_id().reverse_hex()[..5].parse().unwrap()),
+                    ..Default::default()
+                },
+            )
+            .try_collect::<Vec<_>>()
             .await
             .unwrap();
+        assert!(events.iter().any(|event| matches!(event, Event::Hit(hit)
+            if hit.commit.as_jj() == amended.id() && hit.change.as_jj() == amended.change_id())));
         assert_eq!(meta.message, b"Notes");
         assert_eq!(meta.additional_authors.len(), 1);
         assert_eq!(meta.additional_authors[0].email, b"test@example.com");
@@ -392,13 +449,16 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             .await
             .unwrap();
         for (id, expected) in [(selected, "mounted needle"), (fork.id, "offline needle")] {
-            let scope = repository.workspace(Heads::Workspace(id)).await.unwrap();
-            let events = scope
-                .search_files(FileQuery {
-                    pattern: "needle".into(),
-                    subtree: Some("notes".into()),
-                    ..Default::default()
-                })
+            let events = repository
+                .repository()
+                .search_files(
+                    id,
+                    FileQuery {
+                        pattern: "needle".into(),
+                        subtree: Some("notes".into()),
+                        ..Default::default()
+                    },
+                )
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -414,7 +474,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                 .collect();
             assert_eq!(hits, [expected]);
         }
-        assert_eq!(session.selected(), Some(selected));
+        assert_eq!(session.current_workspace(), Some(selected));
     });
 }
 
@@ -590,7 +650,10 @@ fn switch_to_secondary(kernel: bool) {
             .exists()
     );
     let ids = original
-        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
+        .call_blocking(|rpc, ctx| async move {
+            rpc.list_workspaces(ctx, None, garnet_core::WorkspaceFilter::All)
+                .await
+        })
         .unwrap();
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|entry| entry.reachable));
@@ -605,7 +668,10 @@ fn switch_to_secondary(kernel: bool) {
     let now = daemon.connect();
     assert_eq!(now.info().workspace_id, Some(fork_id));
     let entries = now
-        .call_blocking(|rpc, ctx| async move { rpc.list_workspaces(ctx, None).await })
+        .call_blocking(|rpc, ctx| async move {
+            rpc.list_workspaces(ctx, None, garnet_core::WorkspaceFilter::All)
+                .await
+        })
         .unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry.reachable));
@@ -618,7 +684,7 @@ fn switch_to_secondary(kernel: bool) {
     assert_eq!(
         original
             .call_blocking(|rpc, ctx| async move {
-                rpc.write_file(ctx, "file".into(), ByteBuf::from(vec![1]))
+                rpc.write_file(ctx, "file".into(), None, ByteBuf::from(vec![1]))
                     .await
             })
             .unwrap_err(),
@@ -879,8 +945,7 @@ fn commits_are_signed_by_the_client() {
         .unwrap();
     assert_eq!(stored.secure_sig, Some((data, signature.clone())));
 
-    let read = DaemonBackend::new(conn)
-        .read_commit(&id.commit())
+    let read = garnet_core::Backend::read_commit(&DaemonBackend::new(conn), &id.commit().into())
         .block_on()
         .unwrap();
     assert_eq!(read.description, "signed\n");
@@ -912,7 +977,7 @@ fn missing_objects_are_reported_as_not_found() {
 #[test]
 fn a_directory_without_a_daemon_is_not_a_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let result = garnet_api::client::workspace_loader_factory().create(dir.path());
+    let result = garnet_api::client::Client::connect(dir.path());
     assert!(matches!(
         result,
         Err(jj_lib::workspace::WorkspaceLoadError::NoWorkspaceHere(_))

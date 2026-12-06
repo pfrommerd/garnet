@@ -4,7 +4,7 @@ use crate::{
     native::Revision,
 };
 use futures::AsyncReadExt as _;
-use garnet_repo::{Result, records::CommitAliases};
+use garnet_core::Result;
 use gix_hash::{Kind as Format, ObjectId as Id};
 use gix_object::{Kind, WriteTo as _};
 use jj_lib::{
@@ -22,8 +22,10 @@ pub trait Sink {
     fn read_commit(&self, id: Id) -> Result<Vec<u8>>;
 }
 
+/// The Git commit object for `c`, which is stored as `id`.
 pub fn render(
-    objects: &dyn garnet_repo::records::NativeObjects,
+    objects: &impl garnet_core::JjBackend,
+    id: &CommitId,
     c: &Commit,
     tree: Id,
     parents: &[Id],
@@ -81,8 +83,10 @@ pub fn render(
     raw.extend(gitfmt::signature_to_git(&c.committer));
     raw.extend(format!("\nchange-id {}\n\n", c.change_id.reverse_hex()).bytes());
     raw.extend(c.description.as_bytes());
-    if let Some(r) = native {
-        let metadata = block_on(objects.read_meta(r.metadata_id))?;
+    if native.is_some()
+        && let Some(metadata) =
+            block_on(objects.read_metadata(&garnet_core::JjId::from_jj(id.clone())))?
+    {
         append_credits(&mut raw, &c.description, &metadata.additional_authors);
     }
     Ok(raw)
@@ -152,19 +156,19 @@ fn with_native_signature(raw: &[u8], sig: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub struct Projector<'a> {
+pub struct Projector<'a, A> {
     backend: &'a dyn Backend,
-    aliases: &'a dyn CommitAliases,
+    aliases: &'a A,
     fmt: Format,
     sink: Option<&'a dyn Sink>,
     blobs: HashMap<FileId, Id>,
     trees: HashMap<TreeId, Id>,
     commits: HashMap<Oid, Id>,
 }
-impl<'a> Projector<'a> {
+impl<'a, A: garnet_core::JjBackend + garnet_core::AliasStore> Projector<'a, A> {
     pub fn new(
         backend: &'a dyn Backend,
-        aliases: &'a dyn CommitAliases,
+        aliases: &'a A,
         fmt: Format,
         sink: Option<&'a dyn Sink>,
     ) -> Self {
@@ -342,6 +346,7 @@ impl<'a> Projector<'a> {
             let native_sig = c.secure_sig.as_ref();
             let bytes = render(
                 self.aliases,
+                &CommitId::from_bytes(&n),
                 &c,
                 tree,
                 &parents,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream;
-use garnet_repo::{HeadEvent, HeadSubscription, Result};
+use garnet_core::{HeadEvent, HeadSubscription, Result};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use tokio::sync::{broadcast, watch};
 

@@ -1,10 +1,8 @@
 use crate::{IssueDocument, query::Query};
 use futures::{AsyncReadExt as _, StreamExt as _};
-use garnet_repo::{
-    Result,
-    file_edit::FileEdit,
-    search::{Event, FileQuery, Scope},
-};
+use garnet_core::Result;
+use garnet_search::{Event, FileQuery, Scope};
+use garnet_store::file_edit::FileEdit;
 use jj_lib::tree::TreeMergeExt as _;
 use jj_lib::{
     backend::{FileId, Timestamp, TreeValue},
@@ -124,13 +122,13 @@ pub async fn resolve_id(commit: &Commit, prefix: &str) -> Result<String> {
     Ok(id)
 }
 pub async fn matching_ids(
-    engine: &dyn garnet_repo::Workspace,
+    engine: &dyn garnet_search::Search,
     revision: &str,
     query: &Query,
 ) -> Result<BTreeSet<String>> {
     let mut stream = engine.search_files(query.files(
         FileQuery {
-            scope: Scope::Commit(revision.into()),
+            scope: Scope::Commit(revision.parse()?),
             ..Default::default()
         },
         true,
@@ -212,7 +210,7 @@ pub async fn prepare(
             if body.trim().is_empty() {
                 return Err("Enter a comment".into());
             }
-            edit.related = Some(garnet_repo::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.related = Some(garnet_store::file_edit::RelatedPath::RequireFile(edit.path));
             edit.path = format!(".issues/{id}/{}.md", crate::CommentId::new());
             edit.create = true;
             edit.content = format!("---\nauthor: {author}\ncreated: {now}\n---\n\n{body}");
@@ -224,13 +222,13 @@ pub async fn prepare(
             }
             let comment = doc.comments.get_mut(index).ok_or("Unknown comment")?;
             comment.body = body;
-            edit.related = Some(garnet_repo::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.related = Some(garnet_store::file_edit::RelatedPath::RequireFile(edit.path));
             edit.path = format!(".issues/{id}/{}.md", comment.id);
             edit.content = comment.serialize();
             return Ok(Prepared { id, edit });
         }
         Action::Delete => {
-            edit.related = Some(garnet_repo::file_edit::RelatedPath::RemoveDirectory(
+            edit.related = Some(garnet_store::file_edit::RelatedPath::RemoveDirectory(
                 format!(".issues/{id}"),
             ));
         }

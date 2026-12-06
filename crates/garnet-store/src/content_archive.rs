@@ -24,14 +24,14 @@ impl TreeEntry {
         }
         value
     }
-    pub(crate) fn into_row(self) -> garnet_repo::records::DirectoryRow {
+    pub(crate) fn into_row(self) -> crate::native::DirectoryRow {
         let value = self.value_bytes();
-        garnet_repo::records::DirectoryRow {
+        crate::native::DirectoryRow {
             name: self.name,
             value,
         }
     }
-    pub(crate) fn from_row(row: garnet_repo::records::DirectoryRow) -> Result<Self, FormatError> {
+    pub(crate) fn from_row(row: crate::native::DirectoryRow) -> Result<Self, FormatError> {
         if !matches!(row.value.len(), 36 | 44) {
             return Err(FormatError::Stored("invalid directory value".into()));
         }
@@ -75,7 +75,8 @@ impl MappedTree {
 impl TreeRecord {
     /// Hash the logical entries, independently of archive offsets or Git's tree format.
     pub fn id(&self) -> Oid {
-        use garnet_repo::records::{DirectoryHasher, DirectoryIndex};
+        use crate::native::DirectoryHasher;
+        use crate::native::DirectoryIndex;
         let mut hash = DirectoryHasher::new(DirectoryIndex::Content);
         for entry in &self.entries {
             hash.update(&entry.name, &entry.value_bytes());
@@ -91,17 +92,24 @@ impl TreeRecord {
     }
     pub(crate) fn into_rows(
         self,
-    ) -> Result<impl Iterator<Item = garnet_repo::records::DirectoryRow>, FormatError> {
+    ) -> Result<impl Iterator<Item = crate::native::DirectoryRow>, FormatError> {
         if self.original.is_some() {
             return Err(FormatError::Tree("noncanonical tree bytes".into()));
         }
         Ok(self.entries.into_iter().map(TreeEntry::into_row))
     }
 
-    pub(crate) fn into_jj(self) -> Result<jj_lib::backend::Tree, FormatError> {
+    pub(crate) fn into_jj_entries(
+        self,
+    ) -> Result<
+        Vec<(
+            jj_lib::repo_path::RepoPathComponentBuf,
+            jj_lib::backend::TreeValue,
+        )>,
+        FormatError,
+    > {
         use jj_lib::repo_path::RepoPathComponentBuf;
-        let entries = self
-            .entries
+        self.entries
             .into_iter()
             .map(|e| {
                 let name = String::from_utf8(e.name)
@@ -110,8 +118,7 @@ impl TreeRecord {
                     .ok_or_else(|| FormatError::Tree("unrepresentable tree entry name".into()))?;
                 Ok((name, entry_value(e.mode, e.oid, e.size)?))
             })
-            .collect::<Result<Vec<_>, FormatError>>()?;
-        Ok(jj_lib::backend::Tree::from_sorted_entries(entries))
+            .collect()
     }
     pub fn empty() -> Self {
         Self {
@@ -270,37 +277,6 @@ fn entry_value(
         return Err(FormatError::Tree(format!("unknown mode {:o}", entry.mode)));
     };
     Ok(value)
-}
-
-/// Walk a resolved snapshot by filename, without asking jj to materialize the
-/// complete listing of each ancestor directory.
-pub async fn lookup_path(
-    objects: &dyn garnet_repo::records::NativeObjects,
-    root: &jj_lib::backend::TreeId,
-    path: &jj_lib::repo_path::RepoPath,
-) -> std::io::Result<Option<jj_lib::backend::TreeValue>> {
-    use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
-    use jj_lib::{backend::TreeValue, object_id::ObjectId as _};
-    let mut value = TreeValue::Tree(root.clone());
-    for name in path.components() {
-        let TreeValue::Tree(id) = value else {
-            return Ok(None);
-        };
-        let id = crate::gitfmt::oid_from_slice(id.as_bytes()).map_err(std::io::Error::other)?;
-        let mut found = objects
-            .read_directory(
-                DirectoryIndex::Content,
-                id,
-                DirectoryQuery::Name(name.as_internal_str().as_bytes().into()),
-            )
-            .await?;
-        let Some(row) = found.pop() else {
-            return Ok(None);
-        };
-        let entry = TreeEntry::from_row(row).map_err(std::io::Error::other)?;
-        value = entry_value(entry.mode, entry.oid, entry.size).map_err(std::io::Error::other)?;
-    }
-    Ok(Some(value))
 }
 
 #[derive(Archive, Serialize, Deserialize)]

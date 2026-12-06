@@ -30,7 +30,6 @@ use garnet_git::GitBridge;
 use garnet_git::sync;
 use garnet_git::sync::GitSyncError;
 use garnet_git::sync::PushSelection;
-use garnet_store::S3Backend;
 use garnet_store::local::WorkspaceChoice;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
@@ -116,18 +115,22 @@ impl GitRemote {
     }
 }
 
-fn bridge_for(repo: &Arc<ReadonlyRepo>, dir: &Path) -> GitBridge {
-    let backend = repo
-        .store()
-        .backend_impl::<S3Backend>()
-        .expect("garnet backend");
-    let backend=Arc::new(backend.clone());
-    GitBridge::from_repository(dir, repo.store().clone(), backend.clone(), backend)
+fn aliases_of(repo: &Arc<ReadonlyRepo>) -> garnet_store::S3Aliases {
+    let repository =
+        garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(repo.store()).unwrap();
+    repository.aliases.clone()
+}
+
+type Bridge = GitBridge<garnet_store::repository::StoreRepository>;
+fn bridge_for(repo: &Arc<ReadonlyRepo>, dir: &Path) -> Bridge {
+    let objects = garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(repo.store())
+        .expect("garnet repository");
+    GitBridge::from_repository(dir, repo.store().clone(), objects.clone())
 }
 
 /// Fetches from `url` and commits the result.
 async fn fetch(
-    bridge: &GitBridge,
+    bridge: &Bridge,
     repo: &Arc<ReadonlyRepo>,
     url: &str,
 ) -> Result<(Arc<ReadonlyRepo>, sync::FetchStats), GitSyncError> {
@@ -141,7 +144,7 @@ async fn fetch(
 
 /// Pushes to `url` and commits the result.
 async fn push(
-    bridge: &GitBridge,
+    bridge: &Bridge,
     repo: &Arc<ReadonlyRepo>,
     url: &str,
     selection: &PushSelection,
@@ -163,7 +166,7 @@ fn bookmark(repo: &ReadonlyRepo, name: &str) -> Option<CommitId> {
 
 #[test]
 fn fetch_restores_a_missing_aliased_commit() {
-    use garnet_store::aliases::CommitAliases as _;
+    use garnet_core::AliasStore as _;
 
     block_on(async {
         let remote = GitRemote::new();
@@ -175,10 +178,7 @@ fn fetch_restores_a_missing_aliased_commit() {
         let main = bookmark(&repo, "main").unwrap();
 
         let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
-        ws.repo
-            .store()
-            .backend_impl::<S3Backend>()
-            .unwrap()
+        aliases_of(&ws.repo)
             .register(
                 "git-jj-v1",
                 "sha256",
@@ -376,7 +376,7 @@ async fn commit_on(
 
 #[test]
 fn sha1_roundtrip_rejects_lossy_commits_before_publishing_a_bookmark() {
-    use garnet_store::aliases::CommitAliases;
+    use garnet_core::AliasStore as _;
     block_on(async {
         let dir = tempfile::tempdir().unwrap();
         use gix::objs::Write as _;
@@ -423,7 +423,7 @@ fn sha1_roundtrip_rejects_lossy_commits_before_publishing_a_bookmark() {
             .await
             .unwrap();
         let id = bookmark(&repo, "main").unwrap();
-        let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+        let backend = aliases_of(&repo);
         let n = id.as_bytes().try_into().unwrap();
         assert_eq!(
             backend
@@ -547,7 +547,10 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
                 .unwrap();
             let native = bookmark(&repo, "main").unwrap();
             // Read through the backend, bypassing the just-written jj commit cache.
-            let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+            let backend =
+                &garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&repo.store())
+                    .unwrap()
+                    .backend;
             let bytes = backend
                 .odb()
                 .map_commit(native.as_bytes().try_into().unwrap())
@@ -557,10 +560,19 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
             let record = garnet_store::native::Revision::decode(&bytes).unwrap();
             use garnet_store::git_metadata as meta;
             assert_eq!(record.committer.name, b"Test User");
-            assert_eq!(backend.odb().metadata(record.metadata_id).await.unwrap().author.name, b"A");
+            assert_eq!(
+                backend
+                    .odb()
+                    .metadata(record.metadata_id)
+                    .await
+                    .unwrap()
+                    .author
+                    .name,
+                b"A"
+            );
             let origin = repo.store().get_commit_async(&native).await.unwrap();
-            let time = garnet_repo::history::change_time(&origin);
-            assert_eq!((time.timestamp.0,time.tz_offset),(124_000,90));
+            let time = garnet_store::history::change_time(&origin);
+            assert_eq!((time.timestamp.0, time.tz_offset), (124_000, 90));
             assert_eq!(
                 meta::get(&record, meta::COMMITTER).unwrap(),
                 b"B <b@b> 124 +0130"
@@ -828,7 +840,10 @@ fn git_sync_only_exchanges_local_bookmarks() {
     block_on(async {
         let source = GitRemote::new();
         let tip = source.commit(&[("file", "base")], "base");
-        git(&source.bare, &["update-ref", "refs/remotes/origin/git-only", &tip]);
+        git(
+            &source.bare,
+            &["update-ref", "refs/remotes/origin/git-only", &tip],
+        );
         let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
         let scratch = tempfile::tempdir().unwrap();
         let bridge = bridge_for(&ws.repo, scratch.path());
@@ -838,14 +853,22 @@ fn git_sync_only_exchanges_local_bookmarks() {
 
         let symbol = RefName::new("workspace-only").to_remote_symbol(RemoteName::new("peer"));
         let mut tx = repo.start_transaction();
-        tx.repo_mut().set_remote_bookmark(symbol, RemoteRef {
-            target: RefTarget::normal(bookmark(&repo, "main").unwrap()),
-            state: RemoteRefState::New,
-        });
+        tx.repo_mut().set_remote_bookmark(
+            symbol,
+            RemoteRef {
+                target: RefTarget::normal(bookmark(&repo, "main").unwrap()),
+                state: RemoteRefState::New,
+            },
+        );
         let repo = tx.commit("add workspace remote bookmark").await.unwrap();
         let dest = GitRemote::new();
-        let (repo, _) = push(&bridge, &repo, &dest.url(), &PushSelection::All).await.unwrap();
-        assert_eq!(git(&dest.bare, &["for-each-ref", "--format=%(refname)"]), "refs/heads/main");
+        let (repo, _) = push(&bridge, &repo, &dest.url(), &PushSelection::All)
+            .await
+            .unwrap();
+        assert_eq!(
+            git(&dest.bare, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
         assert_eq!(repo.view().all_remote_bookmarks().count(), 1);
         assert!(repo.view().get_remote_bookmark(symbol).is_present());
     });

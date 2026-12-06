@@ -22,7 +22,6 @@ use futures::stream::LocalBoxStream;
 use itertools::Itertools as _;
 use jj_lib::commit::Commit;
 use jj_lib::evolution::CommitEvolutionEntry;
-use jj_lib::evolution::walk_predecessors;
 use jj_lib::graph::GraphEdge;
 use jj_lib::graph::TopoGroupedGraph;
 use jj_lib::graph::reverse_graph;
@@ -34,6 +33,7 @@ use crate::cli_util::LogContentFormat;
 use crate::cli_util::RevisionArg;
 use crate::cli_util::format_template;
 use crate::command_error::CommandError;
+use crate::command_error::internal_error;
 use crate::complete;
 use crate::diff_util::DiffFormatArgs;
 use crate::graphlog::GraphStyle;
@@ -148,7 +148,8 @@ pub(crate) async fn cmd_evolog(
     let formatter = formatter.as_mut();
 
     let repo = workspace_command.repo();
-    let evolution_entries = walk_predecessors(repo, &start_commit_ids).boxed_local();
+    let evolution_entries =
+        garnet_store::index::evolution(repo, &start_commit_ids).map_err(internal_error);
     if !args.no_graph {
         let mut raw_output = formatter.raw()?;
         let mut graph = get_graphlog(graph_style, raw_output.as_mut());

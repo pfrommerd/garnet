@@ -14,6 +14,7 @@ gix-hash = { version = "0.29", features = ["sha1", "sha256"] }
 gix-object = { version = "0.67", features = ["sha256"] }
 pollster.workspace = true
 async-trait.workspace = true
+async-stream = "0.3"
 bytes.workspace = true
 bincode = "1.3"
 blake3.workspace = true
@@ -22,7 +23,7 @@ futures.workspace = true
 # Pin boundary selection for stable chunk reuse across writers.
 fastcdc = { version = "=3.2.1", features = ["futures"] }
 memmap2.workspace = true
-garnet-repo.workspace = true
+garnet-core.workspace = true
 itertools.workspace = true
 jj-lib.workspace = true
 notify = "8"

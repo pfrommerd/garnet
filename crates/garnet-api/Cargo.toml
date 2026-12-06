@@ -5,13 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-stream = "0.3"
+bytes.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tempfile.workspace = true
 garnet-store.workspace = true
 jj-lib.workspace = true
 serde_with.workspace = true
-garnet-repo.workspace = true
+garnet-core.workspace = true
+garnet-search.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 tarpc.workspace = true

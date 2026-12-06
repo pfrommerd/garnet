@@ -1,5 +1,5 @@
 use futures::TryStreamExt;
-use garnet_repo::{
+use garnet_core::{
     file_edit::{FileEdit, save},
     search::*,
     session::Heads,

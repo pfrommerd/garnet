@@ -1,15 +1,9 @@
 use std::io::Write as _;
-use std::path::Path;
-use std::sync::Arc;
 
 use crate::cli_util::CommandHelper;
 use crate::command_error::{CommandError, user_error};
 use crate::ui::Ui;
-use garnet_git::{
-    GitBridge,
-    sync::{self, PushSelection},
-};
-use garnet_repo::records::CommitAliases;
+use garnet_git::sync::{self, PushSelection};
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum GitCommand {
@@ -46,17 +40,6 @@ pub struct PushArgs {
     all: bool,
 }
 
-fn open_bridge(
-    repo_path: &Path,
-    store: Arc<jj_lib::store::Store>,
-    aliases: Arc<dyn CommitAliases>,
-    writer: Arc<dyn garnet_repo::BaseObjectWriter>,
-) -> Result<GitBridge, CommandError> {
-    let path = repo_path.join("garnet_git");
-    std::fs::create_dir_all(&path).map_err(user_error)?;
-    Ok(GitBridge::from_repository(&path, store, aliases, writer))
-}
-
 fn describe_fetch(ui: &Ui, stats: &sync::FetchStats) -> Result<(), CommandError> {
     writeln!(
         ui.status(),
@@ -80,20 +63,11 @@ pub async fn cmd_git(
     args: &GitCommand,
 ) -> Result<(), CommandError> {
     let session = command.workspace_loader()?;
-    let repository = session.repository();
-    let bridge = open_bridge(
-        session.repo_path(),
-        repository
-            .import_store(command.settings())
-            .map_err(user_error)?,
-        repository.aliases(),
-        repository.import_writer(),
-    )?;
     match args {
         GitCommand::Fetch(args) => {
             let mut workspace = command.workspace_helper(ui).await?;
             let mut tx = workspace.start_transaction();
-            let stats = sync::fetch(&bridge, tx.repo_mut(), &args.remote)
+            let stats = (session.git_fetch(command.settings(), tx.repo_mut(), &args.remote))
                 .await
                 .map_err(user_error)?;
             describe_fetch(ui, &stats)?;
@@ -115,7 +89,8 @@ pub async fn cmd_git(
             };
             let mut tx = workspace.start_transaction();
             let stats =
-                sync::push(&bridge, tx.repo_mut(), &args.remote, &selection).map_err(user_error)?;
+                (session.git_push(command.settings(), tx.repo_mut(), &args.remote, &selection))
+                    .map_err(user_error)?;
             for name in &stats.updated_bookmarks {
                 writeln!(ui.status(), "bookmark: {name} [pushed]")?;
             }

@@ -10,7 +10,7 @@ mod tests;
 
 use std::io;
 
-use garnet_repo::session::CommandRepository;
+use garnet_store::session::Session;
 use jj_lib::settings::UserSettings;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -23,10 +23,10 @@ use topcoat::router::{Body, HeaderValue, Layer, LayerFuture, Next, Path, Router,
 use crate::repository::Sources;
 
 /// Serve the repository catalog without changing the mounted workspace.
-pub async fn serve(
+pub async fn serve<S: Session>(
     listener: TcpListener,
     authority: String,
-    repository: Arc<dyn CommandRepository>,
+    repository: Arc<S>,
     settings: UserSettings,
 ) -> io::Result<()> {
     topcoat::serve(
@@ -113,7 +113,9 @@ impl Layer for LocalBrowser {
             }
             let mut response = next.run(cx, body).await?;
             let headers = response.headers_mut();
-            headers.entry("cache-control").or_insert(HeaderValue::from_static("no-store"));
+            headers
+                .entry("cache-control")
+                .or_insert(HeaderValue::from_static("no-store"));
             for (name, value) in [
                 ("x-content-type-options", "nosniff"),
                 ("referrer-policy", "same-origin"),
@@ -133,8 +135,12 @@ impl Layer for LocalBrowser {
 async fn editor_asset(cx: &Cx) -> topcoat::Result<Response> {
     let query = pages::query(cx, "name").unwrap_or_default();
     let name = query.as_str();
-    let (mime, bytes): (&str, &'static [u8]) = include!(concat!(env!("OUT_DIR"), "/browser/dist/assets.rs"));
-    Ok(Response::builder().header("content-type", mime).header("content-encoding", "gzip").body(Body::from(bytes))?)
+    let (mime, bytes): (&str, &'static [u8]) =
+        include!(concat!(env!("OUT_DIR"), "/browser/dist/assets.rs"));
+    Ok(Response::builder()
+        .header("content-type", mime)
+        .header("content-encoding", "gzip")
+        .body(Body::from(bytes))?)
 }
 
 #[route(GET "/theme.js")]
@@ -148,7 +154,15 @@ async fn theme() -> topcoat::Result<Response> {
 async fn navigation() -> topcoat::Result<Response> {
     Ok(Response::builder()
         .header("content-type", "text/javascript; charset=utf-8")
-        .body(Body::from(concat!(include_str!("../search-query.js"), "\n", include_str!("../navigation.js"), "\n", include_str!("../editor.js"), "\n", include_str!("../file-actions.js"))))?)
+        .body(Body::from(concat!(
+            include_str!("../search-query.js"),
+            "\n",
+            include_str!("../navigation.js"),
+            "\n",
+            include_str!("../editor.js"),
+            "\n",
+            include_str!("../file-actions.js")
+        )))?)
 }
 
 #[route(GET "/styles.css")]

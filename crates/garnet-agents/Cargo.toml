@@ -8,7 +8,8 @@ rust-version.workspace = true
 [dependencies]
 futures.workspace = true
 garnet-acl.workspace = true
-garnet-repo.workspace = true
+garnet-core.workspace = true
+garnet-store.workspace = true
 jj-lib.workspace = true
 kdl.workspace = true
 png = "0.18"

@@ -1,6 +1,7 @@
 //! Making the mount show another tree while keeping changes that are not
 //! in a snapshot yet.
 
+use garnet_core::JjBackend;
 use std::collections::BTreeSet;
 
 use futures::StreamExt as _;
@@ -22,7 +23,7 @@ enum Action {
     Descend(Ino, MergedTreeValue),
 }
 
-impl State {
+impl<B: JjBackend> State<B> {
     fn is_below(&self, ino: Ino, dir: Ino) -> bool {
         self.chain(ino).is_some_and(|chain| chain.contains(&dir))
     }
@@ -57,7 +58,7 @@ async fn count_changes(old: MergedTree, new: MergedTree) -> BackendResult<Checko
     Ok(counts)
 }
 
-impl Filesystem {
+impl<B: JjBackend> Filesystem<B> {
     /// Makes the filesystem show `new_tree` and reports what changed. Paths
     /// with changes that are not in a snapshot keep them and are counted as
     /// skipped, as jj does for a working copy on disk.

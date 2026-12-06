@@ -263,7 +263,9 @@ fn web_and_cli_use_the_same_agent_profiles() {
         let commit = tx
             .repo_mut()
             .new_commit(vec![root.id().clone()], tree.write_tree().await.unwrap())
-            .set_description("Add builder profile\n\nCo-authored-by: Recorded Builder <bot@example.org>\n")
+            .set_description(
+                "Add builder profile\n\nCo-authored-by: Recorded Builder <bot@example.org>\n",
+            )
             .write()
             .await
             .unwrap();
@@ -418,13 +420,13 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             ],
         );
         assert!(web_get(&addr, &saved).contains("Updated in browser"));
-        assert!(
-            web_get(&addr, &format!("/tree/{id}/docs/example.txt"))
-                .contains("Shared content")
-        );
+        assert!(web_get(&addr, &format!("/tree/{id}/docs/example.txt")).contains("Shared content"));
         let updated = url::Url::parse(&format!("http://{addr}{saved}")).unwrap();
         let pinned = updated.path_segments().unwrap().nth(1).unwrap();
-        assert!(web_get(&addr, &format!("/tree/{pinned}/docs/example.txt")).contains("Updated in browser"));
+        assert!(
+            web_get(&addr, &format!("/tree/{pinned}/docs/example.txt"))
+                .contains("Updated in browser")
+        );
         let issue_cmd = |args: &[&str]| {
             let mut argv = vec!["--store", url.as_str(), "-W", ws, "i"];
             argv.extend_from_slice(args);
@@ -445,8 +447,20 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         let edited = issue_cmd(&["e", "-r", first, &issue[..8], "--body", "Description"]);
         let base = edited.split_whitespace().nth(1).unwrap();
         let mut detail = format!("/issues/{base}?workspace={ws}&id={issue}");
-        let list_files = |revision: &str| env.run(env.root.path(), &["--store", &url, "-W", ws, "file", "list", "-r", revision]);
-        let show = |revision: &str, path: &str| env.run(env.root.path(), &["--store", &url, "-W", ws, "file", "show", "-r", revision, path]);
+        let list_files = |revision: &str| {
+            env.run(
+                env.root.path(),
+                &["--store", &url, "-W", ws, "file", "list", "-r", revision],
+            )
+        };
+        let show = |revision: &str, path: &str| {
+            env.run(
+                env.root.path(),
+                &[
+                    "--store", &url, "-W", ws, "file", "show", "-r", revision, path,
+                ],
+            )
+        };
         let issue_file = format!(".issues/{issue}.md");
         let comment_prefix = format!(".issues/{issue}/comment_");
         let mut initial_comment_path = None;
@@ -460,7 +474,10 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             assert_ne!(base, &id);
             if matches!(action, "edit-comment" | "close") {
                 let files = list_files(base);
-                let comments: Vec<_> = files.lines().filter(|p| p.starts_with(&comment_prefix)).collect();
+                let comments: Vec<_> = files
+                    .lines()
+                    .filter(|p| p.starts_with(&comment_prefix))
+                    .collect();
                 assert_eq!(comments.len(), 1, "{files}");
                 assert!(comments[0].ends_with(".md"));
                 if let Some(original) = &initial_comment_path {
@@ -509,13 +526,32 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                 // File matches render as highlighted source excerpts, one card per file.
                 let hits = web_get(
                     &addr,
-                    &search.replace("type%3Aissue+status%3Aclosed+tag%3Abackend+needle", "type%3Afile+Updated"),
+                    &search.replace(
+                        "type%3Aissue+status%3Aclosed+tag%3Abackend+needle",
+                        "type%3Afile+Updated",
+                    ),
                 );
-                let card = hits.split_once("class=\"panel search-hit\"").unwrap_or_else(|| panic!("{hits}")).1;
-                assert!(card.contains(">docs/example.txt</a>") && card.contains("1 match<"), "{card}");
-                assert!(card.contains("data-source-path=\"docs/example.txt\"") && card.contains("<template data-version=\"new\">Updated in browser</template>"));
+                let card = hits
+                    .split_once("class=\"panel search-hit\"")
+                    .unwrap_or_else(|| panic!("{hits}"))
+                    .1;
+                assert!(
+                    card.contains(">docs/example.txt</a>") && card.contains("1 match<"),
+                    "{card}"
+                );
+                assert!(
+                    card.contains("data-source-path=\"docs/example.txt\"")
+                        && card.contains(
+                            "<template data-version=\"new\">Updated in browser</template>"
+                        )
+                );
                 assert!(card.contains("<li class=\"match\">") && card.contains("view=code#L1\""));
-                assert!(card.contains("data-new=\"0\" data-search-runs=\"0:7\">Updated in browser</code>"), "{card}");
+                assert!(
+                    card.contains(
+                        "data-new=\"0\" data-search-runs=\"0:7\">Updated in browser</code>"
+                    ),
+                    "{card}"
+                );
                 revision = base.to_string();
             }
             detail = post_form(
@@ -541,7 +577,11 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         }
         let deleted = url::Url::parse(&format!("http://{addr}{detail}")).unwrap();
         let files = list_files(deleted.path_segments().unwrap().nth(1).unwrap());
-        assert!(!files.lines().any(|p| p == issue_file || p.starts_with(&comment_prefix)));
+        assert!(
+            !files
+                .lines()
+                .any(|p| p == issue_file || p.starts_with(&comment_prefix))
+        );
         assert!(web_get(&addr, &detail).contains("No matching issues."));
         assert!(
             web_get(&addr, &format!("/issues?workspace={ws}&ref={revision}"))
@@ -576,16 +616,29 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         .next()
         .unwrap();
     // Editing main updates the mounted descendant without switching away from it.
-    let main = env.run(&mount, &["log", "--no-graph", "-r", "main", "-T", "commit_id"]);
+    let main = env.run(
+        &mount,
+        &["log", "--no-graph", "-r", "main", "-T", "commit_id"],
+    );
     let change = || env.run(&mount, &["log", "--no-graph", "-r", "@", "-T", "change_id"]);
     let before = change();
-    let location = post_form(&addr, "/files/save", &[
-        ("workspace", mounted_key), ("base", main.trim()), ("reference", "local:main"),
-        ("path", "docs/example.txt"), ("markdown", "Inherited edit\n"),
-    ]);
+    let location = post_form(
+        &addr,
+        "/files/save",
+        &[
+            ("workspace", mounted_key),
+            ("base", main.trim()),
+            ("reference", "local:main"),
+            ("path", "docs/example.txt"),
+            ("markdown", "Inherited edit\n"),
+        ],
+    );
     assert!(web_get(&addr, &location).contains("Inherited edit"));
     assert_eq!(change(), before);
-    assert!(env.run(&mount, &["file", "show", "docs/example.txt"]).contains("Inherited edit"));
+    assert!(
+        env.run(&mount, &["file", "show", "docs/example.txt"])
+            .contains("Inherited edit")
+    );
     let bookmarked = post_form(
         &addr,
         "/selector",
@@ -618,8 +671,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         .contains("/historical")
     );
     assert!(
-        !web_get(&addr, &format!("/workspace-revisions?workspace={ws}"))
-            .contains("/historical")
+        !web_get(&addr, &format!("/workspace-revisions?workspace={ws}")).contains("/historical")
     );
     assert!(web_get(&addr, &bookmarked).contains("Trunk content"));
     let forked = post_form(
@@ -753,7 +805,10 @@ fn web_working_copy_actions_and_empty_history() {
                 ],
             )
         };
-        assert!(web_get(&addr, &format!("/tree/{root}?workspace={ws}")).contains("action=\"/working-copy\""));
+        assert!(
+            web_get(&addr, &format!("/tree/{root}?workspace={ws}"))
+                .contains("action=\"/working-copy\"")
+        );
         assert!(action("new", &working, &root).starts_with("HTTP/1.1 303"));
         assert_eq!(log("@-", "commit_id"), root);
         let working = log("@", "commit_id");
@@ -792,10 +847,21 @@ fn parallel_split_keeps_bookmark_on_selected_commit_and_reparents_child() {
     env.run(&mount, &["new", "-m", "child"]);
     env.run(
         &mount,
-        &["split", "--parallel", "-r", "topic", "-m", "selected", "all()"],
+        &[
+            "split",
+            "--parallel",
+            "-r",
+            "topic",
+            "-m",
+            "selected",
+            "all()",
+        ],
     );
     let descriptions = |revs| {
-        env.run(&mount, &["log", "--no-graph", "-T", "description", "-r", revs])
+        env.run(
+            &mount,
+            &["log", "--no-graph", "-T", "description", "-r", revs],
+        )
     };
     assert_eq!(descriptions("topic"), "selected\n");
     assert_eq!(descriptions("parents(@) & topic"), "selected\n");
@@ -849,19 +915,41 @@ fn slash_separated_workspace_names_are_distinct_and_selectable() {
     };
     direct(&env, &["workspace", "create", "team"]);
     direct(&env, &["workspace", "create", "team/api"]);
-    direct(&env, &["-W", "team/api", "workspace", "fork", "team/api/tests"]);
-    assert!(!env.command(&cwd, &["-S", &url, "workspace", "create", "team/api"]).status.success());
+    direct(
+        &env,
+        &["-W", "team/api", "workspace", "fork", "team/api/tests"],
+    );
+    assert!(
+        !env.command(&cwd, &["-S", &url, "workspace", "create", "team/api"])
+            .status
+            .success()
+    );
     let mount = env.mount("api", "team/api");
     env.run(&mount, &["workspace", "fork", "local/team/topic"]);
-    assert!(env.run(&mount, &["-W", "local/team/topic", "workspace", "list"]).contains("local/team/topic"));
+    assert!(
+        env.run(&mount, &["-W", "local/team/topic", "workspace", "list"])
+            .contains("local/team/topic")
+    );
     let (_web, addr) = start_web(&env, &mount, &["web"]);
     assert!(web_get(&addr, "/").contains("team/api"));
     direct(&env, &["workspace", "abandon", "team/api/tests"]);
     direct(&env, &["workspace", "create", "team/api/tests"]);
     direct(&env, &["workspace", "abandon", "team"]);
     assert!(direct(&env, &["-W", "team/api", "workspace", "list"]).contains("team/api/tests"));
-    for invalid in ["/bad", "bad/", "team//api", "team/../api", "team%2Fapi", "local/reserved"] {
-        assert!(!env.command(&cwd, &["-S", &url, "workspace", "create", invalid]).status.success(), "{invalid}");
+    for invalid in [
+        "/bad",
+        "bad/",
+        "team//api",
+        "team/../api",
+        "team%2Fapi",
+        "local/reserved",
+    ] {
+        assert!(
+            !env.command(&cwd, &["-S", &url, "workspace", "create", invalid])
+                .status
+                .success(),
+            "{invalid}"
+        );
     }
 }
 
@@ -1021,18 +1109,41 @@ fn files_written_in_a_kernel_mount_are_seen_by_commands() {
     let mut fields = issue.split_whitespace();
     let issue_path = mount.join(format!(".issues/{}.md", fields.next().unwrap()));
     let base = fields.next().unwrap();
-    assert!(std::fs::read_to_string(issue_path).unwrap().contains("Visible in mount"));
+    assert!(
+        std::fs::read_to_string(issue_path)
+            .unwrap()
+            .contains("Visible in mount")
+    );
     let (_server, addr) = start_web(&env, &mount, &["web"]);
     let home = web_get(&addr, "/");
-    let workspace = home.split_once("data-current=\"").unwrap().1.split('"').next().unwrap();
+    let workspace = home
+        .split_once("data-current=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
     std::fs::write(mount.join("other.txt"), "local work").unwrap();
-    post_form(&addr, "/files/save", &[
-        ("workspace", workspace), ("reference", "@"), ("base", base),
-        ("path", "hello.txt"), ("markdown", "from browser\n"),
-    ]);
+    post_form(
+        &addr,
+        "/files/save",
+        &[
+            ("workspace", workspace),
+            ("reference", "@"),
+            ("base", base),
+            ("path", "hello.txt"),
+            ("markdown", "from browser\n"),
+        ],
+    );
     assert_eq!(std::fs::read_to_string(file).unwrap(), "from browser\n");
-    assert_eq!(env.run(&mount, &["file", "show", "other.txt"]), "local work");
-    assert_eq!(env.run(&mount, &["log", "-r", "@", "--no-graph", "-T", "change_id"]), change);
+    assert_eq!(
+        env.run(&mount, &["file", "show", "other.txt"]),
+        "local work"
+    );
+    assert_eq!(
+        env.run(&mount, &["log", "-r", "@", "--no-graph", "-T", "change_id"]),
+        change
+    );
 }
 
 #[test]
@@ -1341,9 +1452,12 @@ fn mount_command_serves_until_interrupted() {
     let root = env.root.path();
     let url = format!("file://{}", root.join("store").display());
     let mut process = ChildProcess(
-        env.cli(root, &["-S", &url, "mount", "mounted", "--state-dir", "state"])
-            .spawn()
-            .unwrap(),
+        env.cli(
+            root,
+            &["-S", &url, "mount", "mounted", "--state-dir", "state"],
+        )
+        .spawn()
+        .unwrap(),
     );
     let mount = root.join("mounted");
     let socket = garnet_api::socket_path(&mount);
@@ -1594,13 +1708,27 @@ fn ssh_fetch_and_leased_push_use_configured_transport() {
             .success()
     );
     let sent = env
-        .cli(&mount, &["git", "push", "--bookmark", "main", "--remote", "git@alias:fresh.git"])
+        .cli(
+            &mount,
+            &[
+                "git",
+                "push",
+                "--bookmark",
+                "main",
+                "--remote",
+                "git@alias:fresh.git",
+            ],
+        )
         .env("GIT_SSH_COMMAND", &ssh)
         .env("GIT_SSH_VARIANT", "simple")
         .env("SOURCE", &network_dest)
         .output()
         .unwrap();
-    assert!(sent.status.success(), "{}", String::from_utf8_lossy(&sent.stderr));
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
     let pushed = tip(&dest);
     assert!(pushed.status.success());
     assert_eq!(tip(&network_dest).stdout, pushed.stdout);
@@ -1799,9 +1927,21 @@ fn git_sync_uses_direct_urls_and_independent_tracking() {
         bookmarks.contains("one:") && bookmarks.contains("two:"),
         "{bookmarks}"
     );
-    let revision_id = |rev: &str| env.run(&mount, &["log", "-r", rev, "--no-graph", "-T", "commit_id"]);
-    assert_eq!(env.run(&mount, &["file", "last-change", "-r", "one", "moved"]).trim(), revision_id("one").trim());
-    assert_eq!(env.run(&mount, &["file", "last-change", "--content", "-r", "one", "moved"]).trim(), revision_id("one-").trim());
+    let revision_id =
+        |rev: &str| env.run(&mount, &["log", "-r", rev, "--no-graph", "-T", "commit_id"]);
+    assert_eq!(
+        env.run(&mount, &["file", "last-change", "-r", "one", "moved"])
+            .trim(),
+        revision_id("one").trim()
+    );
+    assert_eq!(
+        env.run(
+            &mount,
+            &["file", "last-change", "--content", "-r", "one", "moved"]
+        )
+        .trim(),
+        revision_id("one-").trim()
+    );
     let dest = env.root.path().join("destination.git");
     git(
         env.root.path(),

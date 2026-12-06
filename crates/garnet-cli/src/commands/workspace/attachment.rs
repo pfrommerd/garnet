@@ -1,6 +1,6 @@
 use std::io::Write as _;
 
-use garnet_repo::WorkspaceInfo;
+use garnet_core::WorkspaceInfo;
 
 use crate::cli_util::CommandHelper;
 use crate::command_error::{CommandError, user_error};
@@ -52,13 +52,13 @@ pub(crate) struct ListArgs {
 
 async fn resolve(
     selector: &str,
-    entries: impl Future<Output = garnet_repo::Result<Vec<WorkspaceInfo>>>,
-) -> Result<garnet_repo::WorkspaceId, CommandError> {
+    entries: impl Future<Output = garnet_core::Result<Vec<WorkspaceInfo>>>,
+) -> Result<garnet_core::WorkspaceId, CommandError> {
     if let Ok(id) = selector.parse() {
         return Ok(id);
     }
     let entries = entries.await.map_err(user_error)?;
-    garnet_repo::match_workspace(&entries, selector)
+    garnet_core::WorkspaceInfo::resolve(&entries, selector)
         .map_err(user_error)?
         .ok_or_else(|| user_error(format!("No workspace matching '{selector}'")))
 }
@@ -69,7 +69,10 @@ pub(crate) async fn list(
     args: &ListArgs,
 ) -> Result<(), CommandError> {
     let session = command.workspace_loader()?;
-    let entries = session.repository().list().await.map_err(user_error)?;
+    let entries = session
+        .list(garnet_core::WorkspaceFilter::All)
+        .await
+        .map_err(user_error)?;
     let ids: Vec<_> = entries.iter().map(|e| e.id.to_string()).collect();
     let mut selectors: Vec<_> = entries
         .iter()
@@ -131,7 +134,6 @@ pub(crate) async fn create(
     let name = args.name.clone();
     command
         .workspace_loader()?
-        .repository()
         .create_workspace(name)
         .await
         .map_err(user_error)?;
@@ -146,16 +148,14 @@ pub(crate) async fn abandon(
 ) -> Result<(), CommandError> {
     let session = command.workspace_loader()?;
     let target = match &args.target {
-        Some(selector) => resolve(selector, session.repository().list()).await?,
+        Some(selector) => {
+            resolve(selector, session.list(garnet_core::WorkspaceFilter::All)).await?
+        }
         None => session
             .selected()
             .ok_or_else(|| user_error("No workspace selected; specify the workspace to abandon"))?,
     };
-    session
-        .repository()
-        .abandon(target)
-        .await
-        .map_err(user_error)?;
+    session.abandon(target).await.map_err(user_error)?;
     writeln!(ui.status(), "Abandoned workspace {target}")?;
     Ok(())
 }
@@ -167,12 +167,12 @@ pub(crate) async fn switch(
 ) -> Result<(), CommandError> {
     let args = args.clone();
     let session = command.workspace_loader()?;
-    let mount = session.mount_control().ok_or_else(|| {
-        user_error("workspace switch requires a mount")
-    })?;
+    let mount = session
+        .mount()
+        .ok_or_else(|| user_error("workspace switch requires a mount"))?;
     let id = match &args.target_store {
         Some(url) => resolve(&args.id, mount.list_in_store(url.clone())).await?,
-        None => resolve(&args.id, session.repository().list()).await?,
+        None => resolve(&args.id, session.list(garnet_core::WorkspaceFilter::All)).await?,
     };
     let selected = mount
         .switch(id, args.target_store, args.revision)
@@ -198,16 +198,14 @@ pub(crate) async fn fork(
     let name = args.name.clone();
     let session = command.workspace_loader()?;
     let from = match &args.from {
-        Some(selector) => resolve(selector, session.repository().list()).await?,
+        Some(selector) => {
+            resolve(selector, session.list(garnet_core::WorkspaceFilter::All)).await?
+        }
         None => session
             .selected()
             .ok_or_else(|| user_error("No workspace selected; specify the source with --from"))?,
     };
-    let fork = session
-        .repository()
-        .fork(name, from)
-        .await
-        .map_err(user_error)?;
+    let fork = session.fork(name, from).await.map_err(user_error)?;
     writeln!(
         ui.status(),
         "Created fork {}; switch to it with `gn workspace switch {}`",

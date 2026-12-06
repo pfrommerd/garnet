@@ -1,12 +1,11 @@
 //! The daemon's implementation of the `garnet-api` service.
 
-use garnet_repo::BaseObjectWriter as _;
-use garnet_repo::native::{HistoryId, MetaId, Metadata};
+use garnet_core::{AliasStore as _, Backend as _};
+use garnet_store::native::Metadata;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use futures::AsyncReadExt as _;
-use futures::io::Cursor;
 use garnet_api::ApiError;
 use garnet_api::ApiResult;
 use garnet_api::Daemon;
@@ -20,7 +19,8 @@ use garnet_api::wire::TreeState;
 use garnet_api::wire::WireCommit;
 use garnet_api::wire::WireTree;
 use garnet_api::wire::WorkingCopyState;
-use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow, RecordId};
+use garnet_core::RecordId;
+use garnet_core::graph_index::Origin;
 use jj_lib::backend;
 use jj_lib::backend::Backend;
 use jj_lib::object_id::HexPrefix;
@@ -43,9 +43,9 @@ pub struct Shared {
     pub op_store: Arc<dyn OpStore>,
     /// Loads the repository for the snapshots the daemon commits itself.
     pub loader: jj_lib::repo::RepoLoader,
-    pub heads: garnet_repo::WorkspaceHeadsHandle,
+    pub heads: garnet_core::HeadsHandle,
     pub access: tokio::sync::RwLock<()>,
-    pub filesystem: Arc<garnet_fuse::Filesystem>,
+    pub filesystem: Arc<crate::attachment::Filesystem>,
     pub working_copy: WorkingCopy,
     pub shutdown: watch::Sender<bool>,
 }
@@ -107,8 +107,8 @@ impl Session {
     async fn index_stats(
         &self,
         id: Id,
-        action: garnet_repo::index::IndexAction,
-    ) -> ApiResult<garnet_repo::index::IndexStats> {
+        action: garnet_store::index::IndexAction,
+    ) -> ApiResult<garnet_store::index::IndexStats> {
         let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async {
@@ -125,24 +125,17 @@ impl Session {
         .map_err(ApiError::other)?
     }
 
-    fn records(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
-        use garnet_repo::Repository as _;
-        self.shared.workspaces.repository.commit_aliases()
-    }
-
-    async fn heads(
-        &self,
-        heads: garnet_repo::session::Heads,
-    ) -> ApiResult<garnet_repo::WorkspaceHeadsHandle> {
-        use garnet_repo::WorkspaceProvider as _;
+    async fn heads(&self, heads: garnet_search::Heads) -> ApiResult<garnet_core::HeadsHandle> {
+        use garnet_core::WorkspaceManager as _;
         let id = heads.id();
         if Some(id) == self.shared.info.workspace_id {
             return Ok(self.shared.heads.clone());
         }
         self.shared
             .workspaces
-            .open_workspace(&id)
+            .open_workspace(id)
             .await
+            .map(|heads| Arc::new(garnet_core::Jj(heads)) as garnet_core::HeadsHandle)
             .map_err(|e| ApiError::Other(wire::error_chain(e.as_ref())))
     }
 
@@ -165,13 +158,13 @@ struct SigningDataCaptured;
 impl Session {
     async fn mutate_workspace<T, F, Fut>(
         self,
-        workspace: garnet_repo::WorkspaceId,
+        workspace: garnet_core::WorkspaceId,
         apply: F,
     ) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(jj_lib::repo::RepoLoader) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = garnet_repo::Result<(T, Option<String>, String)>>,
+        Fut: std::future::Future<Output = garnet_core::Result<(T, Option<String>, String)>>,
     {
         // Finish the commit and mount update even if the HTTP client goes away.
         tokio::spawn(async move {
@@ -190,13 +183,15 @@ impl Session {
                     .map_err(|e| ApiError::Other(e.to_string()))?;
                 self.shared.loader.clone()
             } else {
-                garnet_repo::repo_loader(
-                    self.shared.loader.settings(),
-                    self.shared.workspaces.repository.clone(),
-                    self.heads(workspace.into()).await?,
-                    None,
-                )
-                .map_err(|e| ApiError::Other(e.to_string()))?
+                use garnet_core::WorkspaceManager as _;
+                let workspaces = &self.shared.workspaces;
+                let heads = workspaces
+                    .open_workspace(workspace)
+                    .await
+                    .map_err(|e| ApiError::Other(wire::error_chain(e.as_ref())))?;
+                workspaces
+                    .loader(self.shared.loader.settings(), heads, None)
+                    .map_err(|e| ApiError::Other(e.to_string()))?
             };
             let shared = self.shared.clone();
             tokio::task::spawn_blocking(move || {
@@ -218,7 +213,7 @@ impl Session {
                                 .ok_or("invalid saved operation")?,
                         );
                     }
-                    Ok::<_, garnet_repo::Error>(saved)
+                    Ok::<_, garnet_core::Error>(saved)
                 })
             })
             .await
@@ -233,14 +228,13 @@ impl Daemon for Session {
     async fn edit_file(
         self,
         _: Context,
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> ApiResult<garnet_repo::file_edit::Saved> {
-        let writer = self.shared.workspaces.repository.clone();
+        workspace: garnet_core::WorkspaceId,
+        edit: garnet_store::file_edit::FileEdit,
+    ) -> ApiResult<garnet_store::file_edit::Saved> {
+        let writer = self.shared.workspaces.backend.clone();
         self.mutate_workspace(workspace, move |loader| async move {
             let saved =
-                garnet_repo::file_edit::save(&loader, workspace, edit, Some(writer.as_ref()))
-                    .await?;
+                garnet_store::file_edit::save(&loader, workspace, edit, Some(&writer)).await?;
             let checkout = saved.checkout.clone();
             let operation = saved.operation.clone();
             Ok((saved, checkout, operation))
@@ -250,11 +244,11 @@ impl Daemon for Session {
     async fn edit_checkout(
         self,
         _: Context,
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::checkout_edit::Edit,
-    ) -> ApiResult<garnet_repo::checkout_edit::Updated> {
+        workspace: garnet_core::WorkspaceId,
+        edit: garnet_store::checkout_edit::Edit,
+    ) -> ApiResult<garnet_store::checkout_edit::Updated> {
         self.mutate_workspace(workspace, move |loader| async move {
-            let updated = garnet_repo::checkout_edit::apply(&loader, workspace, edit).await?;
+            let updated = garnet_store::checkout_edit::apply(&loader, workspace, edit).await?;
             let checkout = Some(updated.checkout.clone());
             let operation = updated.operation.clone();
             Ok((updated, checkout, operation))
@@ -264,10 +258,10 @@ impl Daemon for Session {
     async fn search_files(
         self,
         _: Context,
-        scope: garnet_repo::session::Heads,
-        query: garnet_repo::search::FileQuery,
-    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::FileHit>> {
-        use garnet_repo::search::Batches as _;
+        scope: garnet_search::Heads,
+        query: garnet_search::FileQuery,
+    ) -> ApiResult<garnet_search::Page<garnet_search::FileHit>> {
+        use garnet_search::Batches as _;
         let _gate = self.repository_guard().await?;
         self.shared
             .workspaces
@@ -286,10 +280,10 @@ impl Daemon for Session {
     async fn search_commits(
         self,
         _: Context,
-        scope: garnet_repo::session::Heads,
-        query: garnet_repo::search::CommitQuery,
-    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::CommitHit>> {
-        use garnet_repo::search::Batches as _;
+        scope: garnet_search::Heads,
+        query: garnet_search::CommitQuery,
+    ) -> ApiResult<garnet_search::Page<garnet_search::CommitHit>> {
+        use garnet_search::Batches as _;
         let _gate = self.repository_guard().await?;
         self.shared
             .workspaces
@@ -310,12 +304,11 @@ impl Daemon for Session {
         let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async {
-                use jj_lib::index_store::IndexStore as _;
+                use garnet_core::graph_index::GraphIndexStore as _;
                 let op = shared.loader.load_operation(&op.operation()).await?;
                 shared
                     .workspaces
-                    .repository
-                    .get_index_at_op(&op, &shared.store)
+                    .index_at_operation(&op)
                     .await
                     .map_err(ApiError::other)?;
                 Ok(())
@@ -328,8 +321,8 @@ impl Daemon for Session {
         self,
         _: Context,
         op: Id,
-        action: garnet_repo::index::IndexAction,
-    ) -> ApiResult<garnet_repo::index::IndexStats> {
+        action: garnet_store::index::IndexAction,
+    ) -> ApiResult<garnet_store::index::IndexStats> {
         let _gate = self.shared.access.read().await;
         self.require_current()?;
         self.index_stats(op, action).await
@@ -347,7 +340,7 @@ impl Daemon for Session {
                 shared
                     .workspaces
                     .repository
-                    .index_snapshot(&op, &shared.store, cached)
+                    .index_snapshot(&op, cached)
                     .await
                     .map_err(|e| ApiError::Other(wire::error_chain(e.as_ref())))
             })
@@ -376,39 +369,53 @@ impl Daemon for Session {
         Ok(ByteBuf::from(contents))
     }
 
-    async fn write_file(self, _: Context, path: String, contents: ByteBuf) -> ApiResult<Id> {
-        let _gate = self.repository_guard().await?;
-        wire::path_from_wire(&path)?;
-        let size = contents.len() as u64;
-        let id = self
-            .shared
-            .workspaces
-            .repository
-            .write_sized_blob(&mut Cursor::new(contents.into_vec()), size, None)
-            .await
-            .map_err(ApiError::other)?;
-        Ok(Id::of(&id))
-    }
-
-    async fn write_blob_from_base(
+    async fn read_file_range(
         self,
         _: Context,
-        base: garnet_repo::BlobId,
-        contents: ByteBuf,
-    ) -> ApiResult<Id> {
+        path: String,
+        id: Id,
+        offset: u64,
+        len: u32,
+    ) -> ApiResult<ByteBuf> {
+        use garnet_core::MappedFile as _;
         let _gate = self.repository_guard().await?;
-        let id = self
+        let path = wire::path_from_wire(&path)?;
+        let file = self
             .shared
             .workspaces
-            .repository
-            .write_sized_blob(
-                &mut Cursor::new(contents.as_ref()),
-                contents.len() as u64,
-                Some(&base),
-            )
-            .await
-            .map_err(ApiError::other)?;
-        Ok(Id::of(&id))
+            .backend
+            .map_file(&path, &id.file().into())
+            .await?;
+        let end = offset
+            .checked_add(u64::from(len))
+            .filter(|&end| end <= file.size());
+        let Some(end) = end.filter(|_| len <= 1024 * 1024) else {
+            return Err(ApiError::Malformed("invalid file range".into()));
+        };
+        let mut contents = Vec::with_capacity(len as usize);
+        for part in file.map(offset..end).await.map_err(ApiError::other)? {
+            contents.extend_from_slice(&part);
+        }
+        Ok(ByteBuf::from(contents))
+    }
+
+    async fn write_file(
+        self,
+        _: Context,
+        path: String,
+        like: Option<Id>,
+        contents: ByteBuf,
+    ) -> ApiResult<Id> {
+        use futures::AsyncWriteExt as _;
+        use garnet_core::FileWriter as _;
+        let _gate = self.repository_guard().await?;
+        let path = wire::path_from_wire(&path)?;
+        let like = like.map(|id| id.file().into());
+        let backend = &self.shared.workspaces.backend;
+        let size = Some(contents.len() as u64);
+        let mut file = backend.write_file(&path, like.as_ref(), size).await?;
+        file.write_all(&contents).await.map_err(ApiError::other)?;
+        Ok(Id::of(&file.finish().await?))
     }
 
     async fn read_symlink(self, _: Context, path: String, id: Id) -> ApiResult<String> {
@@ -429,25 +436,20 @@ impl Daemon for Session {
         Ok(WireTree::from(&tree))
     }
 
-    async fn write_tree(self, _: Context, path: String, tree: WireTree) -> ApiResult<Id> {
+    async fn write_tree(
+        self,
+        _: Context,
+        path: String,
+        tree: WireTree,
+        like: Option<Id>,
+    ) -> ApiResult<Id> {
         let _gate = self.repository_guard().await?;
         let path = wire::path_from_wire(&path)?;
-        let tree = backend::Tree::try_from(tree)?;
-        let id = self.backend().write_tree(&path, &tree).await?;
-        Ok(Id::of(&id))
-    }
-
-    async fn write_tree_from_base(self, _: Context, tree: WireTree, base: Id) -> ApiResult<Id> {
-        let _gate = self.repository_guard().await?;
-        let tree = backend::Tree::try_from(tree)?;
+        let tree = garnet_store::ids::Tree::from_jj(&backend::Tree::try_from(tree)?);
+        let like = like.map(|id| id.tree().into());
+        let backend = &self.shared.workspaces.backend;
         Ok(Id::of(
-            &self
-                .shared
-                .workspaces
-                .repository
-                .write_tree_from_base(&tree, &base.tree())
-                .await
-                .map_err(ApiError::other)?,
+            &backend.write_tree(&path, tree, like.as_ref()).await?,
         ))
     }
 
@@ -591,12 +593,8 @@ impl Daemon for Session {
         Ok(self.shared.op_store.gc(&head_ids, keep_newer).await?)
     }
 
-    async fn get_op_heads(
-        self,
-        _: Context,
-        heads: garnet_repo::session::Heads,
-    ) -> ApiResult<Vec<Id>> {
-        if matches!(heads,garnet_repo::session::Heads::Workspace(id) if Some(id)==self.shared.info.workspace_id)
+    async fn get_op_heads(self, _: Context, heads: garnet_search::Heads) -> ApiResult<Vec<Id>> {
+        if matches!(heads,garnet_search::Heads::Workspace(id) if Some(id)==self.shared.info.workspace_id)
             && self.shared.info.detached
         {
             return Ok(vec![Id::of(&self.shared.working_copy.current().1)]);
@@ -613,7 +611,7 @@ impl Daemon for Session {
     async fn update_op_heads(
         self,
         _: Context,
-        heads: garnet_repo::session::Heads,
+        heads: garnet_search::Heads,
         old_ids: Vec<Id>,
         new_id: Id,
     ) -> ApiResult<()> {
@@ -646,17 +644,18 @@ impl Daemon for Session {
         self,
         _: Context,
         store: Option<String>,
-    ) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>> {
-        self.mount.list(&self.shared, store).await
+        filter: garnet_core::WorkspaceFilter,
+    ) -> ApiResult<Vec<garnet_core::WorkspaceInfo>> {
+        self.mount.list(&self.shared, store, filter).await
     }
 
     async fn switch_workspace(
         self,
         _: Context,
-        id: garnet_repo::WorkspaceId,
+        id: garnet_core::WorkspaceId,
         store: Option<String>,
         revision: Option<String>,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
+    ) -> ApiResult<garnet_core::WorkspaceInfo> {
         self.mount.switch(&self.shared, id, store, revision).await
     }
 
@@ -664,8 +663,8 @@ impl Daemon for Session {
         self,
         _: Context,
         name: String,
-        from: garnet_repo::WorkspaceId,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
+        from: garnet_core::WorkspaceId,
+    ) -> ApiResult<garnet_core::WorkspaceInfo> {
         self.mount.fork(&self.shared, name, from).await
     }
 
@@ -673,47 +672,79 @@ impl Daemon for Session {
         self,
         _: Context,
         name: String,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
+    ) -> ApiResult<garnet_core::WorkspaceInfo> {
         self.mount.create(&self.shared, name).await
     }
 
     async fn abandon_workspace(
         self,
         _: Context,
-        target: garnet_repo::WorkspaceId,
+        target: garnet_core::WorkspaceId,
     ) -> ApiResult<()> {
         self.mount.abandon(&self.shared, target).await
     }
 
-    async fn read_directory(
+    async fn last_change(
         self,
         _: Context,
-        index: DirectoryIndex,
-        id: RecordId,
-        query: DirectoryQuery,
-    ) -> ApiResult<Vec<DirectoryRow>> {
-        self.records()
-            .read_directory(index, id, query)
-            .await
-            .map_err(ApiError::other)
+        at: Id,
+        path: String,
+        kind: Origin,
+    ) -> ApiResult<Option<Id>> {
+        use garnet_core::{RepositoryExt as _, graph_index::GraphIndex as _};
+        let repo = self.shared.workspaces.repo.clone();
+        let path = wire::path_from_wire(&path)?;
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                let index = repo
+                    .root_index()
+                    .await
+                    .map_err(|e| ApiError::Other(wire::error_chain(e.as_ref())))?;
+                let changed = index.last_change(&at.commit().into(), &path, kind).await?;
+                Ok(changed.map(|id| Id::of(&id)))
+            })
+        })
+        .await
+        .map_err(ApiError::other)?
     }
-    async fn write_history(
+    async fn last_changes_in(
         self,
         _: Context,
-        rows: Vec<DirectoryRow>,
-        base: Option<HistoryId>,
-    ) -> ApiResult<HistoryId> {
-        let _gate = self.repository_guard().await?;
-        self.records()
-            .write_history(
-                Box::pin(futures::stream::iter(rows.into_iter().map(Ok))),
-                base,
-            )
-            .await
-            .map_err(ApiError::other)
+        at: Id,
+        dir: String,
+        kind: Origin,
+        after: Option<String>,
+        limit: u32,
+    ) -> ApiResult<Vec<(String, Id)>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        use garnet_core::{RepositoryExt as _, graph_index::GraphIndex as _};
+        let repo = self.shared.workspaces.repo.clone();
+        let (at, dir) = (at.commit().into(), wire::path_from_wire(&dir)?);
+        let after = after
+            .map(jj_lib::repo_path::RepoPathComponentBuf::new)
+            .transpose()
+            .map_err(ApiError::malformed)?;
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                let index = repo
+                    .root_index()
+                    .await
+                    .map_err(|e| ApiError::Other(wire::error_chain(e.as_ref())))?;
+                let page = index
+                    .last_changes_in(&at, &dir, kind, after)
+                    .take(limit.min(1024) as usize)
+                    .map_ok(|(name, id)| (name.as_internal_str().to_owned(), Id::of(&id)));
+                Ok(std::pin::pin!(page).try_collect().await?)
+            })
+        })
+        .await
+        .map_err(ApiError::other)?
     }
-    async fn read_meta(self, _: Context, id: MetaId) -> ApiResult<Metadata> {
-        self.records().read_meta(id).await.map_err(ApiError::other)
+    async fn read_metadata(self, _: Context, commit: Id) -> ApiResult<Option<Metadata>> {
+        let backend = &self.shared.workspaces.backend;
+        Ok(backend.read_metadata(&commit.commit().into()).await?)
     }
     async fn resolve_alias(
         self,
@@ -722,7 +753,8 @@ impl Daemon for Session {
         fmt: String,
         key: String,
     ) -> ApiResult<Option<RecordId>> {
-        self.records()
+        self.shared
+            .workspaces
             .resolve(&ns, &fmt, &key)
             .await
             .map_err(ApiError::other)
@@ -734,7 +766,8 @@ impl Daemon for Session {
         fmt: String,
         id: RecordId,
     ) -> ApiResult<Option<String>> {
-        self.records()
+        self.shared
+            .workspaces
             .reverse(&ns, &fmt, &id)
             .await
             .map_err(ApiError::other)
@@ -749,7 +782,7 @@ impl Daemon for Session {
         reverse: bool,
     ) -> ApiResult<()> {
         let _gate = self.repository_guard().await?;
-        let records = self.records();
+        let records = &self.shared.workspaces.aliases;
         if reverse {
             records.cache_reverse(&ns, &fmt, &key, &id).await
         } else {

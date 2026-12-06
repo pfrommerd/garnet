@@ -1,7 +1,8 @@
 //! The RPC service a mount daemon exposes.
 
-use garnet_repo::native::{HistoryId, MetaId, Metadata};
-use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow, RecordId};
+use garnet_core::RecordId;
+use garnet_core::graph_index::Origin;
+use garnet_store::native::Metadata;
 use serde_bytes::ByteBuf;
 
 use crate::wire::ApiResult;
@@ -28,37 +29,37 @@ pub trait Daemon {
     /// before exchanging any version-specific message.
     async fn hello(protocol_version: u32) -> ApiResult<DaemonInfo>;
     async fn edit_checkout(
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::checkout_edit::Edit,
-    ) -> ApiResult<garnet_repo::checkout_edit::Updated>;
+        workspace: garnet_core::WorkspaceId,
+        edit: garnet_store::checkout_edit::Edit,
+    ) -> ApiResult<garnet_store::checkout_edit::Updated>;
     async fn edit_file(
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> ApiResult<garnet_repo::file_edit::Saved>;
+        workspace: garnet_core::WorkspaceId,
+        edit: garnet_store::file_edit::FileEdit,
+    ) -> ApiResult<garnet_store::file_edit::Saved>;
     async fn search_files(
-        scope: garnet_repo::session::Heads,
-        query: garnet_repo::search::FileQuery,
-    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::FileHit>>;
+        scope: garnet_search::Heads,
+        query: garnet_search::FileQuery,
+    ) -> ApiResult<garnet_search::Page<garnet_search::FileHit>>;
     async fn search_commits(
-        scope: garnet_repo::session::Heads,
-        query: garnet_repo::search::CommitQuery,
-    ) -> ApiResult<garnet_repo::search::Page<garnet_repo::search::CommitHit>>;
+        scope: garnet_search::Heads,
+        query: garnet_search::CommitQuery,
+    ) -> ApiResult<garnet_search::Page<garnet_search::CommitHit>>;
     async fn ensure_index(op: Id) -> ApiResult<()>;
     async fn index_snapshot(op: Id, cached: Vec<String>) -> ApiResult<crate::wire::IndexSnapshot>;
     async fn index_admin(
         op: Id,
-        action: garnet_repo::index::IndexAction,
-    ) -> ApiResult<garnet_repo::index::IndexStats>;
+        action: garnet_store::index::IndexAction,
+    ) -> ApiResult<garnet_store::index::IndexStats>;
 
     // Commit backend.
     async fn read_file(path: String, id: Id) -> ApiResult<ByteBuf>;
-    async fn write_file(path: String, contents: ByteBuf) -> ApiResult<Id>;
-    async fn write_blob_from_base(base: garnet_repo::BlobId, contents: ByteBuf) -> ApiResult<Id>;
+    async fn read_file_range(path: String, id: Id, offset: u64, len: u32) -> ApiResult<ByteBuf>;
+    /// `like` names an earlier version whose storage may be reused.
+    async fn write_file(path: String, like: Option<Id>, contents: ByteBuf) -> ApiResult<Id>;
     async fn read_symlink(path: String, id: Id) -> ApiResult<String>;
     async fn write_symlink(path: String, target: String) -> ApiResult<Id>;
     async fn read_tree(path: String, id: Id) -> ApiResult<WireTree>;
-    async fn write_tree(path: String, tree: WireTree) -> ApiResult<Id>;
-    async fn write_tree_from_base(tree: WireTree, base: Id) -> ApiResult<Id>;
+    async fn write_tree(path: String, tree: WireTree, like: Option<Id>) -> ApiResult<Id>;
     async fn read_commit(id: Id) -> ApiResult<WireCommit>;
     /// Returns the bytes a signature for `commit` must cover. Signing keys
     /// stay with the client: it signs these bytes and passes the result to
@@ -82,37 +83,43 @@ pub trait Daemon {
     async fn op_store_gc(head_ids: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
     // Operation heads of this workspace's log.
-    async fn get_op_heads(heads: garnet_repo::session::Heads) -> ApiResult<Vec<Id>>;
+    async fn get_op_heads(heads: garnet_search::Heads) -> ApiResult<Vec<Id>>;
     async fn update_op_heads(
-        heads: garnet_repo::session::Heads,
+        heads: garnet_search::Heads,
         old_ids: Vec<Id>,
         new_id: Id,
     ) -> ApiResult<()>;
 
     /// Management requests operate on the mount, not on jj's working copy.
-    async fn list_workspaces(store: Option<String>) -> ApiResult<Vec<garnet_repo::WorkspaceInfo>>;
+    /// Entries are in presentation order for `filter`.
+    async fn list_workspaces(
+        store: Option<String>,
+        filter: garnet_core::WorkspaceFilter,
+    ) -> ApiResult<Vec<garnet_core::WorkspaceInfo>>;
     async fn switch_workspace(
-        id: garnet_repo::WorkspaceId,
+        id: garnet_core::WorkspaceId,
         store: Option<String>,
         revision: Option<String>,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo>;
+    ) -> ApiResult<garnet_core::WorkspaceInfo>;
     async fn fork_workspace(
         name: String,
-        from: garnet_repo::WorkspaceId,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo>;
-    async fn create_workspace(name: String) -> ApiResult<garnet_repo::WorkspaceInfo>;
-    async fn abandon_workspace(target: garnet_repo::WorkspaceId) -> ApiResult<()>;
+        from: garnet_core::WorkspaceId,
+    ) -> ApiResult<garnet_core::WorkspaceInfo>;
+    async fn create_workspace(name: String) -> ApiResult<garnet_core::WorkspaceInfo>;
+    async fn abandon_workspace(target: garnet_core::WorkspaceId) -> ApiResult<()>;
 
-    async fn read_directory(
-        index: DirectoryIndex,
-        id: RecordId,
-        query: DirectoryQuery,
-    ) -> ApiResult<Vec<DirectoryRow>>;
-    async fn write_history(
-        rows: Vec<DirectoryRow>,
-        base: Option<HistoryId>,
-    ) -> ApiResult<HistoryId>;
-    async fn read_meta(id: MetaId) -> ApiResult<Metadata>;
+    /// The commit that last changed `path` as seen from `at`.
+    async fn last_change(at: Id, path: String, kind: Origin) -> ApiResult<Option<Id>>;
+    /// One page of the last changes of the children of `dir`, in name order.
+    async fn last_changes_in(
+        at: Id,
+        dir: String,
+        kind: Origin,
+        after: Option<String>,
+        limit: u32,
+    ) -> ApiResult<Vec<(String, Id)>>;
+    /// Authorship recorded beside a commit.
+    async fn read_metadata(commit: Id) -> ApiResult<Option<Metadata>>;
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
     async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
     async fn register_alias(

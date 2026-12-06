@@ -1,162 +1,149 @@
-//! Direct repository session for commands given an explicit store URL.
+//! What an application does with an open repository beyond the store traits,
+//! and the session that does it directly against an object store.
+mod binding;
 mod loader;
-pub use loader::{session_loader, store_state_dir, with_workspace};
+pub use binding::BoundWorkspace;
+pub use garnet_search::Heads;
+pub use loader::{detached_workspace, store_state_dir};
 
-struct SelectedRepository {
-    inner: Arc<dyn CommandRepository>,
-    id: WorkspaceId,
-}
-#[async_trait(?Send)]
-impl CommandRepository for SelectedRepository {
-    async fn edit_checkout(
-        &self,
-        workspace: WorkspaceId,
-        edit: garnet_repo::checkout_edit::Edit,
-    ) -> Result<garnet_repo::checkout_edit::Updated> {
-        self.inner.edit_checkout(workspace, edit).await
-    }
-    fn current_workspace(&self) -> Option<WorkspaceId> {
-        Some(self.id)
-    }
-    async fn edit_file(
-        &self,
-        workspace: WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> Result<garnet_repo::file_edit::Saved> {
-        self.inner.edit_file(workspace, edit).await
-    }
-    async fn workspace(&self, scope: Heads) -> Result<Arc<dyn garnet_repo::Workspace>> {
-        self.inner.workspace(scope).await
-    }
-    async fn index_admin(
-        &self,
-        op: jj_lib::op_store::OperationId,
-        action: garnet_repo::index::IndexAction,
-    ) -> Result<garnet_repo::index::IndexStats> {
-        self.inner.index_admin(op, action).await
-    }
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        self.inner.loader(settings, heads)
-    }
-    fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
-        self.inner.import_store(settings)
-    }
-    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
-        self.inner.import_writer()
-    }
-    fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
-        self.inner.aliases()
-    }
-    async fn list(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.inner.list().await
-    }
-    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
-        self.inner.create_workspace(name).await
-    }
-    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo> {
-        self.inner.fork(name, source).await
-    }
-    async fn abandon(&self, id: WorkspaceId) -> Result<()> {
-        self.inner.abandon(id).await
-    }
-}
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::repository::ObjectStoreRepository;
-use async_trait::async_trait;
-use garnet_repo::{
-    CreateMode, Repository as _, Result, WorkspaceId, WorkspaceInfo, WorkspaceProvider as _,
-    session::{CommandRepository, Heads},
+use garnet_core::{
+    CreateMode, HeadLog as _, Jj, Repository, RepositoryExt as _, Result, RootHeads, WorkspaceId,
+    WorkspaceInfo, WorkspaceManager,
 };
+use jj_lib::op_store::OperationId;
 use jj_lib::{repo::RepoLoader, settings::UserSettings, store::Store};
-use std::{path::Path, sync::Arc};
 
-pub fn open(
-    url: &str,
-    state: &Path,
-    settings: &UserSettings,
-) -> Result<Arc<dyn CommandRepository>> {
-    Ok(Arc::new(Direct::open(url, state, settings)?))
+use crate::checkout_edit::{Edit, Updated};
+use crate::file_edit::{FileEdit, Saved};
+use crate::index::{IndexAction, IndexStats};
+use crate::repository::{ObjectStoreRepository, StoreRepository};
+
+/// A repository opened by an application. The two transports, an object store
+/// and a mount daemon, differ in everything here: who searches, who applies an
+/// edit, and who chooses the base of a new workspace.
+pub trait Session: Send + Sync + 'static {
+    type Repository: Repository
+        + garnet_core::JjOperationStore
+        + crate::native::NativeBackend
+        + WorkspaceManager<WorkspaceId = WorkspaceId>;
+
+    fn repository(&self) -> &Arc<Self::Repository>;
+    /// The workspace this session is attached to, if any.
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        self.repository().current_workspace()
+    }
+    /// jj's loader over the heads of `heads`.
+    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader>;
+    /// A jj object store that belongs to no workspace.
+    fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>>;
+    fn search(&self, scope: Heads) -> impl Future<Output = Result<BoundWorkspace>>;
+    fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: Edit,
+    ) -> impl Future<Output = Result<Updated>>;
+    fn edit_file(
+        &self,
+        workspace: WorkspaceId,
+        edit: FileEdit,
+    ) -> impl Future<Output = Result<Saved>>;
+    fn create_workspace(&self, name: String) -> impl Future<Output = Result<WorkspaceInfo>>;
+    fn fork(
+        &self,
+        name: String,
+        source: WorkspaceId,
+    ) -> impl Future<Output = Result<WorkspaceInfo>>;
+    fn index_admin(
+        &self,
+        op: OperationId,
+        action: IndexAction,
+    ) -> impl Future<Output = Result<IndexStats>>;
 }
-struct Direct {
-    repo: Arc<ObjectStoreRepository>,
+
+/// A session straight against an object store, with no mount.
+pub struct Direct {
+    pub repo: Arc<ObjectStoreRepository>,
+    /// `repo`'s stores, opened on the selected workspace if there is one.
+    selected: Arc<StoreRepository>,
     settings: UserSettings,
+    root: PathBuf,
 }
 impl Direct {
-    fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
-        garnet_repo::repo_loader(
-            settings,
-            self.repo.clone(),
-            Arc::new(crate::op_heads::RootHeads),
-            None,
-        )
-    }
-    fn open(url: &str, state: &Path, settings: &UserSettings) -> Result<Self> {
+    pub fn open(url: &str, state: &Path, settings: &UserSettings) -> Result<Self> {
+        let repo = Arc::new(ObjectStoreRepository::from_url(url, state)?);
         Ok(Self {
-            repo: Arc::new(ObjectStoreRepository::from_url(url, state)?),
+            selected: repo.repo.clone(),
+            repo,
             settings: settings.clone(),
+            root: PathBuf::new(),
         })
     }
+    /// The same store, with commands acting on workspace `id`.
+    pub fn select(&self, id: WorkspaceId) -> Self {
+        let workspaces = self.repo.repo.workspaces.clone().select(id);
+        Self {
+            repo: self.repo.clone(),
+            selected: Arc::new(self.repo.repo.with_workspaces(workspaces)),
+            settings: self.settings.clone(),
+            root: self.root.clone(),
+        }
+    }
+    /// The directory commands run in. Nothing is checked out there.
+    pub fn at(mut self, root: &Path) -> Self {
+        self.root = root.into();
+        self
+    }
+    pub fn store_url(&self) -> &str {
+        self.repo.live_url()
+    }
+    fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
+        let root = RootHeads(crate::S3OpStore::root_operation_id_value());
+        (self.repo.repo).loader(settings, Arc::new(root), None)
+    }
 }
-#[async_trait(?Send)]
-impl CommandRepository for Direct {
-    async fn edit_checkout(
-        &self,
-        workspace: WorkspaceId,
-        edit: garnet_repo::checkout_edit::Edit,
-    ) -> Result<garnet_repo::checkout_edit::Updated> {
-        garnet_repo::checkout_edit::apply(
-            &self.loader(&self.settings, workspace.into())?,
-            workspace,
-            edit,
-        )
-        .await
-    }
-    async fn edit_file(
-        &self,
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> Result<garnet_repo::file_edit::Saved> {
-        garnet_repo::file_edit::save(
-            &self.loader(&self.settings, workspace.into())?,
-            workspace,
-            edit,
-            Some(self.repo.as_ref()),
-        )
-        .await
-    }
-    async fn workspace(&self, scope: Heads) -> Result<Arc<dyn garnet_repo::Workspace>> {
-        let heads = self.repo.open_workspace(&scope.id()).await?;
-        let search = self.repo.search.bind(
-            scope,
-            heads.clone(),
-            self.repo.clone(),
-            self.import_store(&self.settings)?,
-        );
-        Ok(garnet_repo::bind_workspace(scope, heads, search))
+impl Session for Direct {
+    type Repository = StoreRepository;
+
+    fn repository(&self) -> &Arc<StoreRepository> {
+        &self.selected
     }
     fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        let handle = futures::executor::block_on(self.repo.open_workspace(&heads.id()))?;
-        garnet_repo::repo_loader(settings, self.repo.clone(), handle, None)
+        let handle = futures::executor::block_on(self.repo.repo.open_workspace(heads.id()))?;
+        (self.repo.repo).loader(settings, handle, None)
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
         Ok(self.root_loader(settings)?.store().clone())
     }
-    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
-        self.repo.clone()
+    async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
+        let heads = Arc::new(Jj(self.repo.repo.open_workspace(scope.id()).await?));
+        let search = self.repo.search.bind(
+            scope,
+            heads.clone(),
+            Arc::new(Jj(self.repo.repo.clone())),
+            self.import_store(&self.settings)?,
+        );
+        Ok(BoundWorkspace::new(scope, heads, search))
     }
-    fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
-        self.repo.commit_aliases()
+    async fn edit_checkout(&self, workspace: WorkspaceId, edit: Edit) -> Result<Updated> {
+        let loader = self.loader(&self.settings, workspace.into())?;
+        crate::checkout_edit::apply(&loader, workspace, edit).await
     }
-    async fn list(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.repo.list_workspaces().await
+    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit) -> Result<Saved> {
+        let loader = self.loader(&self.settings, workspace.into())?;
+        crate::file_edit::save(&loader, workspace, edit, Some(&self.repo.repo.backend)).await
+    }
+    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
+        let base = initial_operation(&self.root_loader(&self.settings)?, &name).await?;
+        self.repo
+            .create_workspace(&name, &[base.into()], CreateMode::New)
+            .await
     }
     async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo> {
-        let heads = self
-            .repo
-            .open_workspace(&source)
-            .await?
-            .get_op_heads()
-            .await?;
+        let heads = self.repo.repo.open_workspace(source).await?.heads().await?;
         if heads.len() != 1 {
             return Err("Cannot fork divergent workspace heads".into());
         }
@@ -164,20 +151,7 @@ impl CommandRepository for Direct {
             .create_workspace(&name, &heads, CreateMode::New)
             .await
     }
-    async fn abandon(&self, id: WorkspaceId) -> Result<()> {
-        self.repo.abandon_workspace(id).await
-    }
-    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
-        let base = initial_operation(&self.root_loader(&self.settings)?, &name).await?;
-        self.repo
-            .create_workspace(&name, &[base], CreateMode::New)
-            .await
-    }
-    async fn index_admin(
-        &self,
-        id: jj_lib::op_store::OperationId,
-        action: garnet_repo::index::IndexAction,
-    ) -> Result<garnet_repo::index::IndexStats> {
+    async fn index_admin(&self, id: OperationId, action: IndexAction) -> Result<IndexStats> {
         let loader = self.root_loader(&self.settings)?;
         let op = loader.load_operation(&id).await?;
         self.repo.index_admin(&op, loader.store(), action).await

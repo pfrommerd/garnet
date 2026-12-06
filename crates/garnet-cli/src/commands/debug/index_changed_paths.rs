@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 use crate::cli_util::CommandHelper;
 use crate::command_error::CommandError;
 use crate::command_error::user_error;
@@ -35,10 +34,9 @@ pub async fn cmd_debug_index_changed_paths(
     let repo = workspace_command.repo();
     let stats = command
         .workspace_loader()?
-        .repository()
         .index_admin(
             repo.op_id().clone(),
-            garnet_repo::index::IndexAction::ChangedPaths(args.limit),
+            garnet_store::index::IndexAction::ChangedPaths(args.limit),
         )
         .await
         .map_err(user_error)?;

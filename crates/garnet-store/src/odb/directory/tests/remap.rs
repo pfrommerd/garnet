@@ -2,7 +2,7 @@
 //! child directories and provenance owners by logical content and Git commit
 //! alias, respectively. Do not use the streaming writer to generate expectations.
 use super::*;
-use garnet_repo::history::Owner;
+type Owner = crate::history::Owner<[u8; 32]>;
 use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize, serde::Serialize)]

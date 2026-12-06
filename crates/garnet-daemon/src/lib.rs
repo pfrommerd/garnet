@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use garnet_api::wire::DaemonInfo;
-use garnet_repo::{CreateMode, WorkspaceProvider};
+use garnet_core::{CreateMode, WorkspaceCreator as _, WorkspaceFilter, WorkspaceManagerExt as _};
 use garnet_store::local;
 use garnet_store::workspaces::SecondaryWorkspaceStores;
 use jj_lib::settings::UserSettings;
@@ -68,7 +68,7 @@ pub struct DaemonConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("Cannot open workspace")]
-    Open(#[source] garnet_repo::Error),
+    Open(#[source] garnet_core::Error),
     #[error("Cannot access {path}")]
     Io {
         path: PathBuf,
@@ -162,7 +162,9 @@ impl RunningDaemon {
         let settings = &settings::daemon_settings(settings)?;
         let workspace_id = match &config.workspace_id {
             Some(id) => {
-                let (prefix, name) = id.strip_prefix("local/").map_or(("", id.as_str()), |name| ("local.", name));
+                let (prefix, name) = id
+                    .strip_prefix("local/")
+                    .map_or(("", id.as_str()), |name| ("local.", name));
                 local::validate_workspace_name(name)?;
                 // Preserve the old local.NAME state directory for existing mounts.
                 format!("{prefix}{}", name.replace('/', "%2F"))
@@ -193,19 +195,14 @@ impl RunningDaemon {
                 if let Ok(id) = selector.parse() {
                     return workspaces.require_workspace(id).await;
                 }
-                let entries = workspaces.list_workspaces().await?;
-                if let Some(id) = garnet_repo::match_workspace(&entries, selector)? {
+                let entries = workspaces.workspaces(WorkspaceFilter::All).await?;
+                if let Some(id) = garnet_core::WorkspaceInfo::resolve(&entries, selector)? {
                     return workspaces.require_workspace(id).await;
                 }
-                let loader = garnet_repo::repo_loader(
-                    settings,
-                    workspaces.repository.clone(),
-                    Arc::new(garnet_store::op_heads::RootHeads),
-                    None,
-                )?;
+                let loader = workspaces.root_loader(settings)?;
                 let base = garnet_store::session::initial_operation(&loader, selector).await?;
                 workspaces
-                    .create_workspace(selector, &[base], CreateMode::OpenOrCreate)
+                    .create_workspace(selector, &[base.into()], CreateMode::OpenOrCreate)
                     .await
             }
             .await
@@ -227,7 +224,7 @@ impl RunningDaemon {
         let info = prepared.info.clone();
         let filesystem = Arc::new(garnet_fuse::Filesystem::new(
             prepared.commit.tree(),
-            prepared.workspaces.repository.clone(),
+            prepared.workspaces.repo.clone(),
             root.join("scratch"),
             prepared.info.detached,
         ));
@@ -384,7 +381,7 @@ impl Drop for RunningDaemon {
 /// tried again; what was written stays in the scratch files meanwhile.
 async fn snapshot_when_idle(
     mount: Arc<MountState>,
-    filesystem: Arc<garnet_fuse::Filesystem>,
+    filesystem: Arc<crate::attachment::Filesystem>,
     idle: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {

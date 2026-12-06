@@ -13,7 +13,7 @@ sha2.workspace = true
 url.workspace = true
 futures.workspace = true
 garnet-store.workspace = true
-garnet-repo.workspace = true
+garnet-core.workspace = true
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256"] }
 jj-lib.workspace = true
 pollster.workspace = true

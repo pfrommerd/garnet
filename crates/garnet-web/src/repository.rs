@@ -6,7 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
-use garnet_repo::WorkspaceId;
+use garnet_core::data_index::DataIndexStore as _;
+use garnet_core::{Backend, JjBackend, JjId as _, RepositoryExt as _, WorkspaceId};
+use garnet_search::{
+    CommitHit, CommitQuery, FileHit, FileQuery, Results, SearchChangeId, SearchCommitId,
+};
 use jj_lib::backend::{
     BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
 };
@@ -34,9 +38,169 @@ use url::form_urlencoded;
 
 pub(crate) type Result<T> = topcoat::Result<T>;
 
+use futures::future::BoxFuture;
+use garnet_agents::{Attribution, Roster};
+use garnet_core::graph_index::{GraphIndex as _, Origin};
+use garnet_core::{WorkspaceFilter, WorkspaceInfo, WorkspaceManagerExt as _};
+use garnet_store::checkout_edit::{Edit, Updated};
+use garnet_store::file_edit::{FileEdit, Saved};
+use garnet_store::session::{Heads, Session};
+use jj_lib::backend::BackendResult;
+use jj_lib::settings::UserSettings;
+
+type Origins = std::collections::HashMap<String, CommitId>;
+async fn names(
+    changes: impl futures::Stream<
+        Item = BackendResult<(jj_lib::repo_path::RepoPathComponentBuf, CommitId)>,
+    >,
+) -> BackendResult<Origins> {
+    changes
+        .map_ok(|(name, id)| (name.as_internal_str().to_owned(), id))
+        .try_collect()
+        .await
+}
+
+/// The session behind the browser with its type erased. Pages are plain
+/// functions registered with the router, so they cannot carry a type parameter.
+#[async_trait::async_trait(?Send)]
+pub(crate) trait Host: Send + Sync {
+    /// The workspace the repository was opened on, shown when a page names none.
+    fn current_workspace(&self) -> Option<WorkspaceId>;
+    fn loader(&self, settings: &UserSettings, heads: Heads) -> garnet_core::Result<RepoLoader>;
+    fn import_store(&self, settings: &UserSettings) -> garnet_core::Result<Arc<Store>>;
+    fn attribute<'a>(
+        &'a self,
+        roster: &'a Roster,
+        commit: &'a Commit,
+    ) -> BoxFuture<'a, garnet_core::Result<Attribution>>;
+    async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>>;
+    async fn create_workspace(&self, name: String) -> garnet_core::Result<WorkspaceInfo>;
+    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo>;
+    async fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: Edit,
+    ) -> garnet_core::Result<Updated>;
+    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit)
+    -> garnet_core::Result<Saved>;
+    fn search_files(&self, workspace: WorkspaceId, q: FileQuery) -> Results<'_, FileHit>;
+    fn search_commits(&self, workspace: WorkspaceId, q: CommitQuery) -> Results<'_, CommitHit>;
+    /// Where each entry of `dir` last changed, as of `commit`.
+    async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins>;
+}
+
+#[async_trait::async_trait(?Send)]
+impl<S: Session> Host for S {
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        Session::current_workspace(self)
+    }
+    fn loader(&self, settings: &UserSettings, heads: Heads) -> garnet_core::Result<RepoLoader> {
+        Session::loader(self, settings, heads)
+    }
+    fn import_store(&self, settings: &UserSettings) -> garnet_core::Result<Arc<Store>> {
+        Session::import_store(self, settings)
+    }
+    fn attribute<'a>(
+        &'a self,
+        roster: &'a Roster,
+        commit: &'a Commit,
+    ) -> BoxFuture<'a, garnet_core::Result<Attribution>> {
+        Box::pin(roster.attribute(commit, Some(self.repository().as_ref())))
+    }
+    async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>> {
+        self.repository().workspaces(filter).await
+    }
+    async fn create_workspace(&self, name: String) -> garnet_core::Result<WorkspaceInfo> {
+        Session::create_workspace(self, name).await
+    }
+    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo> {
+        Session::fork(self, name, source).await
+    }
+    async fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: Edit,
+    ) -> garnet_core::Result<Updated> {
+        Session::edit_checkout(self, workspace, edit).await
+    }
+    async fn edit_file(
+        &self,
+        workspace: WorkspaceId,
+        edit: FileEdit,
+    ) -> garnet_core::Result<Saved> {
+        Session::edit_file(self, workspace, edit).await
+    }
+    fn search_files(&self, workspace: WorkspaceId, q: FileQuery) -> Results<'_, FileHit> {
+        let query = q.map_commit(search_commit::<S::Repository>);
+        self.repository()
+            .search_files(workspace, query)
+            .and_then(|event| async move {
+                event.try_map(
+                    |hit| {
+                        Ok(FileHit {
+                            commit: SearchCommitId::try_from(hit.commit.as_jj())?,
+                            path: hit.path,
+                            line: hit.line,
+                            snippet: hit.snippet,
+                        })
+                    },
+                    |root| SearchCommitId::try_from(root.as_jj()),
+                )
+            })
+            .boxed()
+    }
+    fn search_commits(&self, workspace: WorkspaceId, q: CommitQuery) -> Results<'_, CommitHit> {
+        let query = match q.try_map_ids(|id| Ok(search_commit::<S::Repository>(id))) {
+            Ok(query) => query,
+            Err(e) => return futures::stream::iter([Err(e)]).boxed(),
+        };
+        self.repository()
+            .search_commits(workspace, query)
+            .and_then(|event| async move {
+                event.try_map(
+                    |hit| {
+                        Ok(CommitHit {
+                            commit: SearchCommitId::try_from(hit.commit.as_jj())?,
+                            change: SearchChangeId::try_from(hit.change.as_jj())?,
+                            description: hit.description,
+                            author: hit.author,
+                            timestamp_ms: hit.timestamp_ms,
+                        })
+                    },
+                    |root| SearchCommitId::try_from(root.as_jj()),
+                )
+            })
+            .boxed()
+    }
+    async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins> {
+        let at = garnet_core::JjId::from_jj(commit.id().clone());
+        let index = self.repository().root_index().await?;
+        let changes = (index.last_changes_in(&at, dir, Origin::Path, None))
+            .map_ok(|(name, id)| (name, garnet_core::JjId::into_jj(id)));
+        Ok(names(changes).await?)
+    }
+}
+
+fn search_commit<B: JjBackend>(id: SearchCommitId) -> <B as Backend>::CommitId {
+    garnet_core::JjId::from_jj(id.into_jj())
+}
+
+pub(crate) struct RepositorySearch {
+    host: Arc<dyn Host>,
+    workspace: WorkspaceId,
+}
+impl garnet_search::Search for RepositorySearch {
+    fn search_files(&self, q: FileQuery) -> Results<'_, FileHit> {
+        self.host.search_files(self.workspace, q)
+    }
+    fn search_commits(&self, q: CommitQuery) -> Results<'_, CommitHit> {
+        self.host.search_commits(self.workspace, q)
+    }
+}
+
 pub(crate) enum Sources {
     Catalog {
-        repository: Arc<dyn garnet_repo::session::CommandRepository>,
+        repository: Arc<dyn Host>,
         settings: jj_lib::settings::UserSettings,
     },
     #[cfg(test)]
@@ -52,7 +216,9 @@ pub(crate) struct Selection {
     pub choices: Vec<(String, String)>,
 }
 pub(crate) async fn read_commit(store: &Arc<Store>, hex: &str) -> Result<Commit> {
-    let id = CommitId::try_from_hex(hex).filter(|id| id.as_bytes().len() == store.commit_id_length()).ok_or_else(not_found)?;
+    let id = CommitId::try_from_hex(hex)
+        .filter(|id| id.as_bytes().len() == store.commit_id_length())
+        .ok_or_else(not_found)?;
     store.get_commit_async(&id).await.map_err(|err| match err {
         BackendError::ObjectNotFound { .. } => not_found().into(),
         _ => read_error(err),
@@ -60,18 +226,30 @@ pub(crate) async fn read_commit(store: &Arc<Store>, hex: &str) -> Result<Commit>
 }
 
 impl Sources {
-    pub fn attribution_records(&self) -> Option<Arc<dyn garnet_repo::records::NativeObjects>> {
+    pub async fn attribute(
+        &self,
+        roster: &garnet_agents::Roster,
+        commit: &Commit,
+    ) -> Result<garnet_agents::Attribution> {
         match self {
-            Self::Catalog { repository, .. } => Some(repository.aliases()),
-            #[cfg(test)] Self::Single(..) => None,
+            Self::Catalog { repository, .. } => repository.attribute(roster, commit).await,
+            #[cfg(test)]
+            Self::Single(..) => (roster.attribute(commit, None::<&garnet_store::S3Backend>)).await,
         }
+        .map_err(|e| read_error(std::io::Error::other(e)))
     }
 
     pub async fn detached_commit(&self, id: &str) -> Result<Commit> {
         let store = match self {
-            Self::Catalog { repository, settings } => repository.import_store(settings)
+            Self::Catalog {
+                repository,
+                settings,
+                ..
+            } => repository
+                .import_store(settings)
                 .map_err(|e| read_error(std::io::Error::other(e)))?,
-            #[cfg(test)] Self::Single(loader, _) => loader.store().clone(),
+            #[cfg(test)]
+            Self::Single(loader, _) => loader.store().clone(),
         };
         read_commit(&store, id).await
     }
@@ -82,11 +260,19 @@ impl Sources {
             Self::Catalog { repository, .. } => {
                 let repository = repository.clone();
                 local_query(move || async move {
-                    Ok(repository.list().await.map_err(|e| read_error(std::io::Error::other(e)))?
-                        .into_iter().filter(|e| e.reachable).map(|e| (workspace_key(e.id), e.name)).collect())
-                }).await?
+                    Ok(repository
+                        .list(garnet_core::WorkspaceFilter::All)
+                        .await
+                        .map_err(|e| read_error(std::io::Error::other(e)))?
+                        .into_iter()
+                        .filter(|e| e.reachable)
+                        .map(|e| (workspace_key(e.id), e.name))
+                        .collect())
+                })
+                .await?
             }
-            #[cfg(test)] Self::Single(_, ws) => vec![(ws.to_string(), "Test".into())],
+            #[cfg(test)]
+            Self::Single(_, ws) => vec![(ws.to_string(), "Test".into())],
         };
         Ok((commit, choices))
     }
@@ -113,20 +299,31 @@ impl Sources {
         }
     }
 
-    pub async fn edit_checkout(&self, workspace: WorkspaceId, edit: garnet_repo::checkout_edit::Edit) -> Result<garnet_repo::checkout_edit::Updated> {
+    pub async fn edit_checkout(
+        &self,
+        workspace: WorkspaceId,
+        edit: garnet_store::checkout_edit::Edit,
+    ) -> Result<garnet_store::checkout_edit::Updated> {
         match self {
             Self::Catalog { repository, .. } => {
                 let repository = repository.clone();
-                local_query(move || async move { repository.edit_checkout(workspace, edit).await.map_err(|e| bad_request(e.to_string()).into()) }).await
+                local_query(move || async move {
+                    repository
+                        .edit_checkout(workspace, edit)
+                        .await
+                        .map_err(|e| bad_request(e.to_string()).into())
+                })
+                .await
             }
-            #[cfg(test)] Self::Single(..) => Err(not_found().into()),
+            #[cfg(test)]
+            Self::Single(..) => Err(not_found().into()),
         }
     }
     pub async fn edit_file(
         &self,
-        workspace: garnet_repo::WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> Result<garnet_repo::file_edit::Saved> {
+        workspace: garnet_core::WorkspaceId,
+        edit: garnet_store::file_edit::FileEdit,
+    ) -> Result<garnet_store::file_edit::Saved> {
         match self {
             Self::Catalog { repository, .. } => {
                 let repository = repository.clone();
@@ -141,23 +338,27 @@ impl Sources {
             #[cfg(test)]
             Self::Single(loader, _) => {
                 let loader = loader.clone();
-                local_query(move || async move { garnet_repo::file_edit::save(&loader, workspace, edit, None).await.map_err(|e| bad_request(e.to_string()).into()) }).await
-            }
-        }
-    }
-    pub async fn workspace(&self, key: &str) -> Result<Arc<dyn garnet_repo::Workspace>> {
-        let scope = workspace_id(key)?.into();
-        match self {
-            Self::Catalog { repository, .. } => {
-                let repository = repository.clone();
                 local_query(move || async move {
-                    repository
-                        .workspace(scope)
-                        .await
-                        .map_err(|e| read_error(std::io::Error::other(e)))
+                    garnet_store::file_edit::save(
+                        &loader,
+                        workspace,
+                        edit,
+                        None::<&garnet_store::S3Backend>,
+                    )
+                    .await
+                    .map_err(|e| bad_request(e.to_string()).into())
                 })
                 .await
             }
+        }
+    }
+    pub fn workspace_search(&self, key: &str) -> Result<RepositorySearch> {
+        let workspace = workspace_id(key)?;
+        match self {
+            Self::Catalog { repository, .. } => Ok(RepositorySearch {
+                host: repository.clone(),
+                workspace,
+            }),
             #[cfg(test)]
             Self::Single(..) => Err(not_found().into()),
         }
@@ -171,8 +372,15 @@ impl Sources {
     pub async fn browse(&self, key: Option<String>) -> Result<BrowserSelection> {
         match self {
             #[cfg(test)]
-            Self::Single(_, workspace) if key.as_ref().is_some_and(|key| key != &workspace.to_string()) => Err(not_found().into()),
-            #[cfg(test)] Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
+            Self::Single(_, workspace)
+                if key
+                    .as_ref()
+                    .is_some_and(|key| key != &workspace.to_string()) =>
+            {
+                Err(not_found().into())
+            }
+            #[cfg(test)]
+            Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
                 source: Repository {
                     loader: loader.clone(),
                     workspace: *workspace,
@@ -186,10 +394,10 @@ impl Sources {
             } => {
                 let repo = repository.clone();
                 let settings = settings.clone();
-                let selected = repo.current_workspace();
+                let selected = repository.current_workspace();
                 local_query(move || async move {
                     let entries = repo
-                        .list()
+                        .list(garnet_core::WorkspaceFilter::All)
                         .await
                         .map_err(|e| read_error(std::io::Error::other(e)))?;
                     let choices = entries
@@ -357,11 +565,20 @@ impl Repository {
         // Local and remote bookmarks often share a target. Read each target once.
         let changes: std::collections::BTreeMap<_, _> = futures::stream::iter(known)
             .map(|id| async move {
-                let commit = repo.store().get_commit_async(&id).await.map_err(read_error)?;
+                let commit = repo
+                    .store()
+                    .get_commit_async(&id)
+                    .await
+                    .map_err(read_error)?;
                 Ok::<_, topcoat::Error>((id, commit.change_id().reverse_hex()))
-            }).buffer_unordered(8).try_collect().await?;
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
         for rev in &mut revisions {
-            if rev.key != "@" { rev.change = changes.get(&rev.id).cloned(); }
+            if rev.key != "@" {
+                rev.change = changes.get(&rev.id).cloned();
+            }
         }
         revisions.sort_by_key(|rev| rev.priority);
         Ok(revisions)
@@ -416,7 +633,6 @@ pub(crate) struct Entry {
     pub name: String,
     pub kind: &'static str,
     pub directory: bool,
-    value: MergedTreeValue,
 }
 
 /// Read the same path origins used by CLI queries and mount timestamps.
@@ -426,16 +642,33 @@ pub(crate) async fn last_changes(
     path: &RepoPath,
     entries: &[Entry],
 ) -> Result<Vec<Commit>> {
-    let rows: Vec<_> = entries.iter().map(|e| (e.name.as_str(), &e.value)).collect();
-    let objects = match sources {
-        Sources::Catalog { repository, .. } => Some(repository.aliases()),
+    use garnet_store::history;
+    let changes = match sources {
+        Sources::Catalog { repository, .. } => {
+            let repository = repository.clone();
+            let (commit, path) = (commit.clone(), path.to_owned());
+            local_query(move || async move {
+                (repository.last_changes(&commit, &path).await)
+                    .map_err(|e| read_error(std::io::Error::other(e)))
+            })
+            .await?
+        }
         #[cfg(test)]
-        Sources::Single(..) => None,
+        // A stock jj repository records no origins; they are found by walking.
+        Sources::Single(..) => (history::walked_changes_in(commit, path, Origin::Path).await)
+            .map_err(read_error)?
+            .into_iter()
+            .map(|(name, id)| (name.as_internal_str().to_owned(), id))
+            .collect(),
     };
-    garnet_repo::history::last_changes(
-        objects.as_deref().map(|o| o as &dyn garnet_repo::records::NativeObjects),
-        commit, path, &rows, garnet_repo::history::Origin::Path,
-    ).await.map_err(read_error)
+    let commits = history::load_commits(commit.store(), changes.values().cloned())
+        .await
+        .map_err(read_error)?;
+    entries
+        .iter()
+        .map(|entry| Some(commits[changes.get(&entry.name)?].clone()))
+        .collect::<Option<_>>()
+        .ok_or_else(|| read_error(std::io::Error::other("entry without a recorded origin")))
 }
 
 pub(crate) enum Content {
@@ -476,7 +709,6 @@ pub(crate) async fn directory(commit: &Commit, path: &RepoPath) -> Result<Option
                     name: name.as_internal_str().to_owned(),
                     kind,
                     directory,
-                    value: value.map(|term| term.cloned()),
                 })
             })
             .collect::<Vec<_>>();
@@ -572,10 +804,14 @@ pub(crate) async fn change_versions(
             .iter()
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let mut entries = jj_lib::evolution::walk_predecessors(&repo, &starts).boxed_local();
+        let mut entries = garnet_store::index::evolution(&repo, &starts);
         let mut seen = BTreeSet::new();
         let mut versions = Vec::new();
-        while let Some(entry) = entries.try_next().await.map_err(read_error)? {
+        while let Some(entry) = entries
+            .try_next()
+            .await
+            .map_err(|e| read_error(std::io::Error::other(e)))?
+        {
             let commit = entry.commit;
             if commit.change_id() == &change && seen.insert(commit.id().clone()) {
                 let current = visible.contains(commit.id());
@@ -600,10 +836,18 @@ pub(crate) async fn object_history(start: &Commit, offset: usize) -> Result<Vec<
     let mut skipped = 0;
     while let Some((_, commit)) = pending.pop_last() {
         for parent in commit.parents().await.map_err(read_error)? {
-            if seen.insert(parent.id().clone()) { pending.insert(key(&parent), parent); }
+            if seen.insert(parent.id().clone()) {
+                pending.insert(key(&parent), parent);
+            }
         }
-        if skipped < offset { skipped += 1; } else { result.push(commit); }
-        if result.len() > HISTORY_LENGTH { break; }
+        if skipped < offset {
+            skipped += 1;
+        } else {
+            result.push(commit);
+        }
+        if result.len() > HISTORY_LENGTH {
+            break;
+        }
     }
     Ok(result)
 }
@@ -626,8 +870,13 @@ pub(crate) async fn history(
             return Err(not_found().into());
         }
         let start = ResolvedRevsetExpression::commit(from);
-        let roots = if include_working_copy { start } else { start.parents() };
-        let revset = roots.ancestors()
+        let roots = if include_working_copy {
+            start
+        } else {
+            start.parents()
+        };
+        let revset = roots
+            .ancestors()
             .evaluate(repo_for_query.as_ref())
             .map_err(read_error)?;
         revset
@@ -709,8 +958,13 @@ pub(crate) async fn changes(
             if Instant::now() > stats_budget {
                 partial = true;
             } else {
-                match line_changes(commit.store(), &entry.path, &values.before, &values.after).await? {
-                    Some((plus, minus)) => { added += plus; removed += minus; }
+                match line_changes(commit.store(), &entry.path, &values.before, &values.after)
+                    .await?
+                {
+                    Some((plus, minus)) => {
+                        added += plus;
+                        removed += minus;
+                    }
                     None => partial = true,
                 }
             }
@@ -720,10 +974,14 @@ pub(crate) async fn changes(
                 continue;
             }
             let patch = if is_selected || (rows < ROW_LIMIT && Instant::now() < patch_budget) {
-                let patch = unified_diff(commit.store(), &entry.path, &values.before, &values.after).await?;
+                let patch =
+                    unified_diff(commit.store(), &entry.path, &values.before, &values.after)
+                        .await?;
                 rows += patch.as_ref().map_or(0, |patch| patch.rows.len());
                 Some(patch)
-            } else { None };
+            } else {
+                None
+            };
             let status = if !values.before.is_resolved() || !values.after.is_resolved() {
                 "Conflict"
             } else if values.before.is_absent() {
@@ -733,13 +991,24 @@ pub(crate) async fn changes(
             } else {
                 "Modified"
             };
-            files.push(Change { path: entry.path, status, patch });
+            files.push(Change {
+                path: entry.path,
+                status,
+                patch,
+            });
         }
     }
     if selected.is_some() && !found {
         return Err(not_found().into());
     }
-    Ok(Changes { files, truncated, total, added, removed, partial })
+    Ok(Changes {
+        files,
+        truncated,
+        total,
+        added,
+        removed,
+        partial,
+    })
 }
 
 const STATS_LIMIT: u64 = 1024 * 1024;

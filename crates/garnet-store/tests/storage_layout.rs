@@ -12,8 +12,9 @@ use object_store::path::Path;
 
 #[test]
 fn native_id_vectors() {
-    use garnet_repo::native::{Metadata, Revision};
-    use garnet_repo::records::{DirectoryHasher, DirectoryIndex};
+    use garnet_store::native::DirectoryHasher;
+    use garnet_store::native::DirectoryIndex;
+    use garnet_store::native::Revision;
     for (id, expected) in [
         (
             Odb::blob_id(b""),
@@ -28,7 +29,7 @@ fn native_id_vectors() {
             "9b568a0db11ae83498ed55249d1a043beb0a86668fca262ee0d8d14ebddff676",
         ),
         (
-            Metadata::id(b"abc").0,
+            garnet_store::native::metadata_id(b"abc").0,
             "81157e06aa732a53965c44a92057aec2ea3fdf718ddf370e695c50908c207908",
         ),
         (
@@ -42,10 +43,11 @@ fn native_id_vectors() {
 
 #[tokio::test]
 async fn provider_aliases_are_shared_immutable_and_namespaced() {
-    use garnet_store::{S3Backend, aliases::CommitAliases};
+    use garnet_core::AliasStore as _;
+    use garnet_store::S3Aliases;
     let remote = Remote::with_store("memory://aliases", Arc::new(InMemory::new()), "repo");
-    let a = S3Backend::new(remote.clone());
-    let b = S3Backend::new(remote);
+    let a = S3Aliases::new(remote.clone());
+    let b = S3Aliases::new(remote);
     let id = [1; 32];
     let other = [2; 32];
     a.register("xyz", "v1", "abc", &id).await.unwrap();
@@ -82,7 +84,7 @@ async fn cold_reader_discovers_packs_and_packs_respect_target() {
         let data = vec![i; 400_000];
         (
             Kind::Meta,
-            garnet_repo::native::Metadata::id(&data).0,
+            garnet_store::native::metadata_id(&data).0,
             data.len() as u64,
             data,
         )

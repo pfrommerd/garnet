@@ -1,5 +1,5 @@
 //! One URL query for both search fields and every filter shortcut.
-use garnet_repo::search::{CommitQuery, FileQuery};
+use garnet_search::{CommitQuery, FileQuery};
 #[derive(Default, Clone, Debug)]
 pub struct Query {
     pub filters: Vec<(String, String)>,
@@ -125,12 +125,18 @@ impl Query {
         }
         q
     }
-    pub fn commits(&self, mut q: CommitQuery) -> CommitQuery {
+    pub fn commits(&self, mut q: CommitQuery) -> garnet_core::Result<CommitQuery> {
         q.author = self.get("author").into();
-        q.commit_prefix = self.get("id").into();
-        q.change_prefix = self.get("change").into();
+        q.commit_prefix = Some(self.get("id"))
+            .filter(|s| !s.is_empty())
+            .map(str::parse)
+            .transpose()?;
+        q.change_prefix = Some(self.get("change"))
+            .filter(|s| !s.is_empty())
+            .map(str::parse)
+            .transpose()?;
         q.description = unquote(&self.text).into();
-        q
+        Ok(q)
     }
 }
 fn token_len(s: &str) -> usize {
@@ -157,7 +163,9 @@ mod tests {
         assert_eq!(canonical.text, "bug");
         assert_eq!(canonical.render(), ":status: open :author: closed bug");
         for gap in ["", " ", "  "] {
-            let q = Query::parse(&format!("bug status:{gap}open author:{gap}\"Ada Lovelace\" tag:{gap}\"needs review\""));
+            let q = Query::parse(&format!(
+                "bug status:{gap}open author:{gap}\"Ada Lovelace\" tag:{gap}\"needs review\""
+            ));
             assert_eq!(q.text, "bug");
             assert_eq!(q.get("status"), "open");
             assert_eq!(q.get("author"), "Ada Lovelace");

@@ -1,6 +1,6 @@
 use super::Kind;
 use futures::{AsyncReadExt as _, StreamExt as _};
-use garnet_repo::Result;
+use garnet_core::Result;
 use jj_lib::{
     backend::{CommitId, FileId, TreeValue},
     commit::Commit,

@@ -404,12 +404,12 @@ impl Odb {
             return self.map_tree(id).await;
         }
         if expected == Kind::History {
-            use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
+            use crate::native::{DirectoryIndex, DirectoryQuery};
             if !self.remote.exists(&expected.key(id)).await? {
                 return Ok(None);
             }
             let mut bytes = vec![0; 8];
-            let mut hash = garnet_repo::records::DirectoryHasher::new(DirectoryIndex::History);
+            let mut hash = crate::native::DirectoryHasher::new(DirectoryIndex::History);
             let mut start = 0u64;
             loop {
                 let rows = self
@@ -472,7 +472,7 @@ impl Odb {
         if *id == TreeRecord::empty().id() {
             return Ok(Some(TreeRecord::empty()));
         }
-        use garnet_repo::records::{DirectoryIndex, DirectoryQuery};
+        use crate::native::{DirectoryIndex, DirectoryQuery};
         if !self.remote.exists(&Kind::Tree.key(id)).await? {
             return Ok(None);
         }
@@ -690,7 +690,7 @@ impl Odb {
         tree: &jj_lib::backend::Tree,
         base: Option<Oid>,
     ) -> OdbResult<Oid> {
-        fn row(e: jj_lib::backend::TreeEntry<'_>) -> OdbResult<garnet_repo::records::DirectoryRow> {
+        fn row(e: jj_lib::backend::TreeEntry<'_>) -> OdbResult<crate::native::DirectoryRow> {
             let (e, size) = StoredTree::jj_entry(e)?;
             Ok(crate::content_archive::TreeEntry {
                 mode: e.mode,
@@ -701,7 +701,7 @@ impl Odb {
             .into_row())
         }
         self.write_directory_stream(
-            garnet_repo::records::DirectoryIndex::Content,
+            crate::native::DirectoryIndex::Content,
             futures::stream::iter(tree.entries().map(row)),
             base,
         )
@@ -721,7 +721,7 @@ impl Odb {
         }
         let rows = record.into_rows()?;
         self.write_directory_stream(
-            garnet_repo::records::DirectoryIndex::Content,
+            crate::native::DirectoryIndex::Content,
             futures::stream::iter(rows.map(Ok)),
             base,
         )
@@ -767,7 +767,7 @@ impl Odb {
             .read_kind(&id.0, Kind::Meta)
             .await?
             .ok_or_else(|| corrupt(&id.0, "missing metadata"))?;
-        let m = Arc::new(crate::native::Metadata::decode(id, &bytes)?);
+        let m = Arc::new(crate::native::decode_metadata(id, &bytes)?);
         self.meta
             .lock()
             .unwrap()
@@ -788,7 +788,7 @@ impl Odb {
     }
     pub async fn write_native(&self, commit: &crate::native::Revision) -> OdbResult<Oid> {
         if commit.signature.as_ref().is_none_or(Vec::is_empty) {
-            return Err(std::io::Error::other("new commits require signed history roots").into());
+            return Err(std::io::Error::other("new commits require a native signature").into());
         }
         let data = commit.encode()?;
         let id = crate::native::Revision::id(&data);
@@ -816,9 +816,9 @@ impl PreparedMetadata {
         }
     }
     pub fn new(metadata: crate::native::Metadata) -> std::io::Result<Self> {
-        let bytes = metadata.encode()?;
+        let bytes = crate::native::encode_metadata(&metadata)?;
         Ok(Self {
-            id: crate::native::Metadata::id(&bytes),
+            id: crate::native::metadata_id(&bytes),
             new_object: Some((metadata, bytes)),
         })
     }

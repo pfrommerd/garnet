@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use garnet_repo::{CreateMode, HeadEvent, WorkspaceId, WorkspaceProvider as _, WorkspaceRouter};
+use garnet_core::{
+    CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceCreator as _, WorkspaceFilter,
+    WorkspaceId, WorkspaceManager as _, WorkspaceManagerExt as _,
+};
 use garnet_store::S3OpStore;
 use garnet_store::mmap_store::MmapStore;
 use garnet_store::repository::ObjectStoreRepository;
@@ -106,9 +109,12 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         objects.get(&key).await.unwrap().bytes().await.unwrap(),
         bytes
     );
-    assert_eq!(repo.list_workspaces().await.unwrap(), [info]);
+    assert_eq!(
+        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
+        [info]
+    );
     assert!(objects.get(&"workspaces/demo/info".into()).await.is_err());
-    repo.abandon_workspace(id).await.unwrap();
+    repo.repo.abandon_workspace(id).await.unwrap();
     assert!(objects.get(&index).await.is_err());
     let recreated = repo
         .create_workspace(
@@ -144,18 +150,19 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         .await
         .unwrap();
     assert_eq!(
-        repo.list_workspaces().await.unwrap(),
+        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
         [fork.clone(), live.clone()]
     );
     let unknown = [0; 16].into();
-    assert!(repo.open_workspace(&unknown).await.is_err());
-    assert!(repo.workspace_info(unknown).await.unwrap().is_none());
-    let live = repo.clone().open_workspace(&live.id).await.unwrap();
-    let fork = repo.clone().open_workspace(&fork.id).await.unwrap();
+    assert!(repo.repo.open_workspace(unknown).await.is_err());
+    assert!(repo.repo.workspace_info(unknown).await.unwrap().is_none());
+    let live_id = live.id;
+    let live = repo.repo.open_workspace(live.id).await.unwrap();
+    let fork = repo.repo.open_workspace(fork.id).await.unwrap();
     let mut watch_a = live.subscribe().await.unwrap().unwrap();
     let mut watch_b = repo
-        .clone()
-        .open_workspace(live.id())
+        .repo
+        .open_workspace(live_id)
         .await
         .unwrap()
         .subscribe()
@@ -163,8 +170,8 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         .unwrap()
         .unwrap();
     let root = S3OpStore::root_operation_id_value();
-    let new_head = OperationId::new(vec![0x11; 64]);
-    fork.update_op_heads(std::slice::from_ref(&root), &new_head)
+    let new_head = garnet_store::ids::OperationId(OperationId::new(vec![0x11; 64]));
+    fork.update_heads(std::slice::from_ref(&root), &new_head)
         .await
         .unwrap();
     assert!(
@@ -172,7 +179,7 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
             .await
             .is_err()
     );
-    live.update_op_heads(&[root], &new_head).await.unwrap();
+    live.update_heads(&[root], &new_head).await.unwrap();
     for watcher in [&mut watch_a, &mut watch_b] {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), watcher.next())
@@ -182,10 +189,11 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         );
     }
     assert_eq!(
-        repo.open_workspace(live.id())
+        repo.repo
+            .open_workspace(live_id)
             .await
             .unwrap()
-            .get_op_heads()
+            .heads()
             .await
             .unwrap(),
         [new_head]
@@ -202,8 +210,8 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
     let backing = url::Url::from_directory_path(secondary.path()).unwrap();
     let router = || {
         let stores = SecondaryWorkspaceStores::new(Some(backing.as_str())).unwrap();
-        WorkspaceRouter::new(
-            repo.clone(),
+        RoutedWorkspaces::new(
+            repo.repo.workspaces.clone(),
             stores.for_repository(&url, tmp.path()).unwrap(),
         )
     };
@@ -218,12 +226,15 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
         .await
         .unwrap();
     assert_ne!(local.id, shared.id);
-    assert_eq!(repo.list_workspaces().await.unwrap(), [shared.clone()]);
+    assert_eq!(
+        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
+        [shared.clone()]
+    );
     drop(first);
     let reopened = router();
     assert_eq!(reopened.require_workspace(local.id).await.unwrap(), local);
-    let heads = reopened.open_workspace(&local.id).await.unwrap();
-    assert_eq!(heads.get_op_heads().await.unwrap(), [base]);
+    let heads = reopened.open_workspace(local.id).await.unwrap();
+    assert_eq!(heads.heads().await.unwrap(), [base]);
     let scope = std::fs::read_dir(secondary.path().join("repositories"))
         .unwrap()
         .next()
@@ -238,5 +249,8 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
     dirs.sort();
     assert_eq!(dirs, ["workspaces"]);
     reopened.abandon_workspace(local.id).await.unwrap();
-    assert_eq!(reopened.list_workspaces().await.unwrap(), [shared]);
+    assert_eq!(
+        reopened.workspaces(WorkspaceFilter::All).await.unwrap(),
+        [shared]
+    );
 }

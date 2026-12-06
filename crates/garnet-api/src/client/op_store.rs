@@ -3,15 +3,11 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use async_trait::async_trait;
+use garnet_store::ids::{Operation, OperationId, ViewId};
 use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::PrefixResolution;
-use jj_lib::op_store::OpStore;
 use jj_lib::op_store::OpStoreResult;
-use jj_lib::op_store::Operation;
-use jj_lib::op_store::OperationId;
 use jj_lib::op_store::View;
-use jj_lib::op_store::ViewId;
 
 use crate::STORE_NAME;
 use crate::client::Connection;
@@ -20,7 +16,7 @@ use crate::wire::PrefixMatch;
 use crate::wire::millis_since_epoch;
 
 /// Operation store whose operations and views are kept by a mount daemon.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DaemonOpStore {
     conn: Arc<Connection>,
     root_operation_id: OperationId,
@@ -29,17 +25,16 @@ pub struct DaemonOpStore {
 impl DaemonOpStore {
     pub fn new(conn: Arc<Connection>) -> Self {
         Self {
-            root_operation_id: conn.info().root_operation_id.operation(),
+            root_operation_id: conn.info().root_operation_id.operation().into(),
             conn,
         }
     }
 }
 
-#[async_trait]
-impl OpStore for DaemonOpStore {
-    fn name(&self) -> &str {
-        STORE_NAME
-    }
+impl garnet_core::OperationStore for DaemonOpStore {
+    const NAME: &'static str = STORE_NAME;
+    type OperationId = OperationId;
+    type ViewId = ViewId;
 
     fn root_operation_id(&self) -> &OperationId {
         &self.root_operation_id
@@ -60,7 +55,7 @@ impl OpStore for DaemonOpStore {
             .conn
             .call(move |client, ctx| async move { client.write_view(ctx, data).await })
             .await?;
-        Ok(id.view())
+        Ok(id.view().into())
     }
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
@@ -69,16 +64,16 @@ impl OpStore for DaemonOpStore {
             .conn
             .call(move |client, ctx| async move { client.read_operation(ctx, id).await })
             .await?;
-        Ok(data.0)
+        Ok(Operation::from_jj(data.0))
     }
 
-    async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
-        let data = crate::wire::WireOperation(contents.clone());
+    async fn write_operation(&self, contents: Operation) -> OpStoreResult<OperationId> {
+        let data = crate::wire::WireOperation(contents.into_jj());
         let id = self
             .conn
             .call(move |client, ctx| async move { client.write_operation(ctx, data).await })
             .await?;
-        Ok(id.operation())
+        Ok(id.operation().into())
     }
 
     async fn resolve_operation_id_prefix(
@@ -94,12 +89,16 @@ impl OpStore for DaemonOpStore {
                 .await?;
         Ok(match found {
             PrefixMatch::None => PrefixResolution::NoMatch,
-            PrefixMatch::Single(id) => PrefixResolution::SingleMatch(id.operation()),
+            PrefixMatch::Single(id) => PrefixResolution::SingleMatch(id.operation().into()),
             PrefixMatch::Ambiguous => PrefixResolution::AmbiguousMatch,
         })
     }
 
-    async fn gc(&self, head_ids: &[OperationId], keep_newer: SystemTime) -> OpStoreResult<()> {
+    async fn gc_operations(
+        &self,
+        head_ids: &[OperationId],
+        keep_newer: SystemTime,
+    ) -> OpStoreResult<()> {
         let head_ids = head_ids.iter().map(Id::of).collect();
         let keep_newer = millis_since_epoch(keep_newer);
         Ok(

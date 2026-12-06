@@ -11,7 +11,7 @@ rust-version = "1.97.1"
 [workspace.dependencies]
 garnet-search = { path = "crates/garnet-search" }
 garnet-store = { path = "crates/garnet-store" }
-garnet-repo = { path = "crates/garnet-repo" }
+garnet-core = { path = "crates/garnet-core" }
 garnet-acl = { path = "crates/garnet-acl" }
 garnet-git = { path = "crates/garnet-git" }
 garnet-fuse = { path = "crates/garnet-fuse" }

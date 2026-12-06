@@ -6,9 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-garnet-repo.workspace = true
+garnet-core.workspace = true
 jj-lib.workspace = true
 async-trait.workspace = true
+async-stream = "0.3"
+serde.workspace = true
 futures.workspace = true
 tokio.workspace = true
 regex = "1"

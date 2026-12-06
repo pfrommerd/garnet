@@ -7,15 +7,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::archive;
+use crate::ids;
 use crate::op_archive::{OPERATION_ID_LENGTH, StoredOperation, StoredView, VIEW_ID_LENGTH};
 use crate::remote::Remote;
-use async_trait::async_trait;
 use bytes::Bytes;
 use jj_lib::content_hash::blake2b_hash;
 use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::ObjectId;
 use jj_lib::object_id::PrefixResolution;
-use jj_lib::op_store::OpStore;
 use jj_lib::op_store::OpStoreError;
 use jj_lib::op_store::OpStoreResult;
 use jj_lib::op_store::Operation;
@@ -24,12 +23,12 @@ use jj_lib::op_store::RootOperationData;
 use jj_lib::op_store::View;
 use jj_lib::op_store::ViewId;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct S3OpStore {
     remote: Arc<Remote>,
     root_data: RootOperationData,
-    root_operation_id: OperationId,
-    root_view_id: ViewId,
+    root_operation_id: ids::OperationId,
+    root_view_id: ids::ViewId,
 }
 
 fn not_found(id: &impl ObjectId) -> OpStoreError {
@@ -73,12 +72,12 @@ impl S3OpStore {
             remote,
             root_data,
             root_operation_id: Self::root_operation_id_value(),
-            root_view_id: ViewId::from_bytes(&[0; VIEW_ID_LENGTH]),
+            root_view_id: ids::ViewId::from_bytes(&[0; VIEW_ID_LENGTH]),
         }
     }
 
-    pub fn root_operation_id_value() -> OperationId {
-        OperationId::from_bytes(&[0; OPERATION_ID_LENGTH])
+    pub fn root_operation_id_value() -> ids::OperationId {
+        ids::OperationId::from_bytes(&[0; OPERATION_ID_LENGTH])
     }
 
     async fn map_record(&self, dir: &str, id: &impl ObjectId) -> OpStoreResult<Bytes> {
@@ -92,7 +91,7 @@ impl S3OpStore {
 
     /// Fetches the archived view bytes. The synthetic root has no record.
     pub async fn map_view(&self, id: &ViewId) -> OpStoreResult<Option<Bytes>> {
-        if *id == self.root_view_id {
+        if *id == self.root_view_id.0 {
             return Ok(None);
         }
         self.map_record("views", id).await.map(Some)
@@ -100,24 +99,23 @@ impl S3OpStore {
 
     /// Fetches the archived operation bytes. The synthetic root has no record.
     pub async fn map_operation(&self, id: &OperationId) -> OpStoreResult<Option<Bytes>> {
-        if *id == self.root_operation_id {
+        if *id == self.root_operation_id.0 {
             return Ok(None);
         }
         self.map_record("operations", id).await.map(Some)
     }
 }
 
-#[async_trait]
-impl OpStore for S3OpStore {
-    fn name(&self) -> &str {
-        Self::NAME
-    }
+impl garnet_core::OperationStore for S3OpStore {
+    type OperationId = ids::OperationId;
+    type ViewId = ids::ViewId;
+    const NAME: &'static str = S3OpStore::NAME;
 
-    fn root_operation_id(&self) -> &OperationId {
+    fn root_operation_id(&self) -> &ids::OperationId {
         &self.root_operation_id
     }
 
-    async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+    async fn read_view(&self, id: &ids::ViewId) -> OpStoreResult<View> {
         let Some(data) = self.map_view(id).await? else {
             return Ok(View::make_root(self.root_data.root_commit_id.clone()));
         };
@@ -127,8 +125,8 @@ impl OpStore for S3OpStore {
         View::try_from(value).map_err(|err| read_err(id, err))
     }
 
-    async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
-        let id = ViewId::new(blake2b_hash(view).to_vec());
+    async fn write_view(&self, view: &View) -> OpStoreResult<ids::ViewId> {
+        let id = ids::ViewId(ViewId::new(blake2b_hash(view).to_vec()));
         let data = StoredView::from(view)
             .encode_record()
             .map_err(|err| write_err("view", err))?;
@@ -139,19 +137,22 @@ impl OpStore for S3OpStore {
         Ok(id)
     }
 
-    async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+    async fn read_operation(&self, id: &ids::OperationId) -> OpStoreResult<ids::Operation> {
         let Some(data) = self.map_operation(id).await? else {
-            return Ok(Operation::make_root(self.root_view_id.clone()));
+            return Ok(ids::Operation::from_jj(Operation::make_root(
+                self.root_view_id.0.clone(),
+            )));
         };
         let value = StoredOperation::access_record(&data).map_err(|err| read_err(id, err))?;
         rkyv::deserialize::<StoredOperation, rkyv::rancor::Error>(value)
-            .map(Into::into)
+            .map(|stored| ids::Operation::from_jj(stored.into()))
             .map_err(|err| read_err(id, err))
     }
 
-    async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
+    async fn write_operation(&self, operation: ids::Operation) -> OpStoreResult<ids::OperationId> {
+        let operation = &operation.into_jj();
         assert!(!operation.parents.is_empty());
-        let id = OperationId::new(blake2b_hash(operation).to_vec());
+        let id = ids::OperationId(OperationId::new(blake2b_hash(operation).to_vec()));
         let data = StoredOperation::from(operation)
             .encode_record()
             .map_err(|err| write_err("operation", err))?;
@@ -165,9 +166,9 @@ impl OpStore for S3OpStore {
     async fn resolve_operation_id_prefix(
         &self,
         prefix: &HexPrefix,
-    ) -> OpStoreResult<PrefixResolution<OperationId>> {
+    ) -> OpStoreResult<PrefixResolution<ids::OperationId>> {
         let other = |err: crate::remote::RemoteError| OpStoreError::Other(err.into());
-        let matches_root = prefix.matches(&self.root_operation_id);
+        let matches_root = prefix.matches(&self.root_operation_id.0);
         let hex_prefix = prefix.hex();
         if hex_prefix.len() == OPERATION_ID_LENGTH * 2 {
             let found = matches_root
@@ -178,7 +179,7 @@ impl OpStore for S3OpStore {
                     .map_err(other)?
                     .is_some();
             return Ok(if found {
-                let id = OperationId::from_bytes(prefix.as_full_bytes().unwrap());
+                let id = ids::OperationId::from_bytes(prefix.as_full_bytes().unwrap());
                 PrefixResolution::SingleMatch(id)
             } else {
                 PrefixResolution::NoMatch
@@ -216,7 +217,7 @@ impl OpStore for S3OpStore {
             if matched.is_some() {
                 return Ok(PrefixResolution::AmbiguousMatch);
             }
-            matched = Some(id);
+            matched = Some(id.into());
         }
         Ok(match matched {
             Some(id) => PrefixResolution::SingleMatch(id),
@@ -224,7 +225,11 @@ impl OpStore for S3OpStore {
         })
     }
 
-    async fn gc(&self, _head_ids: &[OperationId], _keep_newer: SystemTime) -> OpStoreResult<()> {
+    async fn gc_operations(
+        &self,
+        _head_ids: &[ids::OperationId],
+        _keep_newer: SystemTime,
+    ) -> OpStoreResult<()> {
         // Garbage collection of remote objects is not implemented yet.
         Ok(())
     }

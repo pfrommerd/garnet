@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use garnet_repo::{Result, WorkspaceId, WorkspaceInfo};
+use garnet_core::{Result, WorkspaceId, WorkspaceInfo};
 use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
 use sha2::Digest as _;
 
@@ -83,42 +83,6 @@ impl Catalog {
         self.save(&entries)
     }
 
-    pub async fn list<S: ObjectStore + ?Sized + 'static>(
-        &self,
-        objects: Arc<S>,
-        file_root: Option<PathBuf>,
-    ) -> Result<Vec<WorkspaceInfo>> {
-        // Listing is the only on-demand refresh. Time out inside the I/O
-        // runtime so cancellation also drops the in-flight listing.
-        let _update = self.update.lock().await;
-        let live = crate::remote::runtime()
-            .spawn(async move {
-                tokio::time::timeout(std::time::Duration::from_secs(3), async move {
-                    if let Some(root) = file_root
-                        && !tokio::fs::metadata(root).await?.is_dir()
-                    {
-                        return Err("Live object-store root is not a directory".into());
-                    }
-                    read_live(objects).await
-                })
-                .await
-            })
-            .await?;
-        let mut entries = match live {
-            Ok(Ok(entries)) => {
-                self.save(&entries)?;
-                entries
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(%err, "could not list live workspaces");
-                self.unreachable()?
-            }
-            Err(_) => self.unreachable()?,
-        };
-        entries.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
-        Ok(entries)
-    }
-
     fn unreachable(&self) -> Result<Vec<WorkspaceInfo>> {
         Ok(self
             .cached()?
@@ -131,34 +95,87 @@ impl Catalog {
     }
 }
 
-async fn read_live<S: ObjectStore + ?Sized + 'static>(
+/// List the live catalog as entries are read. Only the key listing is timed
+/// out. If nothing could be read, the last successful listing is reported as
+/// unreachable instead. A complete listing replaces the cached one.
+pub(crate) fn list<S: ObjectStore + ?Sized + 'static>(
+    catalog: Arc<Catalog>,
     objects: Arc<S>,
-) -> Result<Vec<WorkspaceInfo>> {
+    file_root: Option<PathBuf>,
+) -> futures::stream::BoxStream<'static, Result<WorkspaceInfo>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    // Run inside the I/O runtime so dropping the stream also drops the
+    // in-flight requests.
+    crate::remote::runtime().spawn(async move {
+        let _update = catalog.update.lock().await;
+        let keys = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if let Some(root) = file_root
+                && !tokio::fs::metadata(root).await?.is_dir()
+            {
+                return Err("Live object-store root is not a directory".into());
+            }
+            info_keys(objects.as_ref()).await
+        })
+        .await
+        .unwrap_or_else(|_| Err("Timed out listing live workspaces".into()));
+        let keys = match keys {
+            Ok(keys) => keys,
+            Err(err) => {
+                tracing::debug!(%err, "could not list live workspaces");
+                match catalog.unreachable() {
+                    Ok(entries) => {
+                        for entry in entries {
+                            if tx.send(Ok(entry)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => drop(tx.send(Err(err)).await),
+                }
+                return;
+            }
+        };
+        let mut entries = futures::stream::iter(keys.into_iter().map(|(id, key)| {
+            let objects = objects.clone();
+            async move {
+                let result = objects.get(&key).await?;
+                let info = StoredWorkspaceInfo::decode_record(result.bytes().await?)?;
+                Ok::<_, garnet_core::Error>(WorkspaceInfo {
+                    id,
+                    name: info.name,
+                    reachable: true,
+                })
+            }
+        }))
+        .buffer_unordered(16);
+        let mut seen = Vec::new();
+        while let Some(entry) = entries.next().await {
+            let failed = entry.is_err();
+            if let Ok(entry) = &entry {
+                seen.push(entry.clone());
+            }
+            if tx.send(entry).await.is_err() || failed {
+                return;
+            }
+        }
+        if let Err(err) = catalog.save(&seen) {
+            tracing::debug!(%err, "could not cache the workspace listing");
+        }
+    });
+    futures::stream::unfold(rx, |mut rx| async move { Some((rx.recv().await?, rx)) }).boxed()
+}
+
+async fn info_keys<S: ObjectStore + ?Sized>(objects: &S) -> Result<Vec<(WorkspaceId, Key)>> {
     let prefix = Key::from("workspaces");
     let keys = objects.list(Some(&prefix)).try_collect::<Vec<_>>().await?;
-    futures::stream::iter(
-        keys.into_iter()
-            .filter_map(|meta| {
-                let mut parts = meta.location.prefix_match(&prefix)?;
-                let id = parts.next()?.as_ref().parse::<WorkspaceId>().ok()?;
-                let is_info = parts.next()?.as_ref() == "info" && parts.next().is_none();
-                drop(parts);
-                is_info.then_some((id, meta.location))
-            })
-            .map(|(id, key)| {
-                let objects = objects.clone();
-                async move {
-                    let result = objects.get(&key).await?;
-                    let info = StoredWorkspaceInfo::decode_record(result.bytes().await?)?;
-                    Ok::<_, garnet_repo::Error>(WorkspaceInfo {
-                        id,
-                        name: info.name,
-                        reachable: true,
-                    })
-                }
-            }),
-    )
-    .buffer_unordered(16)
-    .try_collect()
-    .await
+    Ok(keys
+        .into_iter()
+        .filter_map(|meta| {
+            let mut parts = meta.location.prefix_match(&prefix)?;
+            let id = parts.next()?.as_ref().parse::<WorkspaceId>().ok()?;
+            let is_info = parts.next()?.as_ref() == "info" && parts.next().is_none();
+            drop(parts);
+            is_info.then_some((id, meta.location))
+        })
+        .collect())
 }

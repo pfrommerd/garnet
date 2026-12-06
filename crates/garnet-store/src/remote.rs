@@ -117,11 +117,11 @@ fn is_redb_path(url: &Url, path: &Path) -> bool {
 }
 
 impl Remote {
-    /// An unmarked, nonempty store must not acquire new-format objects: the
-    /// previous SHA-256 IDs have the same width as native BLAKE3 IDs.
+    /// Refuse to mix incompatible signed revision formats in one repository.
+    /// Unmarked nonempty stores are also rejected.
     pub(crate) async fn ensure_repository_format(&self) -> RemoteResult<()> {
         const KEY: &str = "schema-version";
-        const FORMAT: &[u8] = b"garnet-blake3-v1\n";
+        const FORMAT: &[u8] = b"garnet-blake3-v2\n";
         let check = |marker: Option<Bytes>| match marker.as_deref() {
             Some(FORMAT) => Ok(()),
             _ => Err(RemoteError::UnsupportedFormat),
@@ -252,7 +252,7 @@ impl Remote {
     pub(crate) fn subscribe(
         &self,
         key: &str,
-    ) -> garnet_repo::Result<Option<garnet_repo::HeadSubscription>> {
+    ) -> garnet_core::Result<Option<garnet_core::HeadSubscription>> {
         if let Some(events) = &self.events {
             Ok(Some(crate::watch::memory_stream(
                 events.subscribe(),

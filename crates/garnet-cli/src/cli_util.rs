@@ -43,7 +43,9 @@ use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
 use futures::stream;
-use garnet_api::client::workspace_loader_factory as default_workspace_loader_factory;
+
+use crate::session::SessionLoader as WorkspaceLoader;
+
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 use indoc::indoc;
@@ -146,8 +148,6 @@ use jj_lib::workspace::LockedWorkspace;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_lib::workspace::Workspace;
 use jj_lib::workspace::WorkspaceLoadError;
-use garnet_repo::session::SessionLoader as WorkspaceLoader;
-use garnet_repo::session::SessionLoaderFactory as WorkspaceLoaderFactory;
 use jj_lib::workspace::get_working_copy_factory;
 use pollster::FutureExt as _;
 use tracing::instrument;
@@ -322,7 +322,6 @@ struct CommandHelperData {
     maybe_workspace_loader: Result<Box<dyn WorkspaceLoader>, CommandError>,
     store_factories: StoreFactories,
     working_copy_factories: WorkingCopyFactories,
-    workspace_loader_factory: Box<dyn WorkspaceLoaderFactory>,
 }
 
 impl CommandHelper {
@@ -445,10 +444,7 @@ impl CommandHelper {
         &self,
         workspace_root: &Path,
     ) -> Result<Box<dyn WorkspaceLoader>, CommandError> {
-        self.data
-            .workspace_loader_factory
-            .create(workspace_root)
-            .map_err(|err| map_workspace_load_error(err, None))
+        crate::session::mounted(workspace_root).map_err(|err| map_workspace_load_error(err, None))
     }
 
     /// Loads workspace and repo, then snapshots the working copy if allowed.
@@ -2645,7 +2641,6 @@ pub fn find_workspace_dir(cwd: &Path) -> &Path {
         .unwrap_or(cwd)
 }
 
-
 fn map_workspace_load_error(err: WorkspaceLoadError, user_wc_path: Option<&str>) -> CommandError {
     match err {
         WorkspaceLoadError::NoWorkspaceHere(wc_path) => {
@@ -3735,7 +3730,6 @@ pub struct CliRunner<'a> {
     config_migrations: Vec<ConfigMigrationRule>,
     store_factories: StoreFactories,
     working_copy_factories: WorkingCopyFactories,
-    workspace_loader_factory: Box<dyn WorkspaceLoaderFactory>,
     revset_extensions: RevsetExtensions,
     commit_template_extensions: Vec<Arc<dyn CommitTemplateLanguageExtension>>,
     operation_template_extensions: Vec<Arc<dyn OperationTemplateLanguageExtension>>,
@@ -3761,7 +3755,6 @@ impl<'a> CliRunner<'a> {
             // Garnet has no on-disk working copies: the working copy is
             // always a mount, whose factory is registered separately.
             working_copy_factories: WorkingCopyFactories::new(),
-            workspace_loader_factory: default_workspace_loader_factory(),
             revset_extensions: Default::default(),
             commit_template_extensions: vec![],
             operation_template_extensions: vec![],
@@ -3817,14 +3810,6 @@ impl<'a> CliRunner<'a> {
         working_copy_factories: WorkingCopyFactories,
     ) -> Self {
         merge_factories_map(&mut self.working_copy_factories, working_copy_factories);
-        self
-    }
-
-    pub fn set_workspace_loader_factory(
-        mut self,
-        workspace_loader_factory: Box<dyn WorkspaceLoaderFactory>,
-    ) -> Self {
-        self.workspace_loader_factory = workspace_loader_factory;
         self
     }
 
@@ -3946,8 +3931,7 @@ impl<'a> CliRunner<'a> {
             .try_get_matches_from(env::args_os())
             .is_ok_and(|m| m.contains_id("store"));
         let maybe_cwd_workspace_loader = (!explicit_store).then(|| {
-            self.workspace_loader_factory
-                .create(find_workspace_dir(&cwd))
+            crate::session::mounted(find_workspace_dir(&cwd))
                 .map_err(|err| map_workspace_load_error(err, Some(".")))
         });
         config_env.reload_system_config(&mut raw_config)?;
@@ -3984,11 +3968,15 @@ impl<'a> CliRunner<'a> {
         let name = command_name(&matches);
         if args.global_args.store.is_some() {
             if name == "workspace switch" {
-                return Err(user_error("workspace switch requires a mount and cannot be used with --store"));
+                return Err(user_error(
+                    "workspace switch requires a mount and cannot be used with --store",
+                ));
             }
             // Clap checks conflicts within one subcommand level only.
             if args.global_args.repository.is_some() {
-                return Err(user_error("--store and --repository cannot be used together"));
+                return Err(user_error(
+                    "--store and --repository cannot be used together",
+                ));
             }
             args.global_args.ignore_working_copy = true;
         }
@@ -4006,7 +3994,10 @@ impl<'a> CliRunner<'a> {
         }
         config_env.set_command_name(name);
 
-        let direct_state = args.global_args.store.as_deref()
+        let direct_state = args
+            .global_args
+            .store
+            .as_deref()
             .map(garnet_store::session::store_state_dir)
             .transpose()
             .map_err(user_error)?;
@@ -4021,9 +4012,7 @@ impl<'a> CliRunner<'a> {
             let abs_path = cwd.join(path);
             let abs_path = dunce::canonicalize(&abs_path).unwrap_or(abs_path);
             // Invalid -R path is an error. No need to proceed.
-            let loader = self
-                .workspace_loader_factory
-                .create(&abs_path)
+            let loader = crate::session::mounted(&abs_path)
                 .map_err(|err| map_workspace_load_error(err, Some(path)))?;
             config_env.reset_repo_path(loader.repo_path());
             config_env.reload_repo_config(ui, &mut raw_config)?;
@@ -4066,20 +4055,30 @@ impl<'a> CliRunner<'a> {
         )?;
         let maybe_workspace_loader = match (&args.global_args.store, direct_state) {
             (Some(store), Some(state)) => {
-                let loader = garnet_store::session::session_loader(store, &state, &cwd, &settings)
-                    .map_err(user_error)?;
+                let loader =
+                    crate::session::direct(store, &state, &cwd, &settings).map_err(user_error)?;
                 Ok(loader)
             }
             _ => maybe_workspace_loader.ok_or_else(|| user_error("No workspace selected"))?,
         };
         let maybe_workspace_loader = if let Some(selector) = &args.global_args.workspace {
             let loader = maybe_workspace_loader?;
-            let entries = pollster::block_on(loader.repository().list()).map_err(user_error)?;
-            let id = garnet_repo::match_workspace(&entries, selector).map_err(user_error)?
-                .filter(|id| entries.iter().any(|entry| entry.id == *id && entry.reachable))
-                .ok_or_else(|| user_error(format!("No reachable workspace matching '{selector}'")))?;
-            Ok(garnet_store::session::with_workspace(loader, id))
-        } else { maybe_workspace_loader };
+            let entries = pollster::block_on(loader.list(garnet_core::WorkspaceFilter::All))
+                .map_err(user_error)?;
+            let id = garnet_core::WorkspaceInfo::resolve(&entries, selector)
+                .map_err(user_error)?
+                .filter(|id| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.id == *id && entry.reachable)
+                })
+                .ok_or_else(|| {
+                    user_error(format!("No reachable workspace matching '{selector}'"))
+                })?;
+            Ok(crate::session::with_workspace(loader, id))
+        } else {
+            maybe_workspace_loader
+        };
         let command_helper_data = CommandHelperData {
             app: self.app,
             cwd,
@@ -4096,7 +4095,6 @@ impl<'a> CliRunner<'a> {
             maybe_workspace_loader,
             store_factories: self.store_factories,
             working_copy_factories: self.working_copy_factories,
-            workspace_loader_factory: self.workspace_loader_factory,
         };
         let command_helper = CommandHelper {
             data: Rc::new(command_helper_data),

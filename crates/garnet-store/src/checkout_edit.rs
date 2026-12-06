@@ -1,5 +1,5 @@
 //! Operations on the recorded working-copy commit of one workspace.
-use crate::{Result, WorkspaceId};
+use garnet_core::{Result, WorkspaceId};
 use jj_lib::{
     backend::CommitId,
     object_id::ObjectId as _,

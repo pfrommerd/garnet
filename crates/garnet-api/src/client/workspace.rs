@@ -1,18 +1,25 @@
 //! A single socket connection binds the checkout, repository, and mount controls.
-use super::{Connection, DaemonBackend, DaemonOpHeadsStore, DaemonOpStore, DaemonWorkingCopy};
+use super::{
+    Connection, DaemonAliases, DaemonBackend, DaemonOpHeadsStore, DaemonOpStore, DaemonWorkingCopy,
+    DaemonWorkspaces, index::SocketIndex,
+};
 use crate::{STORE_NAME, socket_path};
 use async_trait::async_trait;
-use garnet_repo::{
-    Result, WorkspaceId, WorkspaceInfo,
-    session::{CommandRepository, Heads, MountControl, SessionLoader, SessionLoaderFactory},
+use garnet_core::{
+    CompositeRepository, Jj, RepositoryExt as _, Result, WorkspaceFilter, WorkspaceId,
+    WorkspaceInfo,
 };
+use garnet_store::checkout_edit::{Edit, Updated};
+use garnet_store::file_edit::{FileEdit, Saved};
+use garnet_store::index::{IndexAction, IndexStats};
+use garnet_store::session::{BoundWorkspace, Heads, Session};
+use jj_lib::op_store::OperationId;
 use jj_lib::{
     backend::BackendLoadError,
     file_util::PathError,
     ref_name::WorkspaceName,
     repo::{RepoLoader, StoreFactories, StoreLoadError},
     settings::UserSettings,
-    signing_factory::signer_from_settings,
     store::Store,
     workspace::{WorkingCopyFactories, Workspace, WorkspaceLoadError, WorkspaceLoader},
 };
@@ -25,7 +32,7 @@ use std::{
 #[error("no workspace selected.")]
 pub struct NoWorkspaceSelected;
 
-use garnet_repo::search::{Batches, CommitHit, CommitQuery, FileHit, FileQuery, Page};
+use garnet_search::{Batches, CommitHit, CommitQuery, FileHit, FileQuery, Page};
 struct SearchClient {
     conn: Arc<Connection>,
     scope: Heads,
@@ -48,15 +55,26 @@ impl Batches for SearchClient {
     }
 }
 
-pub fn workspace_loader_factory() -> Box<dyn SessionLoaderFactory> {
-    Box::new(Factory)
+/// The repository as a mount daemon serves it.
+pub type DaemonRepository = CompositeRepository<
+    DaemonBackend,
+    DaemonOpStore,
+    DaemonWorkspaces,
+    DaemonAliases,
+    SocketIndex,
+    SocketDataIndex,
+>;
+
+#[derive(Clone)]
+pub struct Client {
+    root: PathBuf,
+    repo_path: PathBuf,
+    repo: Arc<DaemonRepository>,
+    conn: Arc<Connection>,
 }
-struct Factory;
-impl SessionLoaderFactory for Factory {
-    fn create(
-        &self,
-        root: &Path,
-    ) -> std::result::Result<Box<dyn SessionLoader>, WorkspaceLoadError> {
+impl Client {
+    /// Connect to the daemon serving the mount at `root`.
+    pub fn connect(root: &Path) -> std::result::Result<Self, WorkspaceLoadError> {
         let socket = socket_path(root);
         if !socket.exists() {
             return Err(WorkspaceLoadError::NoWorkspaceHere(root.to_owned()));
@@ -80,34 +98,69 @@ impl SessionLoaderFactory for Factory {
             path: repo_path.clone(),
             source,
         })?;
-        Ok(Box::new(Loader {
+        let backend = DaemonBackend::new(conn.clone());
+        let objects = Jj(Arc::new(backend.clone())).into_read_store();
+        let index = SocketIndex::new(conn.clone(), objects).map_err(|source| PathError {
+            path: repo_path.clone(),
+            source,
+        })?;
+        Ok(Self {
             root: root.into(),
             repo_path,
+            repo: Arc::new(CompositeRepository::new(
+                backend,
+                DaemonOpStore::new(conn.clone()),
+                DaemonWorkspaces::new(conn.clone()),
+                DaemonAliases::new(conn.clone()),
+                Arc::new(index),
+                Arc::new(SocketDataIndex(conn.clone())),
+            )),
             conn,
-        }))
+        })
     }
-}
-#[derive(Clone)]
-struct Loader {
-    root: PathBuf,
-    repo_path: PathBuf,
-    conn: Arc<Connection>,
-}
-impl SessionLoader for Loader {
-    fn store_url(&self) -> &str {
+    pub fn store_url(&self) -> &str {
         &self.conn.info().store_url
     }
-    fn repository(&self) -> Arc<dyn CommandRepository> {
-        Arc::new(self.clone())
+    /// The workspace the mount serves, whichever one is selected.
+    pub fn mounted(&self) -> Option<WorkspaceId> {
+        self.conn.info().workspace_id
     }
-    fn detached(&self) -> bool {
+    /// The same connection, with commands acting on workspace `id`.
+    pub fn select(&self, id: WorkspaceId) -> Self {
+        let workspaces = DaemonWorkspaces::new(self.conn.clone()).select(id);
+        Self {
+            repo: Arc::new(self.repo.with_workspaces(workspaces)),
+            ..self.clone()
+        }
+    }
+    /// Whether the mount serves a commit rather than a workspace.
+    pub fn detached(&self) -> bool {
         self.conn.info().detached
     }
-    fn mount_control(&self) -> Option<&dyn MountControl> {
-        Some(self)
+    /// Workspaces of another store the daemon can reach.
+    pub async fn list_in_store(&self, store: String) -> Result<Vec<WorkspaceInfo>> {
+        Ok(self
+            .conn
+            .call(move |c, x| async move {
+                c.list_workspaces(x, Some(store), WorkspaceFilter::All)
+                    .await
+            })
+            .await?)
+    }
+    /// Change which workspace the daemon serves at its mount.
+    pub async fn switch(
+        &self,
+        id: WorkspaceId,
+        store: Option<String>,
+        revision: Option<String>,
+    ) -> Result<WorkspaceInfo> {
+        Ok(self
+            .conn
+            .call(move |c, x| async move { c.switch_workspace(x, id, store, revision).await })
+            .await?)
     }
 }
-impl WorkspaceLoader for Loader {
+impl WorkspaceLoader for Client {
     fn workspace_root(&self) -> &Path {
         &self.root
     }
@@ -123,9 +176,9 @@ impl WorkspaceLoader for Loader {
         _: &StoreFactories,
         _: &WorkingCopyFactories,
     ) -> std::result::Result<Workspace, WorkspaceLoadError> {
-        let err = |e: garnet_repo::Error| StoreLoadError::Backend(BackendLoadError::new(e));
+        let err = |e: garnet_core::Error| StoreLoadError::Backend(BackendLoadError::new(e));
         let id = self
-            .selected()
+            .mounted()
             .ok_or_else(|| err(Box::new(NoWorkspaceSelected)))?;
         let loader = self.loader(settings, Heads::Workspace(id)).map_err(err)?;
         let wc = DaemonWorkingCopy::load(self.conn.clone(), loader.store().clone())?;
@@ -137,47 +190,36 @@ impl WorkspaceLoader for Loader {
         )?)
     }
 }
-#[async_trait(?Send)]
-impl CommandRepository for Loader {
-    fn current_workspace(&self) -> Option<WorkspaceId> {
-        self.conn.info().workspace_id
+impl Session for Client {
+    type Repository = DaemonRepository;
+
+    fn repository(&self) -> &Arc<DaemonRepository> {
+        &self.repo
     }
-    async fn edit_checkout(
-        &self,
-        workspace: WorkspaceId,
-        edit: garnet_repo::checkout_edit::Edit,
-    ) -> Result<garnet_repo::checkout_edit::Updated> {
+    async fn edit_checkout(&self, workspace: WorkspaceId, edit: Edit) -> Result<Updated> {
         Ok(self
             .conn
             .call(move |c, x| async move { c.edit_checkout(x, workspace, edit).await })
             .await?)
     }
-    async fn edit_file(
-        &self,
-        workspace: WorkspaceId,
-        edit: garnet_repo::file_edit::FileEdit,
-    ) -> Result<garnet_repo::file_edit::Saved> {
+    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit) -> Result<Saved> {
         Ok(self
             .conn
             .call(move |c, x| async move { c.edit_file(x, workspace, edit).await })
             .await?)
     }
-    async fn workspace(&self, scope: Heads) -> Result<Arc<dyn garnet_repo::Workspace>> {
-        let heads = Arc::new(DaemonOpHeadsStore::new(self.conn.clone(), scope));
-        Ok(garnet_repo::bind_workspace(
+    async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
+        let heads = Arc::new(Jj(Arc::new(DaemonOpHeadsStore::new(
+            self.conn.clone(),
             scope,
-            heads,
-            Arc::new(SearchClient {
-                conn: self.conn.clone(),
-                scope,
-            }),
-        ))
+        ))));
+        let search = Arc::new(SearchClient {
+            conn: self.conn.clone(),
+            scope,
+        });
+        Ok(BoundWorkspace::new(scope, heads, search))
     }
-    async fn index_admin(
-        &self,
-        op: jj_lib::op_store::OperationId,
-        action: garnet_repo::index::IndexAction,
-    ) -> Result<garnet_repo::index::IndexStats> {
+    async fn index_admin(&self, op: OperationId, action: IndexAction) -> Result<IndexStats> {
         let op = crate::wire::Id::of(&op);
         Ok(self
             .conn
@@ -185,52 +227,18 @@ impl CommandRepository for Loader {
             .await?)
     }
     fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        let store = Store::new(
-            Box::new(DaemonBackend::new(self.conn.clone())),
-            signer_from_settings(settings)?,
-            settings.merge_options()?,
-        );
-        let checkout = matches!(heads,Heads::Workspace(id) if Some(id)==self.selected())
+        let checkout = matches!(heads, Heads::Workspace(id) if Some(id) == self.mounted())
             .then_some((WorkspaceName::DEFAULT, self.root.as_path()));
-        Ok(RepoLoader::new(
-            garnet_repo::revision_settings(settings)?,
-            store,
-            garnet_repo::checkout_path(checkout),
-            Arc::new(DaemonOpStore::new(self.conn.clone())),
-            Arc::new(DaemonOpHeadsStore::new(self.conn.clone(), heads)),
-            Arc::new(super::index::SocketIndex::new(self.conn.clone())?),
-            Arc::new(SocketSubmodules),
-        ))
+        let heads = Arc::new(DaemonOpHeadsStore::new(self.conn.clone(), heads));
+        self.repo.loader(settings, heads, checkout)
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
-        Ok(Store::new(
-            Box::new(DaemonBackend::for_import(self.conn.clone())),
-            signer_from_settings(settings)?,
-            settings.merge_options()?,
-        ))
-    }
-    fn aliases(&self) -> Arc<dyn garnet_repo::records::CommitAliases> {
-        self.conn.clone()
-    }
-    fn import_writer(&self) -> Arc<dyn garnet_repo::BaseObjectWriter> {
-        self.conn.clone()
-    }
-    async fn list(&self) -> Result<Vec<WorkspaceInfo>> {
-        Ok(self
-            .conn
-            .call(|c, x| async move { c.list_workspaces(x, None).await })
-            .await?)
+        Jj(Arc::new(DaemonBackend::for_import(self.conn.clone()))).into_store(settings)
     }
     async fn fork(&self, name: String, id: WorkspaceId) -> Result<WorkspaceInfo> {
         Ok(self
             .conn
             .call(move |c, x| async move { c.fork_workspace(x, name, id).await })
-            .await?)
-    }
-    async fn abandon(&self, id: WorkspaceId) -> Result<()> {
-        Ok(self
-            .conn
-            .call(move |c, x| async move { c.abandon_workspace(x, id).await })
             .await?)
     }
     async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
@@ -240,31 +248,57 @@ impl CommandRepository for Loader {
             .await?)
     }
 }
-// jj's SubmoduleStore currently exposes only its implementation name.
+
 #[derive(Debug)]
-struct SocketSubmodules;
-impl jj_lib::submodule_store::SubmoduleStore for SocketSubmodules {
-    fn name(&self) -> &str {
-        "garnet"
-    }
-}
-#[async_trait]
-impl MountControl for Loader {
-    async fn list_in_store(&self, store: String) -> Result<Vec<WorkspaceInfo>> {
-        Ok(self
-            .conn
-            .call(move |c, x| async move { c.list_workspaces(x, Some(store)).await })
-            .await?)
-    }
-    async fn switch(
+pub struct SocketDataIndex(Arc<Connection>);
+
+impl
+    garnet_core::data_index::DataIndexStore<
+        WorkspaceId,
+        garnet_store::ids::CommitId,
+        garnet_store::ids::ChangeId,
+    > for SocketDataIndex
+{
+    fn search_files(
         &self,
-        id: WorkspaceId,
-        store: Option<String>,
-        revision: Option<String>,
-    ) -> Result<WorkspaceInfo> {
-        Ok(self
-            .conn
-            .call(move |c, x| async move { c.switch_workspace(x, id, store, revision).await })
-            .await?)
+        workspace: WorkspaceId,
+        query: garnet_core::data_index::FileQuery<garnet_store::ids::CommitId>,
+    ) -> garnet_core::data_index::Results<
+        '_,
+        garnet_core::data_index::FileHit<garnet_store::ids::CommitId>,
+        garnet_store::ids::CommitId,
+    > {
+        use futures::StreamExt as _;
+        use garnet_core::JjId as _;
+        use garnet_search::Search as _;
+        Box::pin(async_stream::try_stream! {
+            let search = SearchClient { conn: self.0.clone(), scope: workspace.into() };
+            let mut entries = garnet_store::data_index::FileResults::typed(search.search_files(query.try_map_commit(|id| garnet_search::SearchCommitId::try_from(id.as_jj()))?));
+            while let Some(entry) = entries.next().await { yield entry?; }
+        })
+    }
+    fn search_commits(
+        &self,
+        workspace: WorkspaceId,
+        query: garnet_core::data_index::CommitQuery<
+            garnet_store::ids::CommitId,
+            garnet_store::ids::ChangeId,
+        >,
+    ) -> garnet_core::data_index::Results<
+        '_,
+        garnet_core::data_index::CommitHit<
+            garnet_store::ids::CommitId,
+            garnet_store::ids::ChangeId,
+        >,
+        garnet_store::ids::CommitId,
+    > {
+        use futures::StreamExt as _;
+        use garnet_core::JjId as _;
+        use garnet_search::Search as _;
+        Box::pin(async_stream::try_stream! {
+            let search = SearchClient { conn: self.0.clone(), scope: workspace.into() };
+            let mut entries = garnet_store::data_index::CommitResults::typed(search.search_commits(query.try_map_ids(|id| garnet_search::SearchCommitId::try_from(id.as_jj()))?));
+            while let Some(entry) = entries.next().await { yield entry?; }
+        })
     }
 }

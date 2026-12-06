@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
-use garnet_repo::{CreateMode, HeadEvent, WorkspaceProvider as _};
+use garnet_core::{
+    CreateMode, HeadEvent, HeadLog as _, WorkspaceFilter, WorkspaceManager as _,
+    WorkspaceManagerExt as _,
+};
 use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::{Remote, S3OpStore};
 use jj_lib::op_store::OperationId;
@@ -143,7 +146,7 @@ async fn multiprocess_writes_and_head_notifications() {
         .create_workspace("shared", &[base], CreateMode::New)
         .await
         .unwrap();
-    let heads = repo.open_workspace(&info.id).await.unwrap();
+    let heads = repo.repo.open_workspace(info.id).await.unwrap();
     let mut changes = heads.subscribe().await.unwrap().unwrap();
 
     let mut workers: Vec<_> = (0..2)
@@ -193,8 +196,11 @@ async fn multiprocess_writes_and_head_notifications() {
             .unwrap(),
         Some(HeadEvent::Changed)
     );
-    assert_eq!(heads.get_op_heads().await.unwrap(), [next_head()]);
-    assert_eq!(repo.list_workspaces().await.unwrap(), [info]);
+    assert_eq!(heads.heads().await.unwrap(), [next_head()]);
+    assert_eq!(
+        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
+        [info]
+    );
     let remote = Remote::open(url.as_str()).unwrap();
     assert!(remote.get("workers/0").await.unwrap().is_some());
     assert!(remote.get("workers/1").await.unwrap().is_some());
@@ -219,7 +225,7 @@ async fn redb_worker() {
         .unwrap()
         .parse()
         .unwrap();
-    let heads = repo.open_workspace(&workspace).await.unwrap();
+    let heads = repo.repo.open_workspace(workspace).await.unwrap();
     std::fs::write(root.join(format!("ready-{i}")), []).unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         while !root.join("go").exists() {
@@ -235,7 +241,7 @@ async fn redb_worker() {
     remote.put(&format!("workers/{i}"), data).await.unwrap();
     if i == "0" {
         heads
-            .update_op_heads(&[S3OpStore::root_operation_id_value()], &next_head())
+            .update_heads(&[S3OpStore::root_operation_id_value()], &next_head().into())
             .await
             .unwrap();
     }

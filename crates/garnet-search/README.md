@@ -1,6 +1,6 @@
 # garnet-search
 
-`garnet-repo::Workspace` extends `Search`. `search_files` and `search_commits`
+`garnet-core::Workspace` extends `Search`. `search_files` and `search_commits`
 return lazy async streams. The first poll resolves the scope. `Indexing` means
 more results may follow; leave the stream open and await the next event.
 `Hit` carries an immutable commit ID. `Complete` means the pinned scope was

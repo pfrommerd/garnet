@@ -1,14 +1,24 @@
 //! Immutable external commit names. Components are validated before building
 //! object-store paths; `of` is reserved for the derived reverse index.
 use crate::{
-    Remote, S3Backend,
+    Remote,
     gitfmt::{self, Oid},
 };
-use async_trait::async_trait;
 use bytes::Bytes;
 use std::io;
 
-pub use garnet_repo::records::CommitAliases;
+use garnet_core::AliasStore;
+use std::sync::Arc;
+
+/// The alias table of an object store.
+#[derive(Debug, Clone)]
+pub struct S3Aliases(Arc<Remote>);
+
+impl S3Aliases {
+    pub fn new(remote: Arc<Remote>) -> Self {
+        Self(remote)
+    }
+}
 fn component(s: &str) -> io::Result<&str> {
     if s.is_empty()
         || !s
@@ -37,11 +47,9 @@ async fn immutable(remote: &Remote, path: &str, value: &[u8]) -> io::Result<()> 
     }
     Ok(())
 }
-#[async_trait]
-impl CommitAliases for S3Backend {
+impl AliasStore for S3Aliases {
     async fn resolve(&self, ns: &str, fmt: &str, key: &str) -> io::Result<Option<Oid>> {
-        self.odb()
-            .remote()
+        self.0
             .get(&format!("{}/{}", prefix(ns, fmt)?, component(key)?))
             .await
             .map_err(io::Error::other)?
@@ -50,12 +58,11 @@ impl CommitAliases for S3Backend {
     }
     async fn register(&self, ns: &str, fmt: &str, key: &str, id: &Oid) -> io::Result<()> {
         let path = format!("{}/{}", prefix(ns, fmt)?, component(key)?);
-        immutable(self.odb().remote(), &path, id).await
+        immutable(self.0.as_ref(), &path, id).await
     }
     async fn reverse(&self, ns: &str, fmt: &str, id: &Oid) -> io::Result<Option<String>> {
         prefix(ns, fmt)?;
-        self.odb()
-            .remote()
+        self.0
             .get(&format!("refs/{ns}/of/{}/{fmt}", gitfmt::hex(id)))
             .await
             .map_err(io::Error::other)?
@@ -72,7 +79,7 @@ impl CommitAliases for S3Backend {
         }
         self.register(ns, fmt, key, id).await?;
         immutable(
-            self.odb().remote(),
+            self.0.as_ref(),
             &format!("refs/{ns}/of/{}/{fmt}", gitfmt::hex(id)),
             key.as_bytes(),
         )

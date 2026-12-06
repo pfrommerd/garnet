@@ -1,6 +1,12 @@
 //! Writing through a kernel mount: what reaches the working-copy commit, and
 //! when.
 
+#[allow(unused_imports)]
+use garnet_core::{AliasStore as _, Backend as _};
+#[allow(unused_imports)]
+use garnet_store::session::Session as _;
+#[allow(unused_imports)]
+use jj_lib::workspace::WorkspaceLoader as _;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -108,8 +114,7 @@ impl TestDaemon {
 
     /// Loads the mounted workspace the way the command line does.
     fn workspace(&self) -> Workspace {
-        garnet_api::client::workspace_loader_factory()
-            .create(&self.mount())
+        garnet_api::client::Client::connect(&self.mount())
             .unwrap()
             .load(
                 &settings(self.root.path(), ""),
@@ -237,7 +242,7 @@ fn add_file_with_jj(daemon: &TestDaemon, path: &str, content: &str) {
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
 fn mount_and_web_edits_share_authorship() {
-    use garnet_repo::{
+    use garnet_store::{
         checkout_edit::{Action, Edit},
         file_edit::FileEdit,
         native::Revision,
@@ -245,11 +250,9 @@ fn mount_and_web_edits_share_authorship() {
     use jj_lib::object_id::ObjectId as _;
     let root = Arc::new(tempfile::tempdir().unwrap());
     let daemon = TestDaemon::start(&root, "mount", true);
-    let session = garnet_api::client::workspace_loader_factory()
-        .create(&daemon.mount())
-        .unwrap();
-    let workspace = session.selected().unwrap();
-    let records = session.repository();
+    let session = garnet_api::client::Client::connect(&daemon.mount()).unwrap();
+    let workspace = session.current_workspace().unwrap();
+    let records = &session;
     let repo = daemon.workspace().load_at_head().block_on().unwrap();
     let base = repo.store().root_commit();
     let mut author = settings(root.path(), "").signature();
@@ -303,9 +306,10 @@ fn mount_and_web_edits_share_authorship() {
     assert_eq!(saved.author(), &author);
     assert_eq!(saved.change_id(), seed.change_id());
     let metadata = records
-        .aliases()
-        .read_meta(meta_id(&saved))
+        .repository()
+        .read_metadata(&saved.id().into())
         .block_on()
+        .unwrap()
         .unwrap();
     assert_eq!(metadata.additional_authors.len(), 1);
     assert_eq!(metadata.additional_authors[0].email, b"test@example.com");

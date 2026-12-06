@@ -127,7 +127,7 @@ impl From<ApiError> for OpStoreError {
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
-pub use garnet_repo::index::Snapshot as IndexSnapshot;
+pub use garnet_store::index::Snapshot as IndexSnapshot;
 
 impl std::fmt::Debug for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,13 +178,11 @@ pub struct DaemonInfo {
     pub store_url: String,
     pub protocol_version: u32,
     pub daemon_version: String,
-    pub workspace_id: Option<garnet_repo::WorkspaceId>,
+    pub workspace_id: Option<garnet_core::WorkspaceId>,
     pub workspace_name: String,
     pub detached: bool,
     /// Opaque namespace for client-owned configuration and scratch data.
     pub cache_key: [u8; 32],
-    pub commit_id_length: usize,
-    pub change_id_length: usize,
     pub root_commit_id: Id,
     pub root_change_id: Id,
     pub empty_tree_id: Id,

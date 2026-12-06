@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
-use garnet_repo::WorkspaceId;
+use garnet_core::WorkspaceId;
 use jj_lib::config::ConfigGetResultExt as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::operation::Operation;
@@ -122,7 +122,7 @@ pub async fn fetch(
 ) -> Result<(), CommandError> {
     let remotes = mappings(command, args.remote.as_deref())?;
     check_names(&remotes, &args.bookmark)?;
-    let repository = command.workspace_loader()?.repository();
+    let repository = command.workspace_loader()?;
     let mut workspace = command.workspace_helper(ui).await?;
     let mut tx = workspace.start_transaction();
     let mut snapshots = BTreeMap::new();
@@ -193,7 +193,7 @@ pub async fn push(
         return Err(user_error("Specify one configured workspace with --remote"));
     }
     let (alias, mapping) = remotes.pop_first().unwrap();
-    let repository = command.workspace_loader()?.repository();
+    let repository = command.workspace_loader()?;
     let loader = repository
         .loader(command.settings(), mapping.workspace_id.into())
         .map_err(user_error)?;

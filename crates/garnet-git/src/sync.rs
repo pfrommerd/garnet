@@ -144,8 +144,8 @@ fn migrate_tracking_refs(repo: &mut MutableRepo, key: &str) {
 }
 
 /// Imports Git branches as local bookmarks. The caller commits the transaction.
-pub async fn fetch(
-    bridge: &GitBridge,
+pub async fn fetch<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+    bridge: &GitBridge<R>,
     repo: &mut MutableRepo,
     url: &str,
 ) -> Result<FetchStats, GitSyncError> {
@@ -275,8 +275,8 @@ fn resolve_push_targets(
 /// A bookmark is only moved if the remote still has it where the last fetch
 /// or push left it, the same rule as `jj git push`. The new remote bookmark
 /// positions are recorded in `repo`; the caller commits the transaction.
-pub fn push(
-    bridge: &GitBridge,
+pub fn push<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+    bridge: &GitBridge<R>,
     repo: &mut MutableRepo,
     url: &str,
     selection: &PushSelection,
@@ -305,7 +305,7 @@ pub fn push(
     let sink = crate::translate::GitTarget(&dest, reachable.as_ref());
     let mut export = garnet_store::git_projection::Projector::new(
         bridge.store.backend(),
-        bridge.aliases.as_ref(),
+        bridge.objects.as_ref(),
         dest.object_hash(),
         Some(&sink),
     );

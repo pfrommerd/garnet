@@ -14,8 +14,8 @@ pub(crate) const SWITCH_SESSION: u64 = u64::MAX - 3;
 
 /// Writes what changed in the mount to the store and returns the tree.
 pub(crate) async fn tree(
-    filesystem: Arc<garnet_fuse::Filesystem>,
-) -> garnet_repo::Result<jj_lib::merged_tree::MergedTree> {
+    filesystem: Arc<crate::attachment::Filesystem>,
+) -> garnet_core::Result<jj_lib::merged_tree::MergedTree> {
     // jj-lib's futures are not `Send`, so drive them on a blocking thread.
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(filesystem.snapshot())
@@ -27,9 +27,9 @@ pub(crate) async fn tree(
 /// Makes the mount show `tree`, keeping files with changes that are not in
 /// a snapshot.
 pub(crate) async fn check_out(
-    filesystem: Arc<garnet_fuse::Filesystem>,
+    filesystem: Arc<crate::attachment::Filesystem>,
     commit: jj_lib::commit::Commit,
-) -> garnet_repo::Result<garnet_fuse::CheckoutCounts> {
+) -> garnet_core::Result<garnet_fuse::CheckoutCounts> {
     // jj-lib's futures are not `Send`, so drive them on a blocking thread.
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(filesystem.check_out_commit(commit))
@@ -46,7 +46,7 @@ pub(crate) async fn check_out(
 /// (another mount changed it and the change has not been followed yet), the
 /// mount is brought to the head first, keeping what was written locally,
 /// and the snapshot goes on top.
-pub(crate) async fn commit(shared: Arc<Shared>) -> garnet_repo::Result<()> {
+pub(crate) async fn commit(shared: Arc<Shared>) -> garnet_core::Result<()> {
     // jj-lib's futures are not `Send`, so drive them on a blocking thread.
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use common::TestWorkspace;
 use common::attach;
+use common::origins;
 use common::read_file;
 use common::tree_with_files;
 use common::wc_commit;
@@ -222,25 +223,33 @@ fn conflicted_commit_roundtrips() {
             &read.store_commit().secure_sig.as_ref().unwrap().data,
         )
         .unwrap();
-        assert_eq!(native.history.terms.len(), 3);
+        assert_eq!(native.trees.len(), 3);
         let path = jj_lib::repo_path::RepoPath::from_internal_string("f.txt").unwrap();
-        let value = read.tree().path_value(path).await.unwrap();
-        let origins = garnet_repo::history::last_changes(
-            Some(
-                other
-                    .repo
-                    .store()
-                    .backend_impl::<garnet_store::S3Backend>()
-                    .unwrap(),
-            ),
-            &read,
-            jj_lib::repo_path::RepoPath::root(),
-            &[("f.txt", &value)],
-            garnet_repo::history::Origin::Path,
-        )
-        .await
-        .unwrap();
-        assert_eq!(origins[0].id(), read.id());
+        use garnet_core::graph_index::{GraphIndex as _, GraphIndexStore as _};
+        let objects = common::objects(&other.repo)
+            .index_at_operation(other.repo.operation())
+            .await
+            .unwrap();
+        let at = read.id().into();
+        let kind = garnet_core::graph_index::Origin::Path;
+        let origin = objects.last_change(&at, path, kind).await.unwrap();
+        assert_eq!(origin.as_deref(), Some(read.id()));
+        use garnet_core::graph_index::ReadonlyGraphIndex as _;
+        let mutable = objects.start_modification();
+        assert_eq!(mutable.last_change(&at, path, kind).await.unwrap(), origin);
+        let missing = jj_lib::repo_path::RepoPath::from_internal_string("absent").unwrap();
+        let absent = objects.last_change(&at, missing, kind).await.unwrap();
+        assert_eq!(absent, None);
+        use futures::TryStreamExt as _;
+        let root = jj_lib::repo_path::RepoPath::root();
+        let children: Vec<_> = objects
+            .last_changes_in(&at, root, kind, None)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].0.as_internal_str(), "f.txt");
+        assert_eq!(&children[0].1, read.id());
         drop(repo);
     });
 }
@@ -277,31 +286,34 @@ fn history_rebinds_self_and_attributes_reverts_to_the_reverting_commit() {
             .write()
             .await
             .unwrap();
-        use garnet_repo::history::{Origin, indexed_origins};
-        let top = indexed_origins(
-            Some(d.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
-            &d,
-            RepoPath::root(),
-            Origin::Path,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        use garnet_core::graph_index::Origin;
+        let top = origins(&repo, &d, RepoPath::root(), Origin::Path).await;
         assert_eq!(top["dir"], *c.id());
         assert_eq!(top["old"], *a.id());
-        let inner = indexed_origins(
-            Some(d.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
+        let inner = origins(
+            &repo,
             &d,
             RepoPath::from_internal_string("dir").unwrap(),
             Origin::Path,
         )
-        .await
-        .unwrap()
-        .unwrap();
+        .await;
         assert_eq!(inner["file"], *c.id());
         assert_eq!(
-            garnet_repo::history::root_change(&d).await.unwrap().id(),
-            c.id()
+            garnet_core::graph_index::GraphIndex::last_change(
+                &garnet_core::graph_index::GraphIndexStore::index_at_operation(
+                    common::objects(&repo).as_ref(),
+                    repo.operation()
+                )
+                .await
+                .unwrap(),
+                &d.id().into(),
+                RepoPath::root(),
+                Origin::Content
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(c.id())
         );
         let mut unsigned = d.store_commit().as_ref().clone();
         unsigned.secure_sig = None;
@@ -317,7 +329,7 @@ fn history_rebinds_self_and_attributes_reverts_to_the_reverting_commit() {
 
 #[test]
 fn paths_and_contents_have_independent_origins() {
-    use garnet_repo::history::{Origin, indexed_origins};
+    use garnet_core::graph_index::Origin;
     use jj_lib::repo_path::RepoPath;
     block_on(async {
         let ws = attach(&common::memory_url(), WorkspaceChoice::New).await;
@@ -382,44 +394,40 @@ fn paths_and_contents_have_independent_origins() {
             .write()
             .await
             .unwrap();
-        let content = indexed_origins(
-            Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
-            &b,
-            RepoPath::root(),
-            Origin::Content,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let content = origins(&repo, &b, RepoPath::root(), Origin::Content).await;
         for name in ["mode", "keep", "moved", "dest"] {
             assert_eq!(&content[name], a.id(), "{name}");
         }
         for name in ["copy", "ambiguous", "after"] {
             assert_eq!(&content[name], b.id(), "{name}");
         }
-        let path = indexed_origins(
-            Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
-            &b,
-            RepoPath::root(),
-            Origin::Path,
+        let path = origins(&repo, &b, RepoPath::root(), Origin::Path).await;
+        // The same signed revision answers from a fresh cache, without rewriting objects.
+        use futures::TryStreamExt as _;
+        use garnet_core::graph_index::{GraphIndex as _, GraphIndexStore as _};
+        let objects = common::objects(&repo);
+        let scratch = tempfile::tempdir().unwrap();
+        let rebuilt = garnet_store::index::LocalGraphIndexStore::open(
+            scratch.path(),
+            Arc::new(objects.backend.clone()),
         )
-        .await
-        .unwrap()
         .unwrap();
+        let at = b.id().into();
+        let index = rebuilt.index_at_operation(repo.operation()).await.unwrap();
+        let rows: std::collections::BTreeMap<_, _> = index
+            .last_changes_in(&at, RepoPath::root(), Origin::Path, None)
+            .map_ok(|(name, id)| (name.as_internal_str().to_owned(), id.0))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows, path);
+
         for name in ["mode", "moved", "copy", "ambiguous", "after", "dest"] {
             assert_eq!(&path[name], b.id(), "{name}");
         }
         let moved = RepoPath::from_internal_string("moved").unwrap();
         for (kind, id) in [(Origin::Path, b.id()), (Origin::Content, a.id())] {
-            let rows = indexed_origins(
-                Some(b.store().backend_impl::<garnet_store::S3Backend>().unwrap()),
-                &b,
-                moved,
-                kind,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let rows = origins(&repo, &b, moved, kind).await;
             assert_eq!(&rows["a"], id);
             assert_eq!(&rows["b"], id);
         }
@@ -428,10 +436,7 @@ fn paths_and_contents_have_independent_origins() {
 
 #[test]
 fn amendments_share_metadata_and_keep_distinct_authors() {
-    use garnet_store::{
-        S3Backend,
-        native::{MetaId, Revision},
-    };
+    use garnet_store::native::{MetaId, Revision};
     block_on(async {
         let url = common::memory_url();
         let ws = attach(&url, WorkspaceChoice::New).await;
@@ -472,7 +477,10 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
                 assert_ne!(bob_id, Some(id))
             }
         }
-        let backend = repo.store().backend_impl::<S3Backend>().unwrap();
+        let backend =
+            &garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&repo.store())
+                .unwrap()
+                .backend;
         let id = rev(&previous).metadata_id;
         let cold = garnet_store::odb::Odb::new(backend.odb().remote().clone());
         let meta = cold.metadata(id).await.unwrap();
@@ -501,8 +509,7 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
         assert!(!raw.windows(meta.message.len()).any(|s| s == meta.message));
         assert_eq!(bincode::serialize(&id).unwrap(), id.0);
         assert!(
-            !cold
-                .remote()
+            cold.remote()
                 .list("content/history")
                 .await
                 .unwrap()
@@ -546,6 +553,7 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
         let format = gix_hash::Kind::Sha1;
         let git = garnet_store::git_projection::render(
             backend,
+            described.id(),
             described.store_commit(),
             gix_hash::ObjectId::null(format),
             &[],

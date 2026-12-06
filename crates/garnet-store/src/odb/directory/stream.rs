@@ -1,6 +1,6 @@
 use super::*;
-use sha2::{Digest as _, Sha256};
 use crate::odb::frontier::{Frontier, Group};
+use sha2::{Digest as _, Sha256};
 
 // Buzhash over the last eight filename tokens. A token incorporates the level
 // so leaf and branch decisions are independent. Never include entry values or

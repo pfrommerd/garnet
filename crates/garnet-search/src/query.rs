@@ -1,4 +1,5 @@
-use garnet_repo::{Result, search::*};
+use crate::types::*;
+use garnet_core::Result;
 use globset::Glob;
 use rusqlite::{Connection, params};
 use std::time::{Duration, Instant};
@@ -53,8 +54,8 @@ pub(crate) fn commits(
                 } else {
                     q.description
                 },
-                q.commit_prefix,
-                q.change_prefix,
+                q.commit_prefix.map_or_else(String::new, |p| p.to_string()),
+                q.change_prefix.map_or_else(String::new, |p| p.to_string()),
                 q.author,
                 q.since_ms,
                 q.until_ms,
@@ -63,8 +64,8 @@ pub(crate) fn commits(
             ],
             |r| {
                 Ok(CommitHit {
-                    commit: r.get(0)?,
-                    change: r.get(1)?,
+                    commit: search_id(r, 0)?,
+                    change: search_id(r, 1)?,
                     description: r.get(2)?,
                     author: r.get(3)?,
                     timestamp_ms: r.get(4)?,
@@ -148,7 +149,7 @@ pub(crate) fn files(db: &Connection, root: &str, q: FileQuery) -> Result<(Vec<Fi
         }) {
             continue;
         }
-        let commit: String = row.get(1)?;
+        let commit = search_id(row, 1)?;
         let mut add = |line, s: &str| {
             if skip > 0 {
                 skip -= 1;
@@ -157,7 +158,7 @@ pub(crate) fn files(db: &Connection, root: &str, q: FileQuery) -> Result<(Vec<Fi
                 true
             } else {
                 hits.push(FileHit {
-                    commit: commit.clone(),
+                    commit,
                     path: path.clone(),
                     line,
                     snippet: s.chars().take(1000).collect(),
@@ -224,4 +225,13 @@ pub(crate) fn files(db: &Connection, root: &str, q: FileQuery) -> Result<(Vec<Fi
         }
     }
     Ok((hits, false))
+}
+
+fn search_id<T: std::str::FromStr<Err = garnet_core::Error>>(
+    row: &rusqlite::Row<'_>,
+    col: usize,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(col)?;
+    text.parse()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, e))
 }

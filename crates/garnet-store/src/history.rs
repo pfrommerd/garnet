@@ -1,8 +1,7 @@
-//! Signed path and content origins. Each directory is an immutable history object.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+//! Rebuildable path and content origins for immutable commits.
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
-use bincode::Options as _;
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, future::BoxFuture};
 use jj_lib::backend::{
     Backend, BackendError, BackendResult, Commit as Data, CommitId, MergedTreeValue as Value,
@@ -11,167 +10,220 @@ use jj_lib::backend::{
 use jj_lib::commit::Commit;
 use jj_lib::merge::{Merge, SameChange};
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::repo_path::{RepoPath, RepoPathComponent};
+use jj_lib::repo_path::{RepoPath, RepoPathComponent, RepoPathComponentBuf};
 use jj_lib::tree::TreeMergeExt as _;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    native::{HistoryId, Revision},
-    records::{DirectoryIndex, DirectoryQuery, DirectoryRow, NativeObjects},
-};
-type Id = [u8; 32];
+use crate::native::Revision;
 
-fn err(e: impl std::fmt::Display) -> BackendError {
-    BackendError::Other(e.to_string().into())
-}
-fn id(value: &CommitId) -> BackendResult<Id> {
-    value.as_bytes().try_into().map_err(err)
-}
+use crate::ids;
+use garnet_core::JjId as _;
+use garnet_core::graph_index::Origin;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    /// The full entry at this path, including name, type and executable bit.
-    Path,
-    /// Bytes of the file (or contents of the directory), following exact moves.
-    Content,
-}
+/// Which commit an origin names. History directories are shared between
+/// commits, so the commit that wrote one is left implicit as `Here`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Owner {
+pub(crate) enum Owner<C> {
     Here,
-    Commit(Id),
+    Commit(C),
 }
-impl Owner {
-    fn bind(self, parent: Owner) -> Owner {
+impl<C: Clone> Owner<C> {
+    pub fn bind(&self, parent: &Owner<C>) -> Owner<C> {
         match self {
-            Self::Here => parent,
-            other => other,
+            Self::Here => parent.clone(),
+            other => other.clone(),
         }
     }
-    fn resolve(self, commit: &CommitId) -> CommitId {
+    pub fn resolve(&self, commit: &C) -> C {
         match self {
             Self::Here => commit.clone(),
-            Self::Commit(id) => CommitId::from_bytes(&id),
+            Self::Commit(id) => id.clone(),
         }
     }
 }
+/// A history directory of ids `H`, and the commit of ids `C` it was written by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryRef {
-    pub id: HistoryId,
-    owner: Owner,
+struct HistoryRef<H, C> {
+    pub id: H,
+    pub owner: Owner<C>,
 }
-impl HistoryRef {
-    fn bind(&self, owner: Owner) -> Self {
+impl<H: Clone, C: Clone> HistoryRef<H, C> {
+    pub fn bind(&self, owner: &Owner<C>) -> Self {
         Self {
             owner: self.owner.bind(owner),
-            id: self.id,
+            id: self.id.clone(),
         }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Roots {
-    pub terms: Vec<HistoryRef>,
+struct Roots<H, C> {
+    pub terms: Vec<HistoryRef<H, C>>,
     /// Only unresolved snapshots need an additional directory for the logical
     /// result. Side attribution alone cannot date the introduction of a conflict.
-    pub merged: Option<HistoryRef>,
-    pub root_change: Owner,
+    pub merged: Option<HistoryRef<H, C>>,
+    pub root_change: Owner<C>,
 }
-impl Roots {
-    fn view(&self) -> &HistoryRef {
+impl<H, C> Roots<H, C> {
+    pub fn view(&self) -> &HistoryRef<H, C> {
         self.merged.as_ref().unwrap_or(&self.terms[0])
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+
+type HistoryTreeId = [u8; 32];
+type Ref = HistoryRef<HistoryTreeId, ids::CommitId>;
+type CommitRoots = Roots<HistoryTreeId, ids::CommitId>;
+
+#[derive(Debug)]
+pub(crate) struct ChangeTreeIndex {
+    dir: std::path::PathBuf,
+    build: tokio::sync::Mutex<()>,
+    loaded: Mutex<VecDeque<(HistoryTreeId, Arc<Directory>)>>,
+}
+impl ChangeTreeIndex {
+    pub(crate) fn open(index_dir: &std::path::Path) -> std::io::Result<Self> {
+        let dir = index_dir.join("change-tree-v1");
+        std::fs::create_dir_all(dir.join("dirs"))?;
+        std::fs::create_dir_all(dir.join("commits"))?;
+        Ok(Self {
+            dir,
+            build: Default::default(),
+            loaded: Default::default(),
+        })
+    }
+
+    fn put(&self, sub: &str, name: &str, data: &[u8]) -> BackendResult<()> {
+        use std::io::Write as _;
+        let dir = self.dir.join(sub);
+        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
+        file.write_all(data).map_err(err)?;
+        file.persist(dir.join(name)).map_err(err)?;
+        Ok(())
+    }
+
+    fn cached(&self, id: &CommitId) -> BackendResult<Option<CommitRoots>> {
+        match std::fs::read(self.dir.join("commits").join(id.hex())) {
+            Ok(bytes) => crate::native::decode(&bytes).map(Some).map_err(err),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    async fn ensure(
+        &self,
+        backend: &dyn Backend,
+        at: &CommitId,
+    ) -> BackendResult<Option<CommitRoots>> {
+        if at == backend.root_commit_id() {
+            return Ok(None);
+        }
+        if let Some(roots) = self.cached(at)? {
+            return Ok(Some(roots));
+        }
+        let _guard = self.build.lock().await;
+        let mut known = HashMap::new();
+        let mut pending = vec![(at.clone(), None)];
+        let mut building = HashSet::new();
+        while let Some((commit, data)) = pending.pop() {
+            if commit == *backend.root_commit_id() || known.contains_key(&commit) {
+                continue;
+            }
+            if let Some(data) = data {
+                let roots = build(self, backend, &data, &known).await?;
+                self.put(
+                    "commits",
+                    &commit.hex(),
+                    &bincode::serialize(&roots).map_err(err)?,
+                )?;
+                building.remove(&commit);
+                known.insert(commit, (data, roots));
+            } else {
+                let data = backend.read_commit(&commit).await?;
+                if let Some(roots) = self.cached(&commit)? {
+                    known.insert(commit, (data, roots));
+                } else {
+                    if !building.insert(commit.clone()) {
+                        return Err(err("cycle in commit graph"));
+                    }
+                    let parents = data.parents.clone();
+                    pending.push((commit, Some(data)));
+                    pending.extend(parents.into_iter().rev().map(|id| (id, None)));
+                }
+            }
+        }
+        Ok(known.remove(at).map(|(_, roots)| roots))
+    }
+}
+fn err(e: impl std::fmt::Display) -> BackendError {
+    BackendError::Other(e.to_string().into())
+}
+fn id(value: &CommitId) -> BackendResult<crate::ids::CommitId> {
+    if value.as_bytes().len() != <crate::ids::CommitId as garnet_core::Id>::LENGTH {
+        return Err(err("commit id of the wrong length"));
+    }
+    Ok(value.into())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
-    path: Owner,
-    content: Owner,
-    children: Option<HistoryRef>,
+    path: Owner<ids::CommitId>,
+    content: Owner<ids::CommitId>,
+    children: Option<Ref>,
 }
 impl Entry {
-    fn bind(&self, context: Owner) -> Self {
+    fn bind(&self, context: &Owner<ids::CommitId>) -> Self {
         Self {
             path: self.path.bind(context),
             content: self.content.bind(context),
             children: self.children.as_ref().map(|r| r.bind(context)),
         }
     }
-    fn origin(&self, kind: Origin) -> Owner {
+    fn origin(&self, kind: Origin) -> Owner<ids::CommitId> {
         match kind {
-            Origin::Path => self.path,
-            Origin::Content => self.content,
+            Origin::Path => self.path.clone(),
+            Origin::Content => self.content.clone(),
         }
     }
 }
 type Directory = BTreeMap<String, Entry>;
 type Contents = BTreeMap<String, Value>;
-type Source = (Value, HistoryRef);
-fn decode_entry(bytes: &[u8]) -> BackendResult<Entry> {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(bytes.len() as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)
-        .map_err(err)
+type Source = (Value, Ref);
+async fn lookup(b: &ChangeTreeIndex, r: &Ref, name: &str) -> BackendResult<Option<Entry>> {
+    Ok(read(b, r).await?.get(name).cloned())
 }
-async fn lookup(b: &dyn NativeObjects, r: &HistoryRef, name: &str) -> BackendResult<Option<Entry>> {
-    let rows = b
-        .read_directory(
-            DirectoryIndex::History,
-            r.id.0,
-            DirectoryQuery::Name(name.as_bytes().into()),
-        )
-        .await
-        .map_err(err)?;
-    match rows.as_slice() {
-        [] => Ok(None),
-        [row] if row.name == name.as_bytes() => Ok(Some(decode_entry(&row.value)?)),
-        _ => Err(err("invalid history lookup response")),
-    }
-}
-async fn read(b: &dyn NativeObjects, r: &HistoryRef) -> BackendResult<Directory> {
-    let mut dir = Directory::new();
-    let mut hash = crate::records::DirectoryHasher::new(DirectoryIndex::History);
-    let mut start = 0;
-    loop {
-        let rows = b
-            .read_directory(
-                DirectoryIndex::History,
-                r.id.0,
-                DirectoryQuery::Range { start, limit: 1024 },
-            )
-            .await
-            .map_err(err)?;
-        let n = rows.len();
-        for row in rows {
-            hash.update(&row.name, &row.value);
-            dir.insert(
-                String::from_utf8(row.name).map_err(err)?,
-                decode_entry(&row.value)?,
-            );
+async fn read(b: &ChangeTreeIndex, r: &Ref) -> BackendResult<Arc<Directory>> {
+    {
+        let mut loaded = b.loaded.lock().unwrap();
+        if let Some(i) = loaded.iter().position(|(id, _)| *id == r.id) {
+            let entry = loaded.remove(i).expect("known directory position");
+            let dir = entry.1.clone();
+            loaded.push_front(entry);
+            return Ok(dir);
         }
-        if n < 1024 {
-            break;
-        }
-        start += n as u64;
     }
-    if HistoryId(hash.finish()) != r.id {
-        return Err(err("history directory identity mismatch"));
+    let bytes = std::fs::read(b.dir.join("dirs").join(crate::gitfmt::hex(&r.id))).map_err(err)?;
+    if blake3::hash(&bytes).as_bytes() != &r.id {
+        return Err(err("change-tree directory identity mismatch"));
     }
-    Ok(dir)
+    let contents = Arc::new(crate::native::decode::<Directory>(&bytes).map_err(err)?);
+    let mut loaded = b.loaded.lock().unwrap();
+    if loaded.len() == 16 {
+        loaded.pop_back();
+    }
+    loaded.push_front((r.id, contents.clone()));
+    Ok(contents)
 }
 async fn write(
-    b: &dyn NativeObjects,
+    b: &ChangeTreeIndex,
     entries: &Directory,
-    base: Option<HistoryId>,
-) -> BackendResult<HistoryRef> {
-    let rows = futures::stream::iter(entries.iter().map(|(name, e)| {
-        Ok(DirectoryRow {
-            name: name.as_bytes().into(),
-            value: bincode::serialize(e).map_err(std::io::Error::other)?,
-        })
-    }))
-    .boxed();
+    base: Option<HistoryTreeId>,
+) -> BackendResult<Ref> {
+    let data = bincode::serialize(entries).map_err(err)?;
+    let id = *blake3::hash(&data).as_bytes();
+    if base != Some(id) {
+        b.put("dirs", &crate::gitfmt::hex(&id), &data)?;
+    }
     Ok(HistoryRef {
-        id: b.write_history(rows, base).await.map_err(err)?,
+        id,
         owner: Owner::Here,
     })
 }
@@ -196,26 +248,16 @@ fn identity(v: &Value) -> Value {
         other => other.clone(),
     })
 }
-fn signed_roots(data: &Data) -> BackendResult<Option<Roots>> {
-    let Some(sig) = &data.secure_sig else {
-        return Ok(None);
-    };
-    if !Revision::is_native(&sig.data) {
-        return Ok(None);
-    }
-    Ok(Some(Revision::decode(&sig.data).map_err(err)?.history))
-}
-
 /// Per-commit cache: the rename pass and the writer inspect the same changed
 /// directories. Never enumerate below an unchanged content subtree.
 struct Builder<'a> {
     b: &'a dyn Backend,
-    objects: Option<&'a dyn NativeObjects>,
+    objects: Option<&'a ChangeTreeIndex>,
     contents: HashMap<Value, Arc<Contents>>,
-    histories: HashMap<HistoryId, Arc<Directory>>,
+    histories: HashMap<HistoryTreeId, Arc<Directory>>,
 }
 impl<'a> Builder<'a> {
-    fn new(b: &'a dyn Backend, objects: Option<&'a dyn NativeObjects>) -> Self {
+    fn new(b: &'a dyn Backend, objects: Option<&'a ChangeTreeIndex>) -> Self {
         Self {
             b,
             objects,
@@ -254,21 +296,21 @@ impl<'a> Builder<'a> {
         self.contents.insert(value.clone(), entries.clone());
         Ok(entries)
     }
-    async fn history(&mut self, r: &HistoryRef) -> BackendResult<Arc<Directory>> {
+    async fn history(&mut self, r: &Ref) -> BackendResult<Arc<Directory>> {
         if let Some(h) = self.histories.get(&r.id) {
             return Ok(h.clone());
         }
-        let h = Arc::new(read(self.objects.expect("indexed reader"), r).await?);
+        let h = read(self.objects.expect("indexed reader"), r).await?;
         self.histories.insert(r.id, h.clone());
         Ok(h)
     }
-    async fn entry(&mut self, mut r: HistoryRef, path: &str) -> BackendResult<Entry> {
+    async fn entry(&mut self, mut r: Ref, path: &str) -> BackendResult<Entry> {
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
             let e = lookup(self.objects.expect("history reader"), &r, name)
                 .await?
                 .ok_or_else(|| err("missing history entry"))?
-                .bind(r.owner);
+                .bind(&r.owner);
             if parts.peek().is_none() {
                 return Ok(e);
             }
@@ -328,8 +370,8 @@ impl<'a> Builder<'a> {
         tree: Value,
         parents: Vec<Source>,
         moves: &'b HashMap<String, Entry>,
-        moved_dir: Option<HistoryRef>,
-    ) -> BoxFuture<'b, BackendResult<HistoryRef>> {
+        moved_dir: Option<Ref>,
+    ) -> BoxFuture<'b, BackendResult<Ref>> {
         async move {
             // A match in a later parent cannot shortcut: some descendants may
             // have been supplied independently by the earlier parent.
@@ -365,7 +407,7 @@ impl<'a> Builder<'a> {
                     let old = origins
                         .get(name)
                         .ok_or_else(|| err("missing history entry"))?
-                        .bind(*owner);
+                        .bind(owner);
                     if previous == value {
                         path_origin.get_or_insert(old.path);
                     }
@@ -380,10 +422,10 @@ impl<'a> Builder<'a> {
                 // descendants, even if several files have identical bytes.
                 let from_move = moved
                     .as_ref()
-                    .and_then(|(d, o)| d.get(name).map(|e| e.bind(*o)))
+                    .and_then(|(d, o)| d.get(name).map(|e| e.bind(o)))
                     .or_else(|| moves.get(&full).cloned());
                 let content = content_origin
-                    .or_else(|| from_move.as_ref().map(|e| e.content))
+                    .or_else(|| from_move.as_ref().map(|e| e.content.clone()))
                     .unwrap_or(Owner::Here);
                 let children = if value.is_tree() {
                     Some(
@@ -412,7 +454,7 @@ impl<'a> Builder<'a> {
         }
         .boxed()
     }
-    async fn snapshot(&mut self, tree: Value, parents: Vec<Source>) -> BackendResult<HistoryRef> {
+    async fn snapshot(&mut self, tree: Value, parents: Vec<Source>) -> BackendResult<Ref> {
         if let Some((first, r)) = parents.first()
             && first == &tree
         {
@@ -431,13 +473,13 @@ impl<'a> Builder<'a> {
     }
 }
 
-type Parent = (Data, Roots);
+type Parent = (Data, CommitRoots);
 async fn build(
-    objects: &dyn NativeObjects,
+    objects: &ChangeTreeIndex,
     b: &dyn Backend,
     data: &Data,
     known: &HashMap<CommitId, Parent>,
-) -> BackendResult<Roots> {
+) -> BackendResult<CommitRoots> {
     let mut writer = Builder::new(b, Some(objects));
     let tree = root(data);
     let mut parents = vec![];
@@ -453,9 +495,9 @@ async fn build(
         let v = root(parent);
         let owner = Owner::Commit(id(p)?);
         if v == tree {
-            root_change.get_or_insert(h.root_change.bind(owner));
+            root_change.get_or_insert(h.root_change.bind(&owner));
         }
-        parents.push((v, h.view().bind(owner)));
+        parents.push((v, h.view().bind(&owner)));
     }
     let view = writer.snapshot(tree, parents).await?;
     let (terms, merged) = if data.root_tree.is_resolved() {
@@ -479,7 +521,7 @@ async fn build(
                     let (t, r) = parent_terms[j];
                     sides.push((
                         Merge::resolved(Some(TreeValue::Tree(t.clone()))),
-                        r.bind(Owner::Commit(id(p)?)),
+                        r.bind(&Owner::Commit(id(p)?)),
                     ));
                 }
             }
@@ -498,28 +540,13 @@ async fn build(
         root_change: root_change.unwrap_or(Owner::Here),
     })
 }
-pub async fn prepare(
-    b: &dyn Backend,
-    objects: &dyn NativeObjects,
-    data: &Data,
-) -> BackendResult<Roots> {
-    let mut known = HashMap::new();
-    for id in &data.parents {
-        if id != b.root_commit_id() {
-            let p = b.read_commit(id).await?;
-            let roots = signed_roots(&p)?.ok_or_else(|| err("missing parent history"))?;
-            known.insert(id.clone(), (p, roots));
-        }
-    }
-    build(objects, b, data, &known).await
-}
 async fn directory_ref(
-    b: &dyn NativeObjects,
-    commit: &Commit,
+    b: &ChangeTreeIndex,
+    at: &CommitId,
     path: &RepoPath,
-    r: &HistoryRef,
-) -> BackendResult<Option<HistoryRef>> {
-    let mut r = r.bind(Owner::Commit(id(commit.id())?));
+    r: &Ref,
+) -> BackendResult<Option<Ref>> {
+    let mut r = r.bind(&Owner::Commit(id(at)?));
     for component in path.components() {
         let Some(child) = lookup(b, &r, component.as_internal_str())
             .await?
@@ -527,25 +554,9 @@ async fn directory_ref(
         else {
             return Ok(None);
         };
-        r = child.bind(r.owner);
+        r = child.bind(&r.owner);
     }
     Ok(Some(r))
-}
-async fn origins(
-    b: &dyn NativeObjects,
-    commit: &Commit,
-    path: &RepoPath,
-    r: &HistoryRef,
-    kind: Origin,
-) -> BackendResult<BTreeMap<String, CommitId>> {
-    let Some(r) = directory_ref(b, commit, path, r).await? else {
-        return Ok(BTreeMap::new());
-    };
-    let dir = read(b, &r).await?;
-    Ok(dir
-        .into_iter()
-        .map(|(n, e)| (n, e.origin(kind).bind(r.owner).resolve(commit.id())))
-        .collect())
 }
 /// The commit clock associated with a file version. Git imports are attested
 /// by the importer now, but preserve their original committer in the signed
@@ -582,94 +593,107 @@ pub fn change_time(commit: &Commit) -> jj_lib::backend::Timestamp {
     imported(commit).unwrap_or(commit.committer().timestamp)
 }
 
-pub async fn root_change(commit: &Commit) -> BackendResult<Commit> {
-    if let Some(h) = signed_roots(commit.store_commit())? {
-        return commit
-            .store()
-            .get_commit_async(&h.root_change.resolve(commit.id()))
-            .await;
-    }
-    let mut current = commit.clone();
-    while let Some(p) = current
-        .parents()
+pub(crate) async fn last_change(
+    cache: &ChangeTreeIndex,
+    objects: &dyn Backend,
+    at: &ids::CommitId,
+    path: &RepoPath,
+    kind: Origin,
+) -> BackendResult<Option<ids::CommitId>> {
+    let roots = cache.ensure(objects, at.as_jj()).await?;
+    let Some((dir, name)) = path.split() else {
+        return Ok(Some(
+            roots.map_or_else(|| at.clone(), |r| r.root_change.resolve(at)),
+        ));
+    };
+    let Some(roots) = roots else {
+        return Ok(None);
+    };
+    let Some(r) = directory_ref(cache, at.as_jj(), dir, roots.view()).await? else {
+        return Ok(None);
+    };
+    Ok(lookup(cache, &r, name.as_internal_str())
         .await?
-        .into_iter()
-        .find(|p| p.tree().tree_ids() == current.tree().tree_ids())
-    {
-        current = p
-    }
-    Ok(current)
+        .map(|e| e.origin(kind).bind(&r.owner).resolve(at)))
 }
-/// None means a commit without native history (such as a non-Garnet backend). An empty indexed directory is Some(empty).
-pub async fn indexed_origins(
-    objects: Option<&dyn NativeObjects>,
-    commit: &Commit,
-    path: &RepoPath,
+
+pub(crate) fn last_changes_in<'a>(
+    cache: &'a ChangeTreeIndex,
+    objects: &'a dyn Backend,
+    at: &'a ids::CommitId,
+    dir: &'a RepoPath,
     kind: Origin,
-) -> BackendResult<Option<BTreeMap<String, CommitId>>> {
-    match signed_roots(commit.store_commit())? {
-        Some(h) => Ok(Some(
-            origins(
-                objects.ok_or_else(|| err("missing history reader"))?,
-                commit,
-                path,
-                h.view(),
-                kind,
-            )
-            .await?,
-        )),
-        None => Ok(None),
-    }
-}
-/// Fetch a directory once and load only distinct commits. Indexed queries never
-/// follow commit parents, including at unresolved merge results.
-pub async fn last_changes(
-    objects: Option<&dyn NativeObjects>,
-    commit: &Commit,
-    path: &RepoPath,
-    entries: &[(&str, &Value)],
-    kind: Origin,
-) -> BackendResult<Vec<Commit>> {
-    let Some(roots) = signed_roots(commit.store_commit())? else {
-        return match kind {
-            Origin::Path => legacy_changes(commit, path, entries).await,
-            Origin::Content => legacy_content(commit, path, entries).await,
-        };
-    };
-    let objects = objects.ok_or_else(|| err("missing history reader"))?;
-    let ids = if entries.len() <= 8 {
-        let mut ids = BTreeMap::new();
-        if let Some(r) = directory_ref(objects, commit, path, roots.view()).await? {
-            for &(name, _) in entries {
-                if let Some(e) = lookup(objects, &r, name).await? {
-                    ids.insert(
-                        name.to_owned(),
-                        e.origin(kind).bind(r.owner).resolve(commit.id()),
-                    );
-                }
-            }
+    after: Option<RepoPathComponentBuf>,
+) -> impl futures::Stream<Item = BackendResult<(RepoPathComponentBuf, ids::CommitId)>> + Send + 'a {
+    async_stream::try_stream! {
+        let Some(roots) = cache.ensure(objects, at.as_jj()).await? else { return; };
+        let Some(r) = directory_ref(cache, at.as_jj(), dir, roots.view()).await? else { return; };
+        use std::ops::Bound::{Excluded, Unbounded};
+        let entries = read(cache, &r).await?;
+        let start = after.as_ref().map_or(Unbounded, |name| Excluded(name.as_internal_str()));
+        for (name, entry) in entries.range::<str, _>((start, Unbounded)) {
+            let origin = entry.origin(kind).bind(&r.owner).resolve(at);
+            yield (RepoPathComponentBuf::new(name.clone()).map_err(err)?, origin);
         }
-        ids
-    } else {
-        origins(objects, commit, path, roots.view(), kind).await?
+    }
+}
+
+/// Where each child of `dir` last changed, found by following parents. For
+/// repositories of other backends, whose commits carry no history.
+pub async fn walked_changes_in(
+    at: &Commit,
+    dir: &RepoPath,
+    kind: Origin,
+) -> BackendResult<Vec<(RepoPathComponentBuf, CommitId)>> {
+    let entries = legacy_entries(at, dir).await?;
+    let rows: Vec<_> = (entries.iter())
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    let found = match kind {
+        Origin::Path => legacy_changes(at, dir, &rows).await?,
+        Origin::Content => legacy_content(at, dir, &rows).await?,
     };
-    let requested = entries
-        .iter()
-        .map(|(name, _)| {
-            ids.get(*name)
-                .ok_or_else(|| err(format!("no indexed origin for {name}")))
+    (entries.iter().zip(found))
+        .map(|((name, _), commit)| {
+            let name = RepoPathComponentBuf::new(name.clone()).map_err(err)?;
+            Ok((name, commit.id().clone()))
         })
-        .collect::<BackendResult<Vec<_>>>()?;
-    let unique: BTreeSet<_> = requested.iter().map(|id| (*id).clone()).collect();
-    let loaded: HashMap<_, _> = futures::stream::iter(unique)
+        .collect()
+}
+
+/// Load each distinct commit once.
+pub async fn load_commits(
+    store: &Arc<jj_lib::store::Store>,
+    ids: impl IntoIterator<Item = CommitId>,
+) -> BackendResult<HashMap<CommitId, Commit>> {
+    let unique: BTreeSet<_> = ids.into_iter().collect();
+    futures::stream::iter(unique)
         .map(|id| async move {
-            let source = commit.store().get_commit_async(&id).await?;
-            Ok::<_, BackendError>((id, source))
+            let commit = store.get_commit_async(&id).await?;
+            Ok::<_, BackendError>((id, commit))
         })
-        .buffer_unordered(commit.store().concurrency().max(1))
+        .buffer_unordered(store.concurrency().max(1))
         .try_collect()
-        .await?;
-    Ok(requested.into_iter().map(|id| loaded[id].clone()).collect())
+        .await
+}
+
+async fn legacy_entries(commit: &Commit, dir: &RepoPath) -> BackendResult<Vec<(String, Value)>> {
+    let tree = commit.tree();
+    let Some(sides) = tree.trees().await?.sub_tree_recursive(dir).await? else {
+        return Ok(vec![]);
+    };
+    let names: BTreeSet<_> = sides
+        .iter()
+        .flat_map(|side| side.entries_non_recursive())
+        .map(|entry| entry.name().to_owned())
+        .collect();
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let value = sides.value(&name).map(|side| side.cloned());
+            (name.as_internal_str().to_owned(), value)
+        })
+        .collect())
 }
 /// For backends without a history index, follow contents when a rename is
 /// encountered, using exactly the same matching rule as the writer.

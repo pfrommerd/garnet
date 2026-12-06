@@ -3,17 +3,17 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use garnet_repo::{
-    CreateMode, Result, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo, WorkspaceProvider,
+use futures::{StreamExt as _, TryStreamExt as _, stream};
+use garnet_core::{
+    CreateMode, Result, WorkspaceCreator, WorkspaceFilter, WorkspaceId, WorkspaceInfo,
+    WorkspaceManager, WorkspaceManagerExt as _, WorkspaceStream,
 };
-use jj_lib::op_store::OperationId;
 use sha2::{Digest as _, Sha256};
 
 use crate::Remote;
 use crate::catalog::{Catalog, info_key, name_key, new_id};
 use crate::mmap_store::MmapStore;
-use crate::op_heads::{S3OpHeadsStore, HeadLog, workspace_log};
+use crate::op_heads::{S3OpHeadsStore, workspace_log};
 use crate::watch::HeadFeed;
 use crate::workspace_archive::StoredWorkspaceInfo;
 
@@ -34,11 +34,7 @@ impl SecondaryWorkspaceStores {
 
     /// Keep heads belonging to different primary repositories separate, even
     /// when one mount switches stores or several mounts share a secondary URL.
-    pub fn for_repository(
-        &self,
-        primary: &str,
-        state: &Path,
-    ) -> Result<Arc<dyn WorkspaceProvider>> {
+    pub fn for_repository(&self, primary: &str, state: &Path) -> Result<ObjectWorkspaceProvider> {
         let scope = crate::gitfmt::hex(&Sha256::digest(primary.as_bytes()));
         let provider = if let Some(mut url) = self.backing.clone() {
             url.path_segments_mut()
@@ -56,20 +52,21 @@ impl SecondaryWorkspaceStores {
             );
             ObjectWorkspaceProvider::new(io, None)
         };
-        Ok(Arc::new(provider))
+        Ok(provider)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ObjectWorkspaceProvider {
     io: Arc<Remote>,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     pub(crate) feed: Option<Arc<dyn HeadFeed>>,
+    selected: Option<WorkspaceId>,
 }
 
 impl ObjectWorkspaceProvider {
     pub fn new(io: Arc<Remote>, state: Option<&Path>) -> Self {
-        let catalog = Catalog::new(state, io.url());
+        let catalog = Arc::new(Catalog::new(state, io.url()));
         let feed = (|| {
             let url = url::Url::parse(io.url()).ok()?;
             if url.scheme() != "s3" {
@@ -80,27 +77,24 @@ impl ObjectWorkspaceProvider {
                 repository: format!("s3://{}{}", url.host_str()?, url.path()),
             }) as Arc<dyn HeadFeed>)
         })();
-        Self { io, catalog, feed }
+        Self {
+            io,
+            catalog,
+            feed,
+            selected: None,
+        }
+    }
+    /// The same catalog, opened on workspace `id`.
+    pub fn select(mut self, id: WorkspaceId) -> Self {
+        self.selected = Some(id);
+        self
     }
 
-    pub(crate) fn bind(&self, id: WorkspaceId, log: impl Into<String>) -> WorkspaceHeadsHandle {
-        Arc::new(HeadLog::new(
-            id,
-            S3OpHeadsStore::new(self.io.clone(), log),
-            self.feed.clone(),
-        ))
-    }
-}
-
-#[async_trait]
-impl WorkspaceProvider for ObjectWorkspaceProvider {
-    async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.catalog
-            .list(self.io.object_store().clone(), self.io.local_path(""))
-            .await
+    pub(crate) fn bind(&self, log: impl Into<String>) -> Arc<S3OpHeadsStore> {
+        Arc::new(S3OpHeadsStore::new(self.io.clone(), log).with_feed(self.feed.clone()))
     }
 
-    async fn workspace_info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
+    async fn info(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
         self.io
             .get(&info_key(id))
             .await?
@@ -114,17 +108,67 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
             .transpose()
     }
 
-    async fn open_workspace(&self, id: &WorkspaceId) -> Result<WorkspaceHeadsHandle> {
-        self.workspace_info(*id)
-            .await?
-            .ok_or_else(|| format!("No workspace with ID {id}"))?;
-        Ok(self.bind(*id, workspace_log(&id.to_string())))
+    async fn named(&self, name: &str) -> Result<Option<WorkspaceInfo>> {
+        let Some(bytes) = self.io.get(&name_key(name)).await? else {
+            return Ok(None);
+        };
+        self.info(std::str::from_utf8(&bytes)?.parse()?).await
+    }
+}
+
+impl WorkspaceManager for ObjectWorkspaceProvider {
+    type WorkspaceId = WorkspaceId;
+    type Heads = S3OpHeadsStore;
+
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        self.selected
     }
 
+    fn list_workspaces(&self, filter: WorkspaceFilter) -> WorkspaceStream<'_> {
+        // The ID and name indexes answer without listing the catalog.
+        match filter {
+            WorkspaceFilter::Id(id) => stream::once(self.info(id))
+                .filter_map(|entry| std::future::ready(entry.transpose()))
+                .boxed(),
+            WorkspaceFilter::Name(name) => stream::once(async move { self.named(&name).await })
+                .filter_map(|entry| std::future::ready(entry.transpose()))
+                .boxed(),
+            filter => crate::catalog::list(
+                self.catalog.clone(),
+                self.io.object_store().clone(),
+                self.io.local_path(""),
+            )
+            .try_filter(move |entry| std::future::ready(filter.matches(entry)))
+            .boxed(),
+        }
+    }
+
+    async fn open_workspace(&self, id: WorkspaceId) -> Result<Arc<S3OpHeadsStore>> {
+        self.require_workspace(id).await?;
+        Ok(self.bind(workspace_log(&id.to_string())))
+    }
+
+    async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
+        let info = self.require_workspace(id).await?;
+        if !self
+            .io
+            .put_if_absent(&format!("workspaces/{id}/abandoned"), bytes::Bytes::new())
+            .await?
+        {
+            return Err("Workspace already abandoned".into());
+        }
+        self.io.delete(&name_key(&info.name)).await?;
+        self.io.delete(&info_key(id)).await?;
+        self.catalog.forget(id).await?;
+        Ok(())
+    }
+}
+
+impl WorkspaceCreator for ObjectWorkspaceProvider {
     async fn create_workspace(
         &self,
         name: &str,
-        bases: &[OperationId],
+        bases: &[crate::ids::OperationId],
         mode: CreateMode,
     ) -> Result<WorkspaceInfo> {
         crate::local::validate_workspace_name(name)?;
@@ -141,12 +185,11 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         let record = StoredWorkspaceInfo::new(name.to_owned())?.encode_record()?;
         let id = if let Some(bytes) = self.io.get(&key).await? {
             if mode == CreateMode::New {
-                return Err(garnet_repo::WorkspaceAlreadyExists(name.to_owned()).into());
+                return Err(garnet_core::WorkspaceAlreadyExists(name.to_owned()).into());
             }
             std::str::from_utf8(&bytes)?.parse()?
         } else {
-            let heads =
-                S3OpHeadsStore::new(self.io.clone(), workspace_log(&candidate.to_string()));
+            let heads = S3OpHeadsStore::new(self.io.clone(), workspace_log(&candidate.to_string()));
             for base in bases {
                 heads.add_head(base).await?;
             }
@@ -157,7 +200,7 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
             {
                 candidate
             } else if mode == CreateMode::New {
-                return Err(garnet_repo::WorkspaceAlreadyExists(name.to_owned()).into());
+                return Err(garnet_core::WorkspaceAlreadyExists(name.to_owned()).into());
             } else {
                 let bytes = self
                     .io
@@ -175,23 +218,5 @@ impl WorkspaceProvider for ObjectWorkspaceProvider {
         };
         self.catalog.remember(info.clone()).await?;
         Ok(info)
-    }
-
-    async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
-        let info = self
-            .workspace_info(id)
-            .await?
-            .ok_or_else(|| format!("No workspace with ID {id}"))?;
-        if !self
-            .io
-            .put_if_absent(&format!("workspaces/{id}/abandoned"), bytes::Bytes::new())
-            .await?
-        {
-            return Err("Workspace already abandoned".into());
-        }
-        self.io.delete(&name_key(&info.name)).await?;
-        self.io.delete(&info_key(id)).await?;
-        self.catalog.forget(id).await?;
-        Ok(())
     }
 }

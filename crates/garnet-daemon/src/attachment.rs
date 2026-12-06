@@ -6,12 +6,14 @@ use std::sync::{Arc, RwLock, Weak};
 
 use futures::StreamExt as _;
 use garnet_api::wire::{ApiError, ApiResult, DaemonInfo, Id};
-use garnet_repo::{
-    CreateMode, HeadSubscription, WorkspaceHeadsHandle, WorkspaceId, WorkspaceInfo,
-    WorkspaceProvider, WorkspaceRouter,
+use garnet_core::{
+    CompositeRepository, CreateMode, HeadSubscription, HeadsHandle, Jj, RepositoryExt as _,
+    RoutedWorkspaces, WorkspaceCreator as _, WorkspaceFilter, WorkspaceId, WorkspaceInfo,
+    WorkspaceManager as _, WorkspaceManagerExt as _,
 };
 use garnet_store::repository::ObjectStoreRepository;
-use garnet_store::workspaces::SecondaryWorkspaceStores;
+use garnet_store::workspaces::{ObjectWorkspaceProvider, SecondaryWorkspaceStores};
+use garnet_store::{S3Aliases, S3Backend, S3OpStore};
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
@@ -26,17 +28,69 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::server::Shared;
 use crate::working_copy::WorkingCopy;
 
-pub(crate) type Workspaces = WorkspaceRouter<ObjectStoreRepository>;
+pub(crate) type Filesystem = garnet_fuse::Filesystem<RoutedRepository>;
+type Catalog = RoutedWorkspaces<ObjectWorkspaceProvider, ObjectWorkspaceProvider>;
+pub(crate) type RoutedRepository = CompositeRepository<
+    S3Backend,
+    S3OpStore,
+    Catalog,
+    S3Aliases,
+    garnet_store::index::LocalGraphIndexStore,
+    garnet_store::data_index::LocalDataIndexStore<Catalog>,
+>;
+
+/// One store as a mount sees it: its objects and operations, and both the
+/// store's catalog and the mount's local one.
+pub(crate) struct Workspaces {
+    pub repository: Arc<ObjectStoreRepository>,
+    pub(crate) repo: Arc<RoutedRepository>,
+}
+impl std::ops::Deref for Workspaces {
+    type Target = RoutedRepository;
+    fn deref(&self) -> &Self::Target {
+        &self.repo
+    }
+}
+impl Workspaces {
+    pub fn loader<
+        H: garnet_core::HeadLog<OperationId: garnet_core::JjId<jj_lib::op_store::OperationId>>,
+    >(
+        &self,
+        settings: &UserSettings,
+        heads: Arc<H>,
+        checkout: Option<(&WorkspaceName, &Path)>,
+    ) -> garnet_core::Result<RepoLoader> {
+        self.repo.loader(settings, heads, checkout)
+    }
+    /// A loader that reads the repository but cannot publish operations.
+    pub fn root_loader(&self, settings: &UserSettings) -> garnet_core::Result<RepoLoader> {
+        let root = garnet_core::RootHeads(S3OpStore::root_operation_id_value());
+        self.loader(settings, Arc::new(root), None)
+    }
+}
 pub(crate) fn open_routed(
     url: &str,
     state: &Path,
     secondary: &SecondaryWorkspaceStores,
-) -> garnet_repo::Result<Arc<Workspaces>> {
-    let repo = Arc::new(ObjectStoreRepository::from_url(url, state)?);
-    Ok(Arc::new(WorkspaceRouter::new(
-        repo,
+) -> garnet_core::Result<Arc<Workspaces>> {
+    let repository = Arc::new(ObjectStoreRepository::from_url(url, state)?);
+    let catalog = RoutedWorkspaces::new(
+        repository.repo.workspaces.clone(),
         secondary.for_repository(url, state)?,
-    )))
+    );
+    let repo = &repository.repo;
+    let data_index = Arc::new(repo.data_index.with_catalog(catalog.clone()));
+    Ok(Arc::new(Workspaces {
+        repo: Arc::new(CompositeRepository::new(
+            repo.backend.clone(),
+            repo.operations.clone(),
+            catalog,
+            repo.aliases.clone(),
+            repo.graph_index.clone(),
+            data_index,
+        )),
+        repository: repository.clone(),
+    }))
 }
 
 const INTERNAL: u64 = u64::MAX;
@@ -46,7 +100,8 @@ pub(crate) struct Prepared {
     pub workspaces: Arc<Workspaces>,
     pub info: DaemonInfo,
     pub loader: RepoLoader,
-    pub heads: WorkspaceHeadsHandle,
+    /// Answers last-change queries for file times.
+    pub heads: HeadsHandle,
     pub commit: Commit,
     pub operation: OperationId,
     pub subscription: Option<HeadSubscription>,
@@ -59,12 +114,21 @@ pub(crate) async fn prepare(
     info: Option<WorkspaceInfo>,
     require_single_head: bool,
     revision: Option<String>,
-) -> garnet_repo::Result<Prepared> {
+) -> garnet_core::Result<Prepared> {
     let repository = &workspaces.repository;
     let state = repository.state_dir().canonicalize()?;
-    let heads = match &info {
-        Some(info) => workspaces.open_workspace(&info.id).await?,
-        None => Arc::new(garnet_store::op_heads::RootHeads),
+    let checkout = Some((WorkspaceName::DEFAULT, mount));
+    let (heads, loader): (HeadsHandle, RepoLoader) = match &info {
+        Some(info) => {
+            let heads = workspaces.open_workspace(info.id).await?;
+            let loader = workspaces.loader(settings, heads.clone(), checkout)?;
+            (Arc::new(Jj(heads)), loader)
+        }
+        None => {
+            let heads = Arc::new(garnet_core::RootHeads(S3OpStore::root_operation_id_value()));
+            let loader = workspaces.loader(settings, heads.clone(), checkout)?;
+            (Arc::new(Jj(heads)), loader)
+        }
     };
     let subscription = if info.is_some() && revision.is_none() {
         heads.subscribe().await?
@@ -73,16 +137,10 @@ pub(crate) async fn prepare(
     };
     if info.is_some() && revision.is_none() && subscription.is_none() {
         tracing::warn!(
-            workspace = %heads.id(),
+            workspace = %info.as_ref().map(|i| i.id.to_string()).unwrap_or_default(),
             "head notifications unavailable; this mount will not follow changes from other mounts"
         );
     }
-    let loader = garnet_repo::repo_loader(
-        settings,
-        repository.clone(),
-        heads.clone(),
-        Some((WorkspaceName::DEFAULT, mount)),
-    )?;
     let loader_for_task = loader.clone();
     let workspace_name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let unattached = info.is_none();
@@ -152,7 +210,7 @@ pub(crate) async fn prepare(
             // Fail preparation without touching the active mount if the
             // destination checkout cannot even open its root tree.
             tree.trees().await?;
-            Ok::<_, garnet_repo::Error>((commit, repo.op_id().clone()))
+            Ok::<_, garnet_core::Error>((commit, repo.op_id().clone()))
         })
     })
     .await??;
@@ -165,8 +223,6 @@ pub(crate) async fn prepare(
         workspace_name: info.map(|i| i.name).unwrap_or_default(),
         cache_key: sha2::Sha256::digest(state.as_os_str().as_encoded_bytes()).into(),
         detached,
-        commit_id_length: backend.commit_id_length(),
-        change_id_length: backend.change_id_length(),
         root_commit_id: Id::of(backend.root_commit_id()),
         root_change_id: Id::of(backend.root_change_id()),
         empty_tree_id: Id::of(backend.empty_tree_id()),
@@ -228,21 +284,21 @@ impl MountState {
 
     /// Records what was written through the mount as a signed amendment of
     /// the working-copy commit. Does nothing when nothing was written.
-    pub async fn snapshot(self: &Arc<Self>) -> garnet_repo::Result<()> {
+    pub async fn snapshot(self: &Arc<Self>) -> garnet_core::Result<()> {
         self.record(true).await
     }
 
     /// Snapshots as [`Self::snapshot`] does. A command that has snapshotted
     /// expects the working copy to stay as it is until its own checkout, so
     /// with `wait_for_commands` this waits until none is under way.
-    async fn record(self: &Arc<Self>, wait_for_commands: bool) -> garnet_repo::Result<()> {
+    async fn record(self: &Arc<Self>, wait_for_commands: bool) -> garnet_core::Result<()> {
         // A task of its own, so that a caller that goes away (a cancelled
         // request, say) does not abandon a snapshot half way.
         let mount = self.clone();
         tokio::spawn(async move { mount.record_now(wait_for_commands).await }).await?
     }
 
-    async fn record_now(&self, wait_for_commands: bool) -> garnet_repo::Result<()> {
+    async fn record_now(&self, wait_for_commands: bool) -> garnet_core::Result<()> {
         let shared = self.active.read().unwrap().clone();
         if shared.info.detached {
             return Ok(());
@@ -340,7 +396,7 @@ impl MountState {
         }
         let commit = prepared.commit.clone();
         let detached = prepared.info.detached;
-        let raw = prepared.workspaces.repository.clone();
+        let raw = prepared.workspaces.repo.clone();
         let (new, subscription) =
             make_shared(prepared, old.filesystem.clone(), old.shutdown.clone());
         {
@@ -359,7 +415,7 @@ impl MountState {
         self: &Arc<Self>,
         old: &Arc<Shared>,
         name: String,
-    ) -> ApiResult<garnet_repo::WorkspaceInfo> {
+    ) -> ApiResult<garnet_core::WorkspaceInfo> {
         let _serial = self.serial.lock().await;
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
@@ -376,7 +432,7 @@ impl MountState {
         .map_err(ApiError::other)?
         .map_err(other)?;
         old.workspaces
-            .create_workspace(&name, &[base], CreateMode::New)
+            .create_workspace(&name, &[base.into()], CreateMode::New)
             .await
             .map_err(other)
     }
@@ -424,20 +480,21 @@ impl MountState {
             let _lock = old.working_copy.guard(INTERNAL).await;
             old.working_copy.current().1
         } else {
-            let handle = old
-                .workspaces
-                .open_workspace(&source)
+            let handle = old.workspaces.open_workspace(source).await.map_err(other)?;
+            let ids: Vec<OperationId> = garnet_core::HeadLog::heads(handle.as_ref())
                 .await
-                .map_err(other)?;
-            let ids = handle.get_op_heads().await.map_err(ApiError::other)?;
-            select_head(old.workspaces.repository.as_ref(), &ids)
+                .map_err(ApiError::other)?
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            select_head(old.op_store.as_ref(), &ids)
                 .await
                 .map_err(other)?
                 .ok_or_else(|| ApiError::Other("Cannot fork divergent workspace heads".into()))?
                 .clone()
         };
         old.workspaces
-            .create_workspace(&name, &[base], CreateMode::New)
+            .create_workspace(&name, &[base.into()], CreateMode::New)
             .await
             .map_err(other)
     }
@@ -446,12 +503,13 @@ impl MountState {
         &self,
         active: &Arc<Shared>,
         store: Option<String>,
+        filter: WorkspaceFilter,
     ) -> ApiResult<Vec<WorkspaceInfo>> {
         if !self.current(active) {
             return Err(ApiError::WorkspaceChanged);
         }
         self.selected_store(active, store)?
-            .list_workspaces()
+            .workspaces(filter)
             .await
             .map_err(other)
     }
@@ -511,7 +569,7 @@ impl MountState {
 
 pub(crate) fn make_shared(
     prepared: Prepared,
-    filesystem: Arc<garnet_fuse::Filesystem>,
+    filesystem: Arc<crate::attachment::Filesystem>,
     shutdown: watch::Sender<bool>,
 ) -> (Arc<Shared>, Option<HeadSubscription>) {
     (
@@ -534,11 +592,11 @@ pub(crate) fn make_shared(
     )
 }
 
-fn other(err: garnet_repo::Error) -> ApiError {
+fn other(err: garnet_core::Error) -> ApiError {
     ApiError::Other(garnet_api::wire::error_chain(err.as_ref()))
 }
 
-async fn refresh(mount: &MountState, attachment: &Arc<Shared>) -> garnet_repo::Result<()> {
+async fn refresh(mount: &MountState, attachment: &Arc<Shared>) -> garnet_core::Result<()> {
     loop {
         let (name, current) = {
             let _lock = attachment.working_copy.guard(FOLLOW).await;
@@ -573,7 +631,7 @@ async fn read_follow_target(
     attachment: &Shared,
     name: &str,
     current: &OperationId,
-) -> garnet_repo::Result<Option<(OperationId, Commit)>> {
+) -> garnet_core::Result<Option<(OperationId, Commit)>> {
     let ids = attachment.heads.get_op_heads().await?;
     let selected = select_head(attachment.op_store.as_ref(), &ids).await?;
     let Some(id) = selected.filter(|id| *id != current) else {
@@ -595,7 +653,7 @@ async fn read_follow_target(
 async fn select_head<'a>(
     ops: &dyn OpStore,
     ids: &'a [OperationId],
-) -> garnet_repo::Result<Option<&'a OperationId>> {
+) -> garnet_core::Result<Option<&'a OperationId>> {
     let mut selected = None;
     for id in ids {
         // During add-before-delete, select the head that supersedes the old

@@ -109,7 +109,7 @@ pub(crate) async fn run(
 ) -> Result<(), CommandError> {
     use IssueCommand::*;
     let session = command.workspace_loader()?;
-    let catalog = session.repository();
+    let catalog = session;
     let ws = session
         .selected()
         .ok_or_else(|| user_error("Select a workspace to work with issues"))?;
@@ -163,18 +163,14 @@ pub(crate) async fn run(
         {
             garnet_issues::ids(&commit).await.map_err(user_error)?
         } else {
-            let engine = catalog.workspace(ws.into()).await.map_err(user_error)?;
+            let engine = catalog.search(ws.into()).await.map_err(user_error)?;
             let revision = commit.id().hex();
             // The CLI executor doesn't provide Tokio's timer for index readiness.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(garnet_issues::matching_ids(
-                engine.as_ref(),
-                &revision,
-                &query,
-            ))
-            .map_err(user_error)?
+            rt.block_on(garnet_issues::matching_ids(&engine, &revision, &query))
+                .map_err(user_error)?
         };
         let tags = query.tags();
         for id in ids {

@@ -9,57 +9,16 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use garnet_repo::{HeadSubscription, WatchableOpHeadsStore, WorkspaceHeads, WorkspaceId};
+use garnet_core::HeadSubscription;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_heads_store::OpHeadsStoreLock;
 use jj_lib::op_store::OperationId;
 
+use crate::ids;
 use crate::op_archive::{OPERATION_ID_LENGTH, StoredOpHead};
 use crate::op_store::S3OpStore;
 use crate::remote::Remote;
-
-/// A loader for an unattached session needs an OpHeadsStore, but must not
-/// publish operations. No catalog entry or head objects exist for this handle.
-#[derive(Debug)]
-pub struct RootHeads;
-
-impl WorkspaceHeads for RootHeads {
-    fn id(&self) -> &WorkspaceId {
-        static ID: std::sync::LazyLock<WorkspaceId> = std::sync::LazyLock::new(|| [0; 16].into());
-        &ID
-    }
-}
-#[async_trait]
-impl WatchableOpHeadsStore for RootHeads {
-    async fn subscribe(&self) -> garnet_repo::Result<Option<HeadSubscription>> {
-        Ok(None)
-    }
-}
-#[async_trait]
-impl OpHeadsStore for RootHeads {
-    fn name(&self) -> &str {
-        "root"
-    }
-    async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
-        Ok(vec![S3OpStore::root_operation_id_value()])
-    }
-    async fn update_op_heads(
-        &self,
-        _: &[OperationId],
-        id: &OperationId,
-    ) -> Result<(), OpHeadsStoreError> {
-        Err(OpHeadsStoreError::Write {
-            new_op_id: id.clone(),
-            source: "Select a workspace before publishing an operation".into(),
-        })
-    }
-    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        Ok(Box::new(NoLock))
-    }
-}
 
 /// Returns the log name for a workspace id.
 pub fn workspace_log(workspace_id: &str) -> String {
@@ -68,62 +27,9 @@ pub fn workspace_log(workspace_id: &str) -> String {
 
 #[derive(Debug)]
 pub struct S3OpHeadsStore {
+    feed: Option<Arc<dyn crate::watch::HeadFeed>>,
     remote: Arc<Remote>,
     log: String,
-}
-
-#[derive(Debug)]
-pub struct HeadLog {
-    id: WorkspaceId,
-    heads: S3OpHeadsStore,
-    feed: Option<Arc<dyn crate::watch::HeadFeed>>,
-}
-
-impl HeadLog {
-    pub fn new(
-        id: WorkspaceId,
-        heads: S3OpHeadsStore,
-        feed: Option<Arc<dyn crate::watch::HeadFeed>>,
-    ) -> Self {
-        Self { id, heads, feed }
-    }
-}
-
-impl WorkspaceHeads for HeadLog {
-    fn id(&self) -> &WorkspaceId {
-        &self.id
-    }
-}
-
-#[async_trait]
-impl WatchableOpHeadsStore for HeadLog {
-    async fn subscribe(&self) -> garnet_repo::Result<Option<HeadSubscription>> {
-        let dir = self.heads.dir();
-        match &self.feed {
-            Some(feed) => Ok(Some(feed.subscribe(&dir).await?)),
-            None => self.heads.remote.subscribe(&dir),
-        }
-    }
-}
-
-#[async_trait]
-impl OpHeadsStore for HeadLog {
-    fn name(&self) -> &str {
-        self.heads.name()
-    }
-    async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
-        self.heads.get_op_heads().await
-    }
-    async fn update_op_heads(
-        &self,
-        old: &[OperationId],
-        new: &OperationId,
-    ) -> Result<(), OpHeadsStoreError> {
-        self.heads.update_op_heads(old, new).await
-    }
-    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        self.heads.lock().await
-    }
 }
 
 struct NoLock;
@@ -142,7 +48,13 @@ impl S3OpHeadsStore {
         Self {
             remote,
             log: log.into(),
+            feed: None,
         }
+    }
+
+    pub fn with_feed(mut self, feed: Option<Arc<dyn crate::watch::HeadFeed>>) -> Self {
+        self.feed = feed;
+        self
     }
 
     pub fn log(&self) -> &str {
@@ -221,16 +133,14 @@ impl S3OpHeadsStore {
     }
 }
 
-#[async_trait]
-impl OpHeadsStore for S3OpHeadsStore {
-    fn name(&self) -> &str {
-        Self::NAME
-    }
+impl garnet_core::HeadLog for S3OpHeadsStore {
+    type OperationId = ids::OperationId;
+    const NAME: &'static str = S3OpHeadsStore::NAME;
 
-    async fn update_op_heads(
+    async fn update_heads(
         &self,
-        old_ids: &[OperationId],
-        new_id: &OperationId,
+        old_ids: &[ids::OperationId],
+        new_id: &ids::OperationId,
     ) -> Result<(), OpHeadsStoreError> {
         let _publish = self.local_lock("publish").await?;
         self.add_head(new_id).await?;
@@ -241,7 +151,7 @@ impl OpHeadsStore for S3OpHeadsStore {
                 .delete(&key)
                 .await
                 .map_err(|err| OpHeadsStoreError::Write {
-                    new_op_id: new_id.clone(),
+                    new_op_id: new_id.0.clone(),
                     source: err.into(),
                 })?;
             self.remote.changed(&dir, &key).await;
@@ -249,12 +159,12 @@ impl OpHeadsStore for S3OpHeadsStore {
         Ok(())
     }
 
-    async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+    async fn heads(&self) -> Result<Vec<ids::OperationId>, OpHeadsStoreError> {
         let heads = self.stored_heads().await?;
         if heads.is_empty() {
             return Ok(vec![S3OpStore::root_operation_id_value()]);
         }
-        Ok(heads)
+        Ok(heads.into_iter().map(Into::into).collect())
     }
 
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
@@ -262,6 +172,14 @@ impl OpHeadsStore for S3OpHeadsStore {
         match self.local_lock("reconcile").await? {
             Some(lock) => Ok(Box::new(lock)),
             None => Ok(Box::new(NoLock)),
+        }
+    }
+
+    async fn subscribe(&self) -> garnet_core::Result<Option<HeadSubscription>> {
+        let dir = self.dir();
+        match &self.feed {
+            Some(feed) => Ok(Some(feed.subscribe(&dir).await?)),
+            None => self.remote.subscribe(&dir),
         }
     }
 }

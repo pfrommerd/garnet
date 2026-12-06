@@ -38,9 +38,9 @@ pub struct Mount {
 impl Mount {
     /// Starts the io_uring session. A successful filesystem operation through
     /// the mount (e.g. binding the daemon socket) also proves initialization.
-    pub async fn start(
+    pub async fn start<B: garnet_core::RepositoryExt>(
         path: PathBuf,
-        filesystem: Arc<Filesystem>,
+        filesystem: Arc<Filesystem<B>>,
         dot_name: &'static str,
         socket_name: &'static str,
     ) -> io::Result<Self> {
@@ -143,8 +143,8 @@ impl Drop for Mount {
     }
 }
 
-struct Binding {
-    filesystem: Arc<Filesystem>,
+struct Binding<B> {
+    filesystem: Arc<Filesystem<B>>,
     // fractal-fuse runs on compio threads. The object store uses Tokio IO.
     runtime: Handle,
     dot_name: &'static str,
@@ -166,9 +166,9 @@ fn name_of(name: &OsStr) -> FsResult<String> {
     name.to_str().map(str::to_owned).ok_or(EINVAL)
 }
 
-impl Binding {
+impl<B: garnet_core::RepositoryExt> Binding<B> {
     /// Runs a filesystem operation on the Tokio runtime.
-    async fn run<T, F>(&self, operation: impl FnOnce(Arc<Filesystem>) -> F) -> FsResult<T>
+    async fn run<T, F>(&self, operation: impl FnOnce(Arc<Filesystem<B>>) -> F) -> FsResult<T>
     where
         T: Send + 'static,
         F: Future<Output = FsResult<T>> + Send + 'static,
@@ -247,7 +247,7 @@ fn entry(attr: FileAttr) -> ReplyEntry {
     }
 }
 
-impl fractal_fuse::Filesystem for Binding {
+impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
     async fn init(&self, _: Request) -> FsResult<ReplyInit> {
         Ok(ReplyInit {
             max_write: 128 * 1024,

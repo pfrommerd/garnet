@@ -1,5 +1,4 @@
 use garnet_agents::{Attribution, Person, Roster};
-use garnet_repo::records::NativeObjects;
 use jj_lib::commit::Commit;
 use topcoat::Result;
 use topcoat::context::Cx;
@@ -22,13 +21,10 @@ pub(super) async fn roster(commit: &Commit) -> Result<Roster> {
 
 pub(super) async fn resolve(
     roster: &Roster,
-    records: Option<&dyn NativeObjects>,
+    sources: &repository::Sources,
     commit: &Commit,
 ) -> Result<Attribution> {
-    roster
-        .attribute(commit, records)
-        .await
-        .map_err(|e| repository::read_error(std::io::Error::other(e)))
+    sources.attribute(roster, commit).await
 }
 
 pub(super) async fn line(

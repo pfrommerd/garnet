@@ -1,11 +1,14 @@
 //! The operations a mount performs on the inode tree.
 
+use garnet_core::graph_index::GraphIndex as _;
+use garnet_core::{JjBackend, JjId};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use futures::AsyncReadExt as _;
+use futures::TryStreamExt as _;
 use jj_lib::backend::{CopyId, MergedTreeValueExt as _, TreeValue};
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::merge::Merge;
@@ -24,7 +27,10 @@ const MAX_IGNORE_FILE: usize = 1 << 20;
 
 fn commit_time(commit: &jj_lib::commit::Commit) -> std::time::Duration {
     std::time::Duration::from_millis(
-        garnet_repo::history::change_time(commit).timestamp.0.max(0) as u64
+        garnet_store::history::change_time(commit)
+            .timestamp
+            .0
+            .max(0) as u64,
     )
 }
 
@@ -47,7 +53,10 @@ fn component(name: &str) -> FsResult<&RepoPathComponent> {
     RepoPathComponent::new(name).map_err(|_| libc::EINVAL)
 }
 
-impl Filesystem {
+impl<B> Filesystem<B>
+where
+    B: garnet_core::RepositoryExt,
+{
     /// Reads a directory's entries from its tree if that has not happened
     /// yet.
     pub(crate) async fn ensure_loaded(&self, ino: Ino) -> FsResult<()> {
@@ -112,7 +121,7 @@ impl Filesystem {
     pub async fn getattr(&self, ino: Ino) -> FsResult<Attr> {
         self.link_target(ino).await?;
         loop {
-            let (commit, parent) = {
+            let (commit, parent, raw) = {
                 let state = self.state.lock().unwrap();
                 let mut attr = state.attr(ino)?;
                 let Some(commit) = &state.history else {
@@ -147,14 +156,34 @@ impl Filesystem {
                     }
                     return Ok(attr);
                 }
-                (commit.clone(), parent.map(ToOwned::to_owned))
+                (
+                    commit.clone(),
+                    parent.map(ToOwned::to_owned),
+                    state.raw.clone(),
+                )
             };
+            let runtime = tokio::runtime::Handle::current();
+            let index = tokio::task::spawn_blocking(move || runtime.block_on(raw.root_index()))
+                .await
+                .map_err(eio)?
+                .map_err(eio)?;
+            let at = B::CommitId::from_jj(commit.id().clone());
             let Some(parent) = parent else {
-                let time = commit_time(
-                    &garnet_repo::history::root_change(&commit)
-                        .await
-                        .map_err(eio)?,
-                );
+                let changed = index
+                    .last_change(
+                        &at,
+                        jj_lib::repo_path::RepoPath::root(),
+                        garnet_core::graph_index::Origin::Content,
+                    )
+                    .await
+                    .map_err(eio)?
+                    .map_or_else(|| commit.id().clone(), JjId::into_jj);
+                let changed = commit
+                    .store()
+                    .get_commit_async(&changed)
+                    .await
+                    .map_err(eio)?;
+                let time = commit_time(&changed);
                 let mut state = self.state.lock().unwrap();
                 if state
                     .history
@@ -165,28 +194,31 @@ impl Filesystem {
                 }
                 continue;
             };
-            let tree = commit.tree();
-            let value = tree.path_value(&parent).await.map_err(eio)?;
-            let entries = load_entries(tree.store(), &parent, &value)
+            let changes = index
+                .last_changes_in(
+                    &at,
+                    &parent,
+                    garnet_core::graph_index::Origin::Content,
+                    None,
+                )
+                .map_ok(|(name, id)| (name, id.into_jj()))
+                .try_collect::<Vec<_>>()
                 .await
                 .map_err(eio)?;
-            let rows: Vec<_> = entries
-                .iter()
-                .map(|(name, value)| (name.as_str(), value))
-                .collect();
-            let objects = self.state.lock().unwrap().raw.clone();
-            let changes = garnet_repo::history::last_changes(
-                Some(objects.as_ref()),
-                &commit,
-                &parent,
-                &rows,
-                garnet_repo::history::Origin::Content,
+            let commits = garnet_store::history::load_commits(
+                commit.store(),
+                changes.iter().map(|(_, id)| id.clone()),
             )
             .await
             .map_err(eio)?;
-            let times = entries
-                .into_keys()
-                .zip(changes.iter().map(commit_time))
+            let times = changes
+                .into_iter()
+                .map(|(name, id)| {
+                    (
+                        name.as_internal_str().to_owned(),
+                        commit_time(&commits[&id]),
+                    )
+                })
                 .collect();
             let mut state = self.state.lock().unwrap();
             if state
@@ -295,12 +327,13 @@ impl Filesystem {
         let blob = {
             let mut state = self.state.lock().unwrap();
             let store = state.raw.clone();
+            let path = state.path(ino).unwrap_or_else(|| RepoPathBuf::root());
             let file = state.file_mut(ino)?;
             match (&file.data, &file.blob, &file.id) {
                 (Some(data), _, _) => Err(data.clone()),
                 (None, Some(blob), _) => Ok(Some(blob.clone())),
                 (None, None, Some(id)) => {
-                    let blob = Blob::new(store, id).map_err(errno)?;
+                    let blob = Blob::new(store, path, id).map_err(errno)?;
                     file.blob = Some(blob.clone());
                     Ok(Some(blob))
                 }
@@ -321,19 +354,20 @@ impl Filesystem {
 
     /// The scratch file for a file's contents, created over what is stored.
     /// The node counts as changed from here on.
-    fn writer(&self, ino: Ino) -> FsResult<Writer> {
+    fn writer(&self, ino: Ino) -> FsResult<Writer<B>> {
         let mut state = self.state.lock().unwrap();
         if state.read_only {
             return Err(libc::EROFS);
         }
         let store = state.raw.clone();
+        let path = state.path(ino).unwrap_or_else(|| RepoPathBuf::root());
         let file = state.file_mut(ino)?;
         let data = match &file.data {
             Some(data) => data.clone(),
             None => {
                 let base = match (&file.blob, &file.id) {
                     (Some(blob), _) => Some(blob.clone()),
-                    (None, Some(id)) => Some(Blob::new(store, id).map_err(errno)?),
+                    (None, Some(id)) => Some(Blob::new(store, path, id).map_err(errno)?),
                     (None, None) => None,
                 };
                 let data = self.scratch.over(base).map_err(errno)?;
@@ -527,7 +561,7 @@ impl Filesystem {
         name: &str,
         directory: bool,
         open: bool,
-        make: impl FnOnce() -> FsResult<Kind>,
+        make: impl FnOnce() -> FsResult<Kind<B>>,
     ) -> FsResult<Result<Ino, Ino>> {
         component(name)?;
         self.ensure_loaded(parent).await?;
@@ -763,7 +797,7 @@ impl Filesystem {
     }
 }
 
-impl crate::node::State {
+impl<B: JjBackend> crate::node::State<B> {
     /// Whether an entry is a directory, and if so whether it is empty.
     fn shape(&self, entry: &Entry) -> (bool, bool) {
         match entry {

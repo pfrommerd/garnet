@@ -33,6 +33,7 @@ pub mod movement_util;
 pub mod operation_templater;
 mod progress;
 pub mod revset_util;
+pub mod session;
 mod source_symbol;
 pub mod template_builder;
 pub mod templater;

@@ -1,7 +1,7 @@
 //! Local state directories that point at a remote Garnet repository.
 //!
 //! A state directory holds only a pointer to the store (URL and operation
-//! log) and jj's rebuildable commit index. All commits, operations and
+//! log) and the rebuildable commit index. All commits, operations and
 //! operation heads live in the object store, and there is no on-disk working
 //! copy: files are only ever presented through a mount.
 
@@ -11,23 +11,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jj_lib::backend::BackendLoadError;
-use jj_lib::default_index::DefaultIndexStore;
-use jj_lib::default_submodule_store::DefaultSubmoduleStore;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo::RepoLoader;
-use jj_lib::repo::StoreFactories;
 use jj_lib::settings::UserSettings;
-use jj_lib::simple_workspace_store::SimpleWorkspaceStore;
 use rand::Rng as _;
 use thiserror::Error;
 
+use crate::aliases::S3Aliases;
 use crate::backend::S3Backend;
+use crate::index::LocalGraphIndexStore;
 use crate::op_heads::S3OpHeadsStore;
 use crate::op_heads::workspace_log;
 use crate::op_store::S3OpStore;
 use crate::remote::Remote;
+use crate::workspaces::ObjectWorkspaceProvider;
+use garnet_core::{Backend as _, CompositeRepository, RepositoryExt as _};
 
 /// File in each store directory that holds the store URL.
 const URL_FILE: &str = "garnet_url";
@@ -78,39 +78,6 @@ fn open_remote(dir: &Path) -> Result<Arc<Remote>, BackendLoadError> {
     Ok(remote)
 }
 
-/// Registers the Garnet stores on top of jj's default store factories.
-pub fn store_factories() -> StoreFactories {
-    let mut factories = StoreFactories::empty();
-    factories.add_backend(
-        S3Backend::NAME,
-        Box::new(|_settings, store_path| Ok(Box::new(S3Backend::new(open_remote(store_path)?)))),
-    );
-    factories.add_op_store(
-        S3OpStore::NAME,
-        Box::new(|_settings, store_path, root_data| {
-            Ok(Box::new(S3OpStore::new(
-                open_remote(store_path)?,
-                root_data,
-            )))
-        }),
-    );
-    factories.add_op_heads_store(
-        S3OpHeadsStore::NAME,
-        Box::new(|_settings, store_path| {
-            let log = read_config(store_path, LOG_FILE)?;
-            Ok(Box::new(S3OpHeadsStore::new(open_remote(store_path)?, log)))
-        }),
-    );
-    factories
-}
-
-/// All store factories needed to load a Garnet repository.
-pub fn all_store_factories() -> StoreFactories {
-    let mut factories = jj_lib::default_backend_factories::default_backend_factories();
-    factories.merge(store_factories());
-    factories
-}
-
 /// Generates a fresh workspace id.
 pub fn new_workspace_id() -> String {
     let bytes: [u8; 8] = rand::rng().random();
@@ -146,32 +113,16 @@ pub fn validate_workspace_id(id: &str) -> Result<(), LocalError> {
     }
 }
 
-/// Creates the `repo` directory that points jj at the store and the given
-/// operation log.
+/// Creates the `repo` directory that names the store and the given operation
+/// log.
 pub fn write_repo_dir(repo_dir: &Path, url: &str, log: &str) -> Result<(), LocalError> {
     let write = |path: PathBuf, contents: &str| fs::write(&path, contents).map_err(io_at(&path));
-    fs::create_dir_all(repo_dir).map_err(io_at(repo_dir))?;
-    let stores = [
-        ("store", S3Backend::NAME),
-        ("op_store", S3OpStore::NAME),
-        ("op_heads", S3OpHeadsStore::NAME),
-        ("index", DefaultIndexStore::NAME),
-        ("submodule_store", DefaultSubmoduleStore::NAME),
-        ("workspace_store", SimpleWorkspaceStore::NAME),
-    ];
-    for (dir, type_name) in stores {
+    for dir in ["store", "op_heads"] {
         let path = repo_dir.join(dir);
-        fs::create_dir(&path).map_err(io_at(&path))?;
-        write(path.join("type"), type_name)?;
+        fs::create_dir_all(&path).map_err(io_at(&path))?;
     }
-    for dir in ["store", "op_store", "op_heads"] {
-        write(repo_dir.join(dir).join(URL_FILE), url)?;
-    }
-    write(repo_dir.join("op_heads").join(LOG_FILE), log)?;
-    DefaultIndexStore::init(&repo_dir.join("index")).map_err(other)?;
-    DefaultSubmoduleStore::init(&repo_dir.join("submodule_store"));
-    SimpleWorkspaceStore::init(&repo_dir.join("workspace_store")).map_err(other)?;
-    Ok(())
+    write(repo_dir.join("store").join(URL_FILE), url)?;
+    write(repo_dir.join("op_heads").join(LOG_FILE), log)
 }
 
 /// Loads a repository from a `repo` directory written by [`write_repo_dir`].
@@ -179,12 +130,36 @@ pub fn load_repo_loader(
     settings: &UserSettings,
     repo_dir: &Path,
 ) -> Result<RepoLoader, LocalError> {
-    RepoLoader::init_from_file_system(
-        &garnet_repo::revision_settings(settings).map_err(other)?,
-        repo_dir,
-        &all_store_factories(),
-    )
-    .map_err(other)
+    let remote = open_remote(&repo_dir.join("store")).map_err(other)?;
+    let log = read_config(&repo_dir.join("op_heads"), LOG_FILE).map_err(other)?;
+    let backend = S3Backend::new(remote.clone());
+    let index = LocalGraphIndexStore::open(&repo_dir.join("index"), Arc::new(backend.clone()))
+        .map_err(io_at(repo_dir))?;
+    let operations = S3OpStore::new(
+        remote.clone(),
+        jj_lib::op_store::RootOperationData {
+            root_commit_id: backend.root_commit_id().0.clone(),
+        },
+    );
+    let catalog = ObjectWorkspaceProvider::new(remote.clone(), None);
+    let search = Arc::new(garnet_search::Index::new(&repo_dir.join("code-search")));
+    let data = Arc::new(crate::data_index::LocalDataIndexStore::new(
+        search,
+        catalog.clone(),
+        backend.clone(),
+        operations.clone(),
+    ));
+    let repository = Arc::new(CompositeRepository::new(
+        backend,
+        operations,
+        catalog,
+        S3Aliases::new(remote.clone()),
+        Arc::new(index),
+        data,
+    ));
+    repository
+        .loader(settings, Arc::new(S3OpHeadsStore::new(remote, log)), None)
+        .map_err(other)
 }
 
 /// How to choose the workspace when setting up a local directory.

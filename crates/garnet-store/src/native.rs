@@ -1,25 +1,30 @@
-//! Garnet's signed revision and independently addressed change metadata.
-use crate::history::Roots;
+//! Garnet's signed revision, its metadata record and the ids of both.
 use bincode::Options as _;
+pub use garnet_core::objects::{Identity, Metadata, Person};
 use jj_lib::{
-    backend::{
-        ChangeId, Commit, CommitId, MillisSinceEpoch, SecureSig, Signature, Timestamp, TreeId,
-    },
+    backend::{ChangeId, Commit, CommitId, SecureSig, TreeId},
     merge::Merge,
     object_id::ObjectId as _,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
 
+use garnet_core::RecordId;
+
 type Oid = [u8; 32];
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
+
 pub const GIT_COMMITTER: &[u8] = b"git-committer";
 
 macro_rules! typed_id {
     ($name:ident, $prefix:literal) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub [u8; 32]);
+        impl garnet_core::Id for $name {
+            type Prefix = garnet_core::IdPrefix<Self>;
+            const LENGTH: usize = 32;
+        }
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 fmt::Display::fmt(self, f)
@@ -52,10 +57,8 @@ macro_rules! typed_id {
     };
 }
 typed_id!(MetaId, "meta");
-typed_id!(HistoryId, "history");
 typed_id!(RevisionId, "commit");
 typed_id!(ContentTreeId, "tree");
-typed_id!(ContentBlobId, "blob");
 
 pub fn hash(domain: &[u8], bytes: &[u8]) -> Oid {
     let mut h = blake3::Hasher::new();
@@ -63,7 +66,7 @@ pub fn hash(domain: &[u8], bytes: &[u8]) -> Oid {
     h.update(bytes);
     h.finalize().into()
 }
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(bytes.len() as u64)
@@ -71,69 +74,48 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
         .deserialize(bytes)
         .map_err(io::Error::other)
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Person {
-    pub name: Vec<u8>,
-    pub email: Vec<u8>,
+pub fn encode_metadata(metadata: &Metadata) -> io::Result<Vec<u8>> {
+    bincode::serialize(metadata).map_err(io::Error::other)
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Identity {
-    pub name: Vec<u8>,
-    pub email: Vec<u8>,
-    pub millis: i64,
-    pub tz_minutes: i32,
+pub fn metadata_id(bytes: &[u8]) -> MetaId {
+    MetaId(hash(b"garnet:meta\0\x01", bytes))
 }
-impl From<&Signature> for Identity {
-    fn from(s: &Signature) -> Self {
-        Self {
-            name: s.name.as_bytes().into(),
-            email: s.email.as_bytes().into(),
-            millis: s.timestamp.timestamp.0,
-            tz_minutes: s.timestamp.tz_offset,
-        }
+pub fn decode_metadata(id: MetaId, bytes: &[u8]) -> io::Result<Metadata> {
+    if metadata_id(bytes) != id {
+        return Err(io::Error::other("metadata hash mismatch"));
     }
+    decode(bytes)
 }
-impl Identity {
-    pub fn person(&self) -> Person {
-        Person {
-            name: self.name.clone(),
-            email: self.email.clone(),
-        }
-    }
-    pub fn to_jj(&self) -> Signature {
-        Signature {
-            name: String::from_utf8_lossy(&self.name).into_owned(),
-            email: String::from_utf8_lossy(&self.email).into_owned(),
-            timestamp: Timestamp {
-                timestamp: MillisSinceEpoch(self.millis),
-                tz_offset: self.tz_minutes,
-            },
-        }
-    }
+
+/// Logical identity of a directory or sub-page. Length framing and the final
+/// row count are independent of physical page boundaries and of input batches.
+#[derive(Clone)]
+pub struct DirectoryHasher {
+    hash: blake3::Hasher,
+    count: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Metadata {
-    pub author: Identity,
-    pub additional_authors: Vec<Person>,
-    pub message: Vec<u8>,
-}
-impl Metadata {
-    pub fn encode(&self) -> io::Result<Vec<u8>> {
-        bincode::serialize(self).map_err(io::Error::other)
+impl DirectoryHasher {
+    pub fn new(index: DirectoryIndex) -> Self {
+        let mut hash = blake3::Hasher::new();
+        hash.update(match index {
+            DirectoryIndex::Content => b"Garnet:directory:content:2\0" as &[u8],
+            DirectoryIndex::History => b"Garnet:directory:history:2\0",
+        });
+        Self { hash, count: 0 }
     }
-    pub fn id(bytes: &[u8]) -> MetaId {
-        MetaId(hash(b"garnet:meta\0\x01", bytes))
-    }
-    pub fn decode(id: MetaId, bytes: &[u8]) -> io::Result<Self> {
-        if Self::id(bytes) != id {
-            return Err(io::Error::other("metadata hash mismatch"));
+    pub fn update(&mut self, name: &[u8], value: &[u8]) {
+        for field in [name, value] {
+            self.hash.update(&(field.len() as u64).to_le_bytes());
+            self.hash.update(field);
         }
-        decode(bytes)
+        self.count += 1;
     }
-    pub fn credit(&mut self, person: Person) {
-        if person != self.author.person() && !self.additional_authors.contains(&person) {
-            self.additional_authors.push(person)
-        }
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+    pub fn finish(mut self) -> RecordId {
+        self.hash.update(&self.count.to_le_bytes());
+        self.hash.finalize().into()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +130,6 @@ pub struct Revision {
     pub trees: Vec<ContentTreeId>,
     pub labels: Vec<String>,
     pub change_id: [u8; 16],
-    pub history: Roots,
     pub metadata_id: MetaId,
     pub committer: Identity,
     pub headers: Vec<Extension>,
@@ -179,14 +160,12 @@ impl Revision {
         if r.parents.is_empty()
             || r.trees.len() % 2 != 1
             || !(r.labels.len() == r.trees.len() || r.labels == [""])
-            || r.history.terms.len() != r.trees.len()
-            || r.history.merged.is_some() != (r.trees.len() > 1)
         {
             return Err(io::Error::other("invalid revision roots"));
         }
         Ok(r)
     }
-    pub fn from_jj(c: &Commit, history: Roots, metadata_id: MetaId) -> io::Result<Self> {
+    pub fn from_jj(c: &Commit, metadata_id: MetaId) -> io::Result<Self> {
         let oid = |b: &[u8]| b.try_into().map_err(io::Error::other);
         Ok(Self {
             parents: c
@@ -206,7 +185,6 @@ impl Revision {
                 .try_into()
                 .map_err(io::Error::other)?,
             committer: (&c.committer).into(),
-            history,
             metadata_id,
             headers: vec![],
             signature: None,
@@ -244,12 +222,37 @@ impl Revision {
         })
     }
 }
-impl From<&Commit> for Metadata {
-    fn from(c: &Commit) -> Self {
-        Self {
-            message: c.description.as_bytes().into(),
-            author: (&c.author).into(),
-            additional_authors: vec![],
-        }
-    }
+
+/// A backend that uses the commit IDs found in Garnet revisions.
+pub trait NativeBackend: garnet_core::JjBackend<CommitId = crate::ids::CommitId> {}
+impl<B: garnet_core::JjBackend<CommitId = crate::ids::CommitId>> NativeBackend for B {}
+
+/// Sorted byte-name and canonical value in a single logical directory.
+#[derive(
+    Debug,
+    Clone,
+    Eq,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub struct DirectoryRow {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum DirectoryIndex {
+    Content,
+    History,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum DirectoryQuery {
+    /// Return zero or one matching entry (bytewise filename order).
+    Name(Vec<u8>),
+    /// At most `limit` entries, starting at zero-based ordinal `start`.
+    Range { start: u64, limit: u32 },
 }

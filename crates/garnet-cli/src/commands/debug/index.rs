@@ -36,8 +36,7 @@ pub async fn cmd_debug_index(
     let op = command.resolve_operation(ui, repo_loader, workspace.workspace_name())?;
     let stats = command
         .workspace_loader()?
-        .repository()
-        .index_admin(op.id().clone(), garnet_repo::index::IndexAction::Inspect)
+        .index_admin(op.id().clone(), garnet_store::index::IndexAction::Inspect)
         .await
         .map_err(user_error)?;
     writeln!(ui.stdout(), "=== Commits ===")?;

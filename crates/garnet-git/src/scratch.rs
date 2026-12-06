@@ -1,5 +1,4 @@
 //! Scratch repositories contain only Git-facing objects; caches may be deleted.
-use garnet_repo::records::CommitAliases;
 use gix::hash::Kind as ObjectFormat;
 use jj_lib::store::Store;
 use std::{
@@ -7,22 +6,15 @@ use std::{
     sync::Arc,
 };
 
-pub struct GitBridge {
+pub struct GitBridge<R> {
     pub(crate) store: Arc<Store>,
-    pub(crate) aliases: Arc<dyn CommitAliases>,
-    pub(crate) writer: Arc<dyn garnet_repo::BaseObjectWriter>,
+    pub(crate) objects: Arc<R>,
     path: PathBuf,
 }
-impl GitBridge {
-    pub fn from_repository(
-        path: &Path,
-        store: Arc<Store>,
-        aliases: Arc<dyn CommitAliases>,
-        writer: Arc<dyn garnet_repo::BaseObjectWriter>,
-    ) -> Self {
+impl<R: garnet_store::native::NativeBackend + garnet_core::AliasStore> GitBridge<R> {
+    pub fn from_repository(path: &Path, store: Arc<Store>, objects: Arc<R>) -> Self {
         Self {
-            aliases,
-            writer,
+            objects,
             store,
             path: path.into(),
         }

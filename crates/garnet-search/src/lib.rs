@@ -1,24 +1,23 @@
 //! A disposable SQLite index shared by search sessions for one repository.
 //! Immutable directories and blobs are ingested once, even across history.
+mod ids;
 mod ingest;
 mod query;
 #[cfg(test)]
 mod scale_test;
 use async_trait::async_trait;
-use garnet_repo::{Result, search::*, session::Heads};
+mod types;
+use garnet_core::Result;
+pub use ids::{SearchChangeId, SearchCommitId};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub use types::*;
 type RawHeadHandle = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
-use jj_lib::{
-    backend::CommitId,
-    object_id::ObjectId as _,
-    op_store::OpStore,
-    store::Store,
-};
+use jj_lib::{backend::CommitId, object_id::ObjectId as _, op_store::OpStore, store::Store};
 use rusqlite::Connection;
 
 #[derive(Debug)]
@@ -114,7 +113,7 @@ impl Index {
                 tokio::runtime::Handle::current().block_on(ingest::build(&mut db, store, id, kind))
             })
             .await
-            .map_err(garnet_repo::Error::from)
+            .map_err(garnet_core::Error::from)
             .and_then(|r| r);
             let mut jobs = index.jobs.lock().unwrap();
             match result {
@@ -137,11 +136,9 @@ pub struct Bound {
     store: Arc<Store>,
 }
 impl Bound {
-    async fn root(&self, explicit: Option<&str>) -> Result<CommitId> {
+    async fn root(&self, explicit: Option<SearchCommitId>) -> Result<CommitId> {
         if let Some(id) = explicit {
-            return CommitId::try_from_hex(id)
-                .filter(|i| i.as_bytes().len() == self.store.commit_id_length())
-                .ok_or_else(|| "expected full commit ID".into());
+            return Ok(id.into_jj());
         }
         let heads = self.heads.get_op_heads().await?;
         let [op] = heads.as_slice() else {
@@ -161,19 +158,20 @@ impl Bound {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let db = index.connect()?;
+            let root_id = SearchCommitId::try_from(&id)?;
             let root = id.hex();
             let complete = index.ready(&db, store, id, kind)?;
             if !complete && (kind != Kind::History || !ingest::covered(&db, &root, Kind::Tree)?) {
-                return Ok(Page::Indexing { root });
+                return Ok(Page::Indexing { root: root_id });
             }
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             db.progress_handler(2000, Some(move || std::time::Instant::now() > deadline))?;
             let (hits, more) = f(&db, &root, complete)?;
             if hits.is_empty() && !complete {
-                return Ok(Page::Indexing { root });
+                return Ok(Page::Indexing { root: root_id });
             }
             Ok(Page::Ready {
-                root,
+                root: root_id,
                 hits,
                 more: more || !complete,
             })
@@ -185,22 +183,22 @@ impl Bound {
 impl Batches for Bound {
     async fn file_batch(&self, q: FileQuery) -> Result<Page<FileHit>> {
         let (id, k) = match &q.scope {
-            Scope::Checkout => (None, Kind::Tree),
-            Scope::Commit(id) => (Some(id.as_str()), Kind::Tree),
-            Scope::History { from } => (from.as_deref(), Kind::History),
+            Scope::Workspace => (None, Kind::Tree),
+            Scope::Commit(id) => (Some(*id), Kind::Tree),
+            Scope::History { from } => (*from, Kind::History),
         };
         let root = self.root(id).await?;
         self.run(root, k, move |db, id, complete| {
             let mut q = q;
             if !complete {
-                q.scope = Scope::Commit(id.into())
+                q.scope = Scope::Commit(id.parse()?)
             }
             query::files(db, id, q)
         })
         .await
     }
     async fn commit_batch(&self, q: CommitQuery) -> Result<Page<CommitHit>> {
-        let root = self.root(q.from.as_deref()).await?;
+        let root = self.root(q.from).await?;
         self.run(root, Kind::Metadata, move |db, id, _| {
             query::commits(db, id, q)
         })

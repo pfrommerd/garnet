@@ -1,5 +1,7 @@
 //! Turning the changes made through the mount into a tree.
 
+use futures::io::BufReader;
+use garnet_core::{FileWriter as _, JjBackend, JjId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,7 +25,7 @@ fn failed(message: impl Into<String>) -> BackendError {
 }
 
 /// What a snapshot found at one entry of a changed directory.
-enum Plan {
+enum Plan<B> {
     /// A value that needs nothing written.
     Value(MergedTreeValue),
     /// An ignored path. The tree keeps whatever it has there.
@@ -34,21 +36,21 @@ enum Plan {
         id: Option<FileId>,
         executable: bool,
         copy_id: CopyId,
-        data: Option<Arc<DirtyFile>>,
+        data: Option<Arc<DirtyFile<B>>>,
     },
     Link {
         ino: Ino,
         version: u64,
         target: String,
     },
-    Dir(DirPlan),
+    Dir(DirPlan<B>),
 }
 
-struct DirPlan {
+struct DirPlan<B> {
     ino: Ino,
     version: u64,
     tree: MergedTreeValue,
-    children: Vec<(String, Plan)>,
+    children: Vec<(String, Plan<B>)>,
 }
 
 /// A file or symlink a snapshot wrote.
@@ -60,10 +62,10 @@ struct Written {
     writes: Option<u64>,
 }
 
-impl State {
+impl<B: JjBackend> State<B> {
     /// Describes a directory that has changes in or below it. `changed` is
     /// the dirty nodes and their ancestors.
-    fn plan(&self, ino: Ino, changed: &HashSet<Ino>) -> Option<DirPlan> {
+    fn plan(&self, ino: Ino, changed: &HashSet<Ino>) -> Option<DirPlan<B>> {
         let node = self.inodes.get(&ino)?;
         let Kind::Dir(dir) = &node.kind else {
             return None;
@@ -82,7 +84,7 @@ impl State {
         })
     }
 
-    fn plan_entry(&self, entry: &Entry, changed: &HashSet<Ino>) -> Plan {
+    fn plan_entry(&self, entry: &Entry, changed: &HashSet<Ino>) -> Plan<B> {
         let ino = match entry {
             Entry::Clean { value, .. } => return Plan::Value(value.clone()),
             Entry::Node(ino) => *ino,
@@ -117,7 +119,11 @@ impl State {
 }
 
 /// Lists the files and symlinks a plan needs written, with their paths.
-fn pending<'a>(plan: &'a DirPlan, path: &RepoPathBuf, out: &mut Vec<(RepoPathBuf, &'a Plan)>) {
+fn pending<'a, B>(
+    plan: &'a DirPlan<B>,
+    path: &RepoPathBuf,
+    out: &mut Vec<(RepoPathBuf, &'a Plan<B>)>,
+) {
     for (name, child) in &plan.children {
         let Ok(name) = RepoPathComponent::new(name) else {
             continue;
@@ -130,11 +136,11 @@ fn pending<'a>(plan: &'a DirPlan, path: &RepoPathBuf, out: &mut Vec<(RepoPathBuf
     }
 }
 
-async fn write(
+async fn write<B: JjBackend>(
     store: &Arc<Store>,
-    raw: &dyn garnet_repo::RawBackend,
+    raw: &B,
     path: RepoPathBuf,
-    plan: &Plan,
+    plan: &Plan<B>,
 ) -> BackendResult<Written> {
     match plan {
         Plan::File {
@@ -151,16 +157,17 @@ async fn write(
                         .freeze()
                         .await
                         .map_err(|err| failed(format!("cannot read written contents: {err}")))?;
-                    let base = id
-                        .as_ref()
-                        .and_then(garnet_repo::blob_reference)
-                        .map(|(id, _)| id);
+                    let like = id.as_ref().map(|id| JjId::from_jj(id.clone()));
                     let size = contents.size;
-                    let id = raw
-                        .write_sized_blob(&mut contents, size, base.as_ref())
-                        .await
+                    let stored = async {
+                        let mut file = raw.write_file(&path, like.as_ref(), Some(size)).await?;
+                        let contents = BufReader::with_capacity(1 << 18, &mut contents);
+                        futures::io::copy_buf(contents, &mut file).await?;
+                        Ok::<_, garnet_core::Error>(file.finish().await?)
+                    };
+                    let id = (stored.await)
                         .map_err(|err| failed(format!("cannot write file: {err}")))?;
-                    (id, Some(contents.writes))
+                    (id.into_jj(), Some(contents.writes))
                 }
                 (None, Some(id)) => (id.clone(), None),
                 (None, None) => (store.write_file(&path, &mut &[][..]).await?, None),
@@ -203,7 +210,7 @@ struct Emit<'a> {
 impl Emit<'_> {
     /// Visits `plan`, the root directory, and the changed directories below
     /// it. `origin` is what the tree being built on has at the root.
-    async fn dirs(&mut self, plan: &DirPlan, origin: MergedTreeValue) -> BackendResult<()> {
+    async fn dirs<B>(&mut self, plan: &DirPlan<B>, origin: MergedTreeValue) -> BackendResult<()> {
         let mut pending = vec![(plan, RepoPathBuf::root(), origin)];
         while let Some((plan, path, origin)) = pending.pop() {
             if plan.tree != origin {
@@ -249,7 +256,7 @@ impl Emit<'_> {
     }
 }
 
-impl Filesystem {
+impl<B: garnet_core::RepositoryExt> Filesystem<B> {
     /// Marks nodes that are waiting for their first snapshot as local if
     /// the ignore rules now cover them. The rules may have been written
     /// after the files, and jj, too, decides when it snapshots.

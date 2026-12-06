@@ -16,10 +16,10 @@ use std::collections::HashSet;
 use std::io::BufRead as _;
 use std::path::Path;
 
+use crate::session::mounted;
 use clap::FromArgMatches as _;
 use clap::builder::StyledStr;
 use clap_complete::CompletionCandidate;
-use garnet_api::client::workspace_loader_factory as default_workspace_loader_factory;
 use indoc::indoc;
 use itertools::Itertools as _;
 use jj_lib::config::ConfigNamePathBuf;
@@ -1224,8 +1224,7 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
         .map_err(user_error)?;
     // No config migration for completion. Simply ignore deprecated variables.
     let mut config_env = ConfigEnv::from_environment();
-    let maybe_cwd_workspace_loader =
-        default_workspace_loader_factory().create(find_workspace_dir(&cwd));
+    let maybe_cwd_workspace_loader = mounted(find_workspace_dir(&cwd));
     config_env.reload_system_config(&mut raw_config).ok();
     config_env.reload_user_config(&mut raw_config).ok();
     if let Ok(loader) = &maybe_cwd_workspace_loader {
@@ -1250,7 +1249,7 @@ fn get_jj_command() -> Result<(JjBuilder, UserSettings), CommandError> {
 
     if let Some(repository) = args.repository {
         // Try to update repo-specific config on a best-effort basis.
-        if let Ok(loader) = default_workspace_loader_factory().create(&cwd.join(&repository)) {
+        if let Ok(loader) = mounted(&cwd.join(&repository)) {
             config_env.reset_repo_path(loader.repo_path());
             config_env.reload_repo_config(&ui, &mut raw_config).ok();
             config_env.reset_workspace_path(loader.workspace_root());

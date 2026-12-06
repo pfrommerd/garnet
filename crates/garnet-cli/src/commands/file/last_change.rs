@@ -32,38 +32,15 @@ pub(super) async fn run(
     let ws = command.workspace_helper(ui).await?;
     let commit = ws.resolve_single_rev(ui, &args.revision).await?;
     let path = ws.parse_file_path(&args.path)?;
-    let changed = if let Some((parent, name)) = path.split() {
-        let objects = command.workspace_loader()?.repository().aliases();
-        let tree = commit.tree();
-        let value = if let Some(root) = tree.tree_ids().as_resolved() {
-            jj_lib::merge::Merge::resolved(
-                garnet_store::content_archive::lookup_path(objects.as_ref(), root, &path)
-                    .await
-                    .map_err(user_error)?,
-            )
-        } else {
-            tree.path_value(&path).await?
-        };
-        if value.is_absent() {
-            return Err(user_error(format!("No such path: {}", args.path)));
-        }
-        let kind = if args.content {
-            garnet_repo::history::Origin::Content
-        } else {
-            garnet_repo::history::Origin::Path
-        };
-        garnet_repo::history::last_changes(
-            Some(objects.as_ref()),
-            &commit,
-            parent,
-            &[(name.as_internal_str(), &value)],
-            kind,
-        )
-        .await?
-        .remove(0)
+    let kind = if args.content {
+        garnet_core::graph_index::Origin::Content
     } else {
-        garnet_repo::history::root_change(&commit).await?
+        garnet_core::graph_index::Origin::Path
     };
-    writeln!(ui.stdout(), "{}", changed.id().hex())?;
+    let changed = (command.workspace_loader()?)
+        .last_change(commit.id(), &path, kind)
+        .await?
+        .ok_or_else(|| user_error(format!("No such path: {}", args.path)))?;
+    writeln!(ui.stdout(), "{}", changed.hex())?;
     Ok(())
 }

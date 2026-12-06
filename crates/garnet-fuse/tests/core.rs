@@ -48,7 +48,7 @@ fn settings() -> UserSettings {
 struct Fixture {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
-    fs: Filesystem,
+    fs: Filesystem<garnet_store::repository::StoreRepository>,
 }
 
 /// A filesystem over the empty tree of a fresh in-memory store.
@@ -68,12 +68,9 @@ async fn fixture() -> Fixture {
     let store = opened.repo.store().clone();
     let fs = Filesystem::new(
         store.empty_merged_tree(),
-        Arc::new(
-            store
-                .backend_impl::<garnet_store::S3Backend>()
-                .unwrap()
-                .clone(),
-        ),
+        garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&store)
+            .unwrap()
+            .clone(),
         dir.path().join("scratch"),
         false,
     );
@@ -194,15 +191,25 @@ async fn clean_mtimes_follow_history_even_when_checkout_bytes_do_not_change() {
         f.fs.lookup(lib.ino, "a").await.unwrap().mtime,
         Duration::from_secs(1)
     );
-    let paths = garnet_repo::history::indexed_origins(
-        Some(f.store.backend_impl::<garnet_store::S3Backend>().unwrap()),
-        &renamed,
-        RepoPath::from_internal_string("lib").unwrap(),
-        garnet_repo::history::Origin::Path,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let paths: std::collections::BTreeMap<_, _> = {
+        use futures::TryStreamExt as _;
+        use garnet_core::{RepositoryExt as _, graph_index::GraphIndex as _};
+        garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&f.store)
+            .unwrap()
+            .root_index()
+            .await
+            .unwrap()
+            .last_changes_in(
+                &renamed.id().into(),
+                RepoPath::from_internal_string("lib").unwrap(),
+                garnet_core::graph_index::Origin::Path,
+                None,
+            )
+            .map_ok(|(name, id)| (name.as_internal_str().to_owned(), id.0))
+            .try_collect()
+            .await
+            .unwrap()
+    };
     assert_eq!(&paths["a"], renamed.id());
     f.fs.check_out_commit(b.clone()).await.unwrap();
     let dir = f.fs.lookup(ROOT_INO, "src").await.unwrap();
@@ -655,12 +662,9 @@ async fn a_read_only_filesystem_refuses_changes() {
     let tree = f.fs.snapshot().await.unwrap();
     f.fs.replace_attachment(
         tree,
-        Arc::new(
-            f.store
-                .backend_impl::<garnet_store::S3Backend>()
-                .unwrap()
-                .clone(),
-        ),
+        garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&f.store)
+            .unwrap()
+            .clone(),
         true,
     );
     let fs = &f.fs;

@@ -62,7 +62,7 @@ a git remote for archival and restoration.
 
 | Crate | Role |
 |---|---|
-| `garnet-repo` | Repository/workspace interfaces and generic jj `RepoLoader` adapter |
+| `garnet-core` | Repository/workspace interfaces and generic jj `RepoLoader` adapter |
 | `garnet-store` | `S3Backend` and `S3OpStore` implement jj’s backend and operation store. Owns object formats, packs and mmap cache; provides ranged file reads to FUSE. |
 | `garnet-acl` | `.owner` file parsing and evaluation, signing keys and commit signatures. No I/O, no enforcement |
 | `garnet-agents` | Agent profiles under `.agents/<username>/` (`info.kdl`, `icon.png`), read from a revision. Planned: `keys.kdl`, and the username-to-keys map that `garnet-acl` evaluates agent subjects against |
@@ -250,7 +250,7 @@ of standalone copies are not implemented.
   field representations; no rkyv envelopes cross the socket. Whole-file
   RPCs are limited by the frame size. Requests are multiplexed; `hello`
   checks the protocol version. Inside the daemon, FUSE obtains owning
-  slices of immutable file data via `garnet_repo::RawBackend`.
+  slices of immutable file data via `garnet_core::RawBackend`.
 - The command line has no direct access to the object store. `garnet-api`
   implements jj-lib's traits on top of the service, and its workspace loader
   assembles them into an ordinary jj `Workspace`:

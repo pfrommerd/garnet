@@ -65,7 +65,6 @@ pub(crate) fn cmd_web(
         return Err(user_error("The web browser does not accept --at-operation"));
     }
     let session = command.workspace_loader()?;
-    let repository = session.repository();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -92,13 +91,8 @@ pub(crate) fn cmd_web(
             writeln!(out, "http://{authority}/")?;
             out.flush()?;
         }
-        garnet_web::serve(
-            listener,
-            authority,
-            repository,
-            command.settings().clone(),
-        )
-        .await
-        .map_err(user_error)
+        (session.serve_web(listener, authority, command.settings().clone()))
+            .await
+            .map_err(user_error)
     })
 }

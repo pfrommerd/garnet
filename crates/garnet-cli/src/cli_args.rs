@@ -68,7 +68,13 @@ pub struct GlobalArgs {
     pub repository: Option<String>,
 
     /// Operate directly on a Garnet store, without a mounted checkout
-    #[arg(long, short = 'S', global = true, value_name = "URL", conflicts_with = "repository")]
+    #[arg(
+        long,
+        short = 'S',
+        global = true,
+        value_name = "URL",
+        conflicts_with = "repository"
+    )]
     pub store: Option<String>,
 
     /// Select a workspace by name or ID without switching the mount

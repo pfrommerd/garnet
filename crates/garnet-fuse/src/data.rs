@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use garnet_repo::{BlobId, RawBackend, RawBlob};
+use futures::future::BoxFuture;
+use garnet_core::{JjBackend, JjId, MappedFile};
 use jj_lib::backend::FileId;
+use jj_lib::repo_path::RepoPathBuf;
 
 use tokio::sync::{OnceCell, RwLock, RwLockReadGuard};
 
@@ -24,23 +26,36 @@ fn other(err: impl std::fmt::Display) -> io::Error {
     io::Error::other(err.to_string())
 }
 
-/// A file's contents as stored. Opened on first read and kept for ranged
-/// reads afterwards.
-pub(crate) struct Blob {
-    store: Arc<dyn RawBackend>,
-    id: BlobId,
-    size: u64,
-    reader: OnceCell<Arc<dyn RawBlob>>,
+/// Ranged reads of a stored file, whatever the backend maps it as.
+trait Mapping: Send + Sync {
+    fn map(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Vec<bytes::Bytes>>>;
+}
+impl<M: MappedFile> Mapping for M {
+    fn map(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Vec<bytes::Bytes>>> {
+        Box::pin(MappedFile::map(self, range))
+    }
 }
 
-impl Blob {
-    pub fn new(store: Arc<dyn RawBackend>, id: &FileId) -> io::Result<Arc<Self>> {
-        let (id, size) = garnet_repo::blob_reference(id).ok_or_else(|| other("invalid file ID"))?;
+/// A file's contents as stored. Mapped on first read and kept for ranged
+/// reads afterwards.
+pub(crate) struct Blob<B> {
+    store: Arc<B>,
+    path: RepoPathBuf,
+    id: FileId,
+    size: u64,
+    mapped: OnceCell<Box<dyn Mapping>>,
+}
+
+impl<B: JjBackend> Blob<B> {
+    pub fn new(store: Arc<B>, path: RepoPathBuf, id: &FileId) -> io::Result<Arc<Self>> {
+        let size = (store.file_size(&JjId::from_jj(id.clone())))
+            .ok_or_else(|| other("invalid file ID"))?;
         Ok(Arc::new(Self {
             store,
-            id,
+            path,
+            id: id.clone(),
             size,
-            reader: OnceCell::new(),
+            mapped: OnceCell::new(),
         }))
     }
 
@@ -48,23 +63,24 @@ impl Blob {
         self.size
     }
 
-    /// Reads `range`, clamped to the blob, into `out`.
+    /// Reads `range`, clamped to the file, into `out`.
     pub async fn read(&self, range: Range<u64>, out: &mut Vec<u8>) -> io::Result<()> {
         let range = range.start.min(self.size)..range.end.min(self.size);
         if range.is_empty() {
             return Ok(());
         }
-        let reader = self
-            .reader
+        let mapped = self
+            .mapped
             .get_or_try_init(|| async {
-                let reader = self.store.open_blob(&self.id).await?;
-                if reader.size() != self.size {
+                let id = JjId::from_jj(self.id.clone());
+                let mapped = self.store.map_file(&self.path, &id).await.map_err(other)?;
+                if mapped.size() != self.size {
                     return Err(other("file size does not match its ID"));
                 }
-                Ok(reader)
+                Ok(Box::new(mapped) as Box<dyn Mapping>)
             })
             .await?;
-        for part in reader.map_range(range).await.map_err(other)? {
+        for part in mapped.map(range).await? {
             out.extend_from_slice(&part);
         }
         Ok(())
@@ -136,12 +152,12 @@ impl Scratch {
     }
 
     /// An empty file with no stored contents.
-    pub fn empty(&self) -> io::Result<Arc<DirtyFile>> {
+    pub fn empty<B: JjBackend>(&self) -> io::Result<Arc<DirtyFile<B>>> {
         self.over(None)
     }
 
     /// A file that starts out with the contents of `base`.
-    pub fn over(&self, base: Option<Arc<Blob>>) -> io::Result<Arc<DirtyFile>> {
+    pub fn over<B: JjBackend>(&self, base: Option<Arc<Blob<B>>>) -> io::Result<Arc<DirtyFile<B>>> {
         let space = self.space()?;
         let file = tempfile::NamedTempFile::new_in(space.dir.path())?;
         let size = base.as_ref().map_or(0, |blob| blob.size());
@@ -163,26 +179,26 @@ impl Scratch {
 
 /// Contents that differ from the store. Blocks never written are still read
 /// from the base blob; the rest live in a sparse local file.
-pub(crate) struct DirtyFile {
+pub(crate) struct DirtyFile<B> {
     size: AtomicU64,
     /// Writers that have the file but may not have written yet.
     pending: AtomicU64,
     /// Completed changes, so a snapshot can tell whether it is still current.
     writes: AtomicU64,
-    io: RwLock<Io>,
+    io: RwLock<Io<B>>,
 }
 
-struct Io {
+struct Io<B> {
     path: tempfile::TempPath,
     _space: Arc<ScratchSpace>,
-    base: Option<Arc<Blob>>,
+    base: Option<Arc<Blob<B>>>,
     /// Bytes of the base that are still part of the file. Only shrinks.
     base_len: u64,
     /// Which blocks below `base_len` have been copied into `file`.
     present: Vec<bool>,
 }
 
-impl Io {
+impl<B: JjBackend> Io<B> {
     fn open_write(&self) -> io::Result<File> {
         File::options().read(true).write(true).open(&self.path)
     }
@@ -206,7 +222,7 @@ impl Io {
     }
 }
 
-impl DirtyFile {
+impl<B: JjBackend> DirtyFile<B> {
     pub fn size(&self) -> u64 {
         self.size.load(Ordering::Acquire)
     }
@@ -296,7 +312,7 @@ impl DirtyFile {
 
     /// Brings the whole file local and returns a reader over it. Writers wait
     /// until the reader is dropped, so what it reads is one consistent state.
-    pub async fn freeze(&self) -> io::Result<Frozen<'_>> {
+    pub async fn freeze(&self) -> io::Result<Frozen<'_, B>> {
         let mut io = self.io.write().await;
         let file = io.open_write()?;
         for block in 0..io.base_len.div_ceil(BLOCK) {
@@ -317,10 +333,10 @@ impl DirtyFile {
 /// The right to change a [`DirtyFile`]. Taken under the filesystem's state
 /// lock, so a snapshot that sees none outstanding knows no write is on its
 /// way to a file it is about to drop.
-pub(crate) struct Writer(Arc<DirtyFile>);
+pub(crate) struct Writer<B>(Arc<DirtyFile<B>>);
 
-impl Writer {
-    pub fn new(file: Arc<DirtyFile>) -> Self {
+impl<B: JjBackend> Writer<B> {
+    pub fn new(file: Arc<DirtyFile<B>>) -> Self {
         file.pending.fetch_add(1, Ordering::AcqRel);
         Self(file)
     }
@@ -334,15 +350,15 @@ impl Writer {
     }
 }
 
-impl Drop for Writer {
+impl<B> Drop for Writer<B> {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// A consistent view of a [`DirtyFile`], read from the start.
-pub(crate) struct Frozen<'a> {
-    _guard: RwLockReadGuard<'a, Io>,
+pub(crate) struct Frozen<'a, B> {
+    _guard: RwLockReadGuard<'a, Io<B>>,
     file: File,
     /// The file's change count when it was frozen.
     pub writes: u64,
@@ -350,7 +366,7 @@ pub(crate) struct Frozen<'a> {
     offset: u64,
 }
 
-impl futures::io::AsyncRead for Frozen<'_> {
+impl<B> futures::io::AsyncRead for Frozen<'_, B> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,

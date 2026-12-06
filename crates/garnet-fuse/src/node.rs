@@ -64,14 +64,14 @@ pub(crate) struct Dir {
     pub ignores: Option<IgnoreCache>,
 }
 
-pub(crate) struct File {
+pub(crate) struct File<B> {
     /// Contents in the store; `None` for a file never snapshotted.
     pub id: Option<FileId>,
     pub executable: bool,
     pub copy_id: CopyId,
-    pub blob: Option<Arc<Blob>>,
+    pub blob: Option<Arc<Blob<B>>>,
     /// Contents written since the last snapshot.
-    pub data: Option<Arc<DirtyFile>>,
+    pub data: Option<Arc<DirtyFile<B>>>,
 }
 
 pub(crate) struct Link {
@@ -79,15 +79,15 @@ pub(crate) struct Link {
     pub target: Option<String>,
 }
 
-pub(crate) enum Kind {
+pub(crate) enum Kind<B> {
     Dir(Dir),
-    File(File),
+    File(File<B>),
     Link(Link),
     /// A conflict or another value the mount cannot present.
     Other(MergedTreeValue),
 }
 
-pub(crate) struct Inode {
+pub(crate) struct Inode<B> {
     /// `None` once unlinked (and for the root).
     pub parent: Option<Ino>,
     pub name: String,
@@ -101,10 +101,10 @@ pub(crate) struct Inode {
     /// Ignored by `.gitignore`: this node and everything below it stay on
     /// this machine.
     pub local: bool,
-    pub kind: Kind,
+    pub kind: Kind<B>,
 }
 
-impl Inode {
+impl<B> Inode<B> {
     pub fn node_kind(&self) -> NodeKind {
         match &self.kind {
             Kind::Dir(_) => NodeKind::Directory,
@@ -128,7 +128,7 @@ impl Inode {
     }
 }
 
-fn kind_of(value: &MergedTreeValue) -> Kind {
+fn kind_of<B>(value: &MergedTreeValue) -> Kind<B> {
     if value.is_tree() {
         return Kind::Dir(Dir {
             tree: value.clone(),
@@ -166,14 +166,14 @@ pub(crate) fn value_kind(value: &MergedTreeValue) -> NodeKind {
     }
 }
 
-pub(crate) struct State {
+pub(crate) struct State<B> {
     pub history: Option<jj_lib::commit::Commit>,
     pub root_time: Option<Duration>,
     pub directory_times: HashMap<RepoPathBuf, BTreeMap<String, Duration>>,
     pub explicit_times: HashMap<RepoPathBuf, Duration>,
     /// Pending mount renames, until the new signed snapshot takes over.
     pub time_renames: Vec<(RepoPathBuf, RepoPathBuf, bool)>,
-    pub raw: Arc<dyn garnet_repo::RawBackend>,
+    pub raw: Arc<B>,
     /// Bumped when the mount is pointed at another workspace; inodes from
     /// before are gone.
     pub generation: u64,
@@ -182,13 +182,13 @@ pub(crate) struct State {
     pub base: MergedTree,
     /// The tree the inodes were built from.
     pub visible: MergedTree,
-    pub inodes: HashMap<Ino, Inode>,
+    pub inodes: HashMap<Ino, Inode<B>>,
     next: Ino,
     /// Nodes that differ from `visible` and belong in the next snapshot.
     pub dirty: HashSet<Ino>,
 }
 
-impl State {
+impl<B: garnet_core::JjBackend> State<B> {
     pub fn select_history(&mut self, commit: Option<jj_lib::commit::Commit>) {
         if self.history.as_ref().map(|c| c.id()) != commit.as_ref().map(|c| c.id()) {
             self.directory_times.clear();
@@ -212,7 +212,7 @@ impl State {
         }
         Some(path)
     }
-    pub fn new(tree: MergedTree, raw: Arc<dyn garnet_repo::RawBackend>, read_only: bool) -> Self {
+    pub fn new(tree: MergedTree, raw: Arc<B>, read_only: bool) -> Self {
         let mut state = Self {
             history: None,
             root_time: None,
@@ -259,11 +259,11 @@ impl State {
         );
     }
 
-    pub fn node(&self, ino: Ino) -> FsResult<&Inode> {
+    pub fn node(&self, ino: Ino) -> FsResult<&Inode<B>> {
         self.inodes.get(&ino).ok_or(libc::ESTALE)
     }
 
-    pub fn node_mut(&mut self, ino: Ino) -> FsResult<&mut Inode> {
+    pub fn node_mut(&mut self, ino: Ino) -> FsResult<&mut Inode<B>> {
         self.inodes.get_mut(&ino).ok_or(libc::ESTALE)
     }
 
@@ -290,7 +290,7 @@ impl State {
         self.dir_mut(ino)?.entries.as_mut().ok_or(libc::EIO)
     }
 
-    pub fn file(&self, ino: Ino) -> FsResult<&File> {
+    pub fn file(&self, ino: Ino) -> FsResult<&File<B>> {
         match &self.node(ino)?.kind {
             Kind::File(file) => Ok(file),
             Kind::Dir(_) => Err(libc::EISDIR),
@@ -299,7 +299,7 @@ impl State {
         }
     }
 
-    pub fn file_mut(&mut self, ino: Ino) -> FsResult<&mut File> {
+    pub fn file_mut(&mut self, ino: Ino) -> FsResult<&mut File<B>> {
         match &mut self.node_mut(ino)?.kind {
             Kind::File(file) => Ok(file),
             Kind::Dir(_) => Err(libc::EISDIR),
@@ -369,7 +369,10 @@ impl State {
             Kind::File(file) => {
                 let size = match (&file.data, &file.id) {
                     (Some(data), _) => data.size(),
-                    (None, Some(id)) => garnet_repo::blob_reference(id).ok_or(libc::EIO)?.1,
+                    (None, Some(id)) => {
+                        let id = garnet_core::JjId::from_jj(id.clone());
+                        self.raw.file_size(&id).ok_or(libc::EIO)?
+                    }
                     (None, None) => 0,
                 };
                 (if file.executable { 0o755 } else { 0o644 }, size)
@@ -386,7 +389,7 @@ impl State {
         })
     }
 
-    pub fn insert(&mut self, parent: Ino, name: &str, kind: Kind, mtime: Duration) -> Ino {
+    pub fn insert(&mut self, parent: Ino, name: &str, kind: Kind<B>, mtime: Duration) -> Ino {
         let ino = self.next;
         self.next += 1;
         self.inodes.insert(

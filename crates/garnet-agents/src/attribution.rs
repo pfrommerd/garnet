@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use garnet_acl::Key;
-use garnet_repo::{Result, native, records::NativeObjects};
+use garnet_core::Result;
+use garnet_core::{JjBackend, JjId};
+use garnet_store::native;
 use jj_lib::{
     backend::{SecureSig, Signature},
     commit::Commit,
@@ -51,21 +53,19 @@ impl Roster {
     }
 
     /// Resolve author credits by email and the signer by a verified SSH signature.
-    pub async fn attribute(
+    pub async fn attribute<B: JjBackend>(
         &self,
         commit: &Commit,
-        records: Option<&dyn NativeObjects>,
+        records: Option<&B>,
     ) -> Result<Attribution> {
         let signature = commit.store_commit().secure_sig.as_ref();
-        let native_credits = match (records, signature) {
-            (Some(records), Some(sig)) if native::Revision::is_native(&sig.data) => {
-                let revision = native::Revision::decode(&sig.data)?;
-                records
-                    .read_meta(revision.metadata_id)
-                    .await?
-                    .additional_authors
+        let native_credits = match records {
+            Some(records) => {
+                let id = JjId::from_jj(commit.id().clone());
+                let metadata = records.read_metadata(&id).await?;
+                metadata.map_or_else(Vec::new, |m| m.additional_authors)
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
         Ok(self.resolve(
             commit.author(),

@@ -20,18 +20,23 @@ async fn issue_ids(
     links: &Links,
     query: &Query,
 ) -> Result<std::collections::BTreeSet<String>> {
-    let engine = app_context::<Sources>(cx)
-        .workspace(&links.workspace)
-        .await?;
-    garnet_issues::matching_ids(engine.as_ref(), &links.id, query)
+    let engine = app_context::<Sources>(cx).workspace_search(&links.workspace)?;
+    garnet_issues::matching_ids(&engine, &links.id, query)
         .await
         .map_err(|e| bad_request(e.to_string()).into())
 }
 
-pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>, commit: &Commit, links: &Links) -> Result {
+pub(super) async fn page(
+    cx: &Cx,
+    repo: Option<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>,
+    commit: &Commit,
+    links: &Links,
+) -> Result {
     let workspace = &links.workspace;
     let base = links.route("/issues", &[]);
-    let (action_path, scoped) = base.split_once('?').map_or((base.as_str(),false), |(p,_)| (p,true));
+    let (action_path, scoped) = base
+        .split_once('?')
+        .map_or((base.as_str(), false), |(p, _)| (p, true));
     let url = |id: &str, action: &str| {
         links.route(
             "/issues",
@@ -44,7 +49,9 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
     let new = query(cx, "new").is_some();
     let id = query(cx, "id").unwrap_or_default();
     if new || !id.is_empty() {
-        if repo.is_none() && (new || query(cx,"edit").is_some()) { return Err(bad_request("Select a workspace to edit issues").into()); }
+        if repo.is_none() && (new || query(cx, "edit").is_some()) {
+            return Err(bad_request("Select a workspace to edit issues").into());
+        }
         let doc = if new {
             IssueDocument::default()
         } else {
@@ -69,11 +76,19 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
         let attribution = repository::local_query({
             let (commit, id, doc) = (commit.clone(), id.clone(), doc.clone());
             move || async move {
-                Ok(garnet_issues::history::attribution(&repo, &commit, &id, doc).await
-                    .map_err(|e| bad_request(e.to_string()))?)
+                Ok(
+                    garnet_issues::history::attribution(&repo, &commit, &id, doc)
+                        .await
+                        .map_err(|e| bad_request(e.to_string()))?,
+                )
             }
-        }).await?;
-        let (state_action, state_label) = if doc.closed { ("reopen", "Reopen issue") } else { ("close", "Close issue") };
+        })
+        .await?;
+        let (state_action, state_label) = if doc.closed {
+            ("reopen", "Reopen issue")
+        } else {
+            ("close", "Close issue")
+        };
         return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(&doc.title)).await?)<div class="issue-actions"><a class="button" href=(url(&id,"edit"))>"Edit issue"</a>
             <form id="issue-state-form" method="post" action="/issues">(hidden(cx,links,&id).await?)button(attrs: attributes! { name="action" value=(state_action) }, (state_label))</form>
         </div></div>
@@ -106,7 +121,9 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
     } else {
         None
     };
-    let ids = garnet_issues::ids(commit).await.map_err(|e| bad_request(e.to_string()))?;
+    let ids = garnet_issues::ids(commit)
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
     let mut authors = std::collections::BTreeSet::new();
     let mut available_tags = std::collections::BTreeMap::new();
     let mut rows = vec![];
@@ -115,10 +132,23 @@ pub(super) async fn page(cx: &Cx, repo: Option<std::sync::Arc<jj_lib::repo::Read
         let doc = if filtered && workspace.is_empty() {
             document(commit, id).await?
         } else {
-            let Some(doc) = garnet_issues::issue_description(commit, id).await.map_err(|e| bad_request(e.to_string()))? else { continue; };
+            let Some(doc) = garnet_issues::issue_description(commit, id)
+                .await
+                .map_err(|e| bad_request(e.to_string()))?
+            else {
+                continue;
+            };
             doc
         };
-        if filtered && workspace.is_empty() && ![&doc.title,&doc.description].into_iter().chain(doc.comments.iter().map(|c| &c.body)).any(|s| s.to_lowercase().contains(&q.text.to_lowercase())) { continue; }
+        if filtered
+            && workspace.is_empty()
+            && ![&doc.title, &doc.description]
+                .into_iter()
+                .chain(doc.comments.iter().map(|c| &c.body))
+                .any(|s| s.to_lowercase().contains(&q.text.to_lowercase()))
+        {
+            continue;
+        }
         if !doc.author.is_empty() {
             authors.insert(doc.author.clone());
         }

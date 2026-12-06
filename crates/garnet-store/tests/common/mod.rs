@@ -148,3 +148,29 @@ pub async fn read_file(repo: &Arc<ReadonlyRepo>, tree: &MergedTree, path: &str) 
     reader.read_to_string(&mut out).await.unwrap();
     Some(out)
 }
+
+/// The commit that last changed each child of `dir`, as `at` sees it.
+#[allow(dead_code)]
+pub async fn origins(
+    repo: &ReadonlyRepo,
+    at: &Commit,
+    dir: &RepoPath,
+    kind: garnet_core::graph_index::Origin,
+) -> std::collections::BTreeMap<String, jj_lib::backend::CommitId> {
+    use futures::TryStreamExt as _;
+    use garnet_core::graph_index::{GraphIndex as _, GraphIndexStore as _};
+    objects(repo)
+        .index_at_operation(repo.operation())
+        .await
+        .unwrap()
+        .last_changes_in(&at.id().into(), dir, kind, None)
+        .map_ok(|(name, id)| (name.as_internal_str().to_owned(), id.0))
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// The Garnet repository behind a jj repository.
+pub fn objects(repo: &ReadonlyRepo) -> &Arc<garnet_store::repository::StoreRepository> {
+    garnet_core::Jj::of(repo.store()).expect("Garnet backend")
+}

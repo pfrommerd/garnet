@@ -1,45 +1,26 @@
 //! jj commit backend stored in an object store.
 
-use garnet_repo::{
-    native::{HistoryId, MetaId, Metadata},
-    records::NativeObjects,
-};
-use std::pin::Pin;
+use crate::files::{Reader, Writer};
+use crate::native::{MetaId, Metadata};
+use crate::odb::BlobReader;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::content_archive::TreeRecord;
-use async_trait::async_trait;
-use futures::AsyncRead;
-use futures::TryStreamExt as _;
-use futures::stream;
-use futures::stream::BoxStream;
-use jj_lib::backend::Backend;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::BackendResult;
-use jj_lib::backend::ChangeId;
 use jj_lib::backend::Commit;
-use jj_lib::backend::CommitId;
-use jj_lib::backend::CopyHistory;
-use jj_lib::backend::CopyId;
-use jj_lib::backend::CopyRecord;
-use jj_lib::backend::FileId;
-use jj_lib::backend::RelatedCopy;
 use jj_lib::backend::SecureSig;
 use jj_lib::backend::SigningFn;
-use jj_lib::backend::SymlinkId;
-use jj_lib::backend::Tree;
-use jj_lib::backend::TreeId;
 use jj_lib::object_id::ObjectId;
-use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
 use crate::gitfmt;
 use crate::gitfmt::Oid;
+use crate::ids;
 use crate::odb::Kind;
 use crate::odb::Odb;
 use crate::remote::Remote;
-use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow};
 
 /// Commit backend whose objects live in an object store and are addressed by
 /// native commit and tree IDs.
@@ -49,9 +30,9 @@ pub struct S3Backend {
     // jj's write_tree supplies a path and complete entries but no parent ID.
     // A recent version is only a compression hint, never part of tree identity.
     tree_bases: Arc<std::sync::Mutex<std::collections::VecDeque<(RepoPathBuf, Oid)>>>,
-    root_commit_id: CommitId,
-    root_change_id: ChangeId,
-    empty_tree_id: TreeId,
+    root_commit_id: ids::CommitId,
+    root_change_id: ids::ChangeId,
+    empty_tree_id: ids::TreeId,
 }
 
 fn not_found(id: &impl ObjectId) -> BackendError {
@@ -112,9 +93,9 @@ impl S3Backend {
 
     pub fn from_odb(odb: Arc<Odb>) -> Self {
         Self {
-            root_commit_id: CommitId::from_bytes(&[0; 32]),
-            root_change_id: ChangeId::from_bytes(&[0; 16]),
-            empty_tree_id: TreeId::from_bytes(&TreeRecord::empty().id()),
+            root_commit_id: ids::CommitId::from_bytes(&[0; 32]),
+            root_change_id: ids::ChangeId::from_bytes(&[0; 16]),
+            empty_tree_id: ids::TreeId::from_bytes(&TreeRecord::empty().id()),
             tree_bases: Default::default(),
             odb,
         }
@@ -131,7 +112,7 @@ impl S3Backend {
         let mut inherited = Vec::new();
         let mut direct = false;
         for id in &c.predecessors {
-            if id == self.root_commit_id() {
+            if *id == self.root_commit_id.0 {
                 continue;
             }
             let r = self
@@ -200,29 +181,26 @@ impl S3Backend {
     }
 }
 
-#[async_trait]
-impl Backend for S3Backend {
-    fn name(&self) -> &str {
-        Self::NAME
-    }
+impl garnet_core::Backend for S3Backend {
+    type CommitId = ids::CommitId;
+    type ChangeId = ids::ChangeId;
+    type TreeId = ids::TreeId;
+    type FileId = ids::FileId;
+    type SymlinkId = ids::SymlinkId;
+    type Reader = Reader;
+    type Mapped = BlobReader;
+    type Writer = Writer;
+    const NAME: &'static str = S3Backend::NAME;
 
-    fn commit_id_length(&self) -> usize {
-        gitfmt::OID_LEN
-    }
-
-    fn change_id_length(&self) -> usize {
-        gitfmt::CHANGE_ID_LEN
-    }
-
-    fn root_commit_id(&self) -> &CommitId {
+    fn root_commit_id(&self) -> &ids::CommitId {
         &self.root_commit_id
     }
 
-    fn root_change_id(&self) -> &ChangeId {
+    fn root_change_id(&self) -> &ids::ChangeId {
         &self.root_change_id
     }
 
-    fn empty_tree_id(&self) -> &TreeId {
+    fn empty_tree_id(&self) -> &ids::TreeId {
         &self.empty_tree_id
     }
 
@@ -230,54 +208,42 @@ impl Backend for S3Backend {
         64
     }
 
-    async fn read_file(
-        &self,
-        path: &RepoPath,
-        id: &FileId,
-    ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
+    fn file_size(&self, id: &ids::FileId) -> Option<u64> {
+        Some(gitfmt::split_file_id(id).ok()?.1)
+    }
+
+    async fn read_file(&self, path: &RepoPath, id: &ids::FileId) -> BackendResult<Reader> {
+        Ok(Reader::new(self.map_file(path, id).await?))
+    }
+
+    async fn map_file(&self, path: &RepoPath, id: &ids::FileId) -> BackendResult<BlobReader> {
         let file_err = |source: Box<dyn std::error::Error + Send + Sync>| BackendError::ReadFile {
             path: path.to_owned(),
-            id: id.clone(),
+            id: id.0.clone(),
             source,
         };
-        let (oid, _size) = gitfmt::split_file_id(id).map_err(|err| file_err(err.into()))?;
-        let reader = self
-            .odb
-            .open_blob(&oid)
-            .await
+        let (oid, size) = gitfmt::split_file_id(id).map_err(|err| file_err(err.into()))?;
+        let blob = (self.odb.open_blob(&oid).await)
             .map_err(|err| file_err(err.into()))?
             .ok_or_else(|| not_found(id))?;
-        let stream = stream::try_unfold((reader, 0u64), |(reader, offset)| async move {
-            if offset == reader.size() {
-                return Ok::<_, std::io::Error>(None);
-            }
-            let end = reader.batch_end(offset);
-            let parts = reader
-                .read_range(offset..end)
-                .await
-                .map_err(std::io::Error::other)?;
-            Ok(Some((
-                stream::iter(parts.into_iter().map(Ok)),
-                (reader, end),
-            )))
-        });
-        Ok(Box::pin(stream.try_flatten().into_async_read()))
+        if blob.size() != size {
+            return Err(file_err("file size does not match its ID".into()));
+        }
+        Ok(blob)
     }
 
     async fn write_file(
         &self,
         _path: &RepoPath,
-        contents: &mut (dyn AsyncRead + Send + Unpin),
-    ) -> BackendResult<FileId> {
-        let (oid, size) = self
-            .odb
-            .write_blob_stream(contents)
-            .await
-            .map_err(|err| write_err("file", err))?;
-        Ok(gitfmt::make_file_id(&oid, size))
+        like: Option<&ids::FileId>,
+        size: Option<u64>,
+    ) -> BackendResult<Writer> {
+        // An earlier version only helps storage; one that cannot be named is no help.
+        let like = like.and_then(|id| Some(gitfmt::split_file_id(id).ok()?.0));
+        Ok(Writer::new(self.odb.clone(), like, size))
     }
 
-    async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
+    async fn read_symlink(&self, _path: &RepoPath, id: &ids::SymlinkId) -> BackendResult<String> {
         let content = self
             .odb
             .read_kind(&oid_of(id)?, Kind::Blob)
@@ -291,36 +257,18 @@ impl Backend for S3Backend {
         })
     }
 
-    async fn write_symlink(&self, _path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
+    async fn write_symlink(&self, _path: &RepoPath, target: &str) -> BackendResult<ids::SymlinkId> {
         let oid = self
             .odb
             .write_blob(target.as_bytes())
             .await
             .map_err(|err| write_err("symlink", err))?;
-        Ok(SymlinkId::from_bytes(&oid))
+        Ok(ids::SymlinkId::from_bytes(&oid))
     }
 
-    async fn read_copy(&self, _id: &CopyId) -> BackendResult<CopyHistory> {
-        Err(BackendError::Unsupported(
-            "The Garnet backend doesn't support copy tracking".to_owned(),
-        ))
-    }
-
-    async fn write_copy(&self, _copy: &CopyHistory) -> BackendResult<CopyId> {
-        Err(BackendError::Unsupported(
-            "The Garnet backend doesn't support copy tracking".to_owned(),
-        ))
-    }
-
-    async fn get_related_copies(&self, _copy_id: &CopyId) -> BackendResult<Vec<RelatedCopy>> {
-        Err(BackendError::Unsupported(
-            "The Garnet backend doesn't support copy tracking".to_owned(),
-        ))
-    }
-
-    async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
+    async fn read_tree(&self, path: &RepoPath, id: &ids::TreeId) -> BackendResult<ids::Tree> {
         if *id == self.empty_tree_id {
-            return Ok(Tree::default());
+            return Ok(ids::Tree::default());
         }
         let stored = self
             .odb
@@ -328,35 +276,44 @@ impl Backend for S3Backend {
             .await
             .map_err(|err| read_err(id, err))?
             .ok_or_else(|| not_found(id))?;
-        let tree = stored.into_jj().map_err(|err| read_err(id, err))?;
+        let entries = stored.into_jj_entries().map_err(|err| read_err(id, err))?;
+        let tree = ids::Tree::from_jj_entries(entries);
         self.remember_tree(path, oid_of(id)?);
         Ok(tree)
     }
 
-    async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
-        let base = self
-            .tree_bases
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|(p, _)| p.as_ref() == path)
-            .map(|(_, id)| *id);
+    async fn write_tree(
+        &self,
+        path: &RepoPath,
+        contents: ids::Tree,
+        like: Option<&ids::TreeId>,
+    ) -> BackendResult<ids::TreeId> {
+        // jj names no earlier version, so fall back on the last one seen at this path.
+        let remembered = || {
+            let bases = self.tree_bases.lock().unwrap();
+            (bases.iter().rev())
+                .find(|(p, _)| p.as_ref() == path)
+                .map(|(_, id)| *id)
+        };
+        let base = match like {
+            Some(like) => Some(oid_of(like)?),
+            None => remembered(),
+        };
         let oid = self
             .odb
-            .write_jj_tree(contents, base)
+            .write_jj_tree(&contents.into_jj(), base)
             .await
             .map_err(|err| write_err("tree", err))?;
         self.remember_tree(path, oid);
-        Ok(TreeId::from_bytes(&oid))
+        Ok(ids::TreeId::from_bytes(&oid))
     }
 
-    async fn read_commit(&self, id: &CommitId) -> BackendResult<Commit> {
+    async fn read_commit(&self, id: &ids::CommitId) -> BackendResult<ids::Commit> {
         if *id == self.root_commit_id {
-            return Ok(jj_lib::backend::make_root_commit(
-                self.root_change_id.clone(),
-                self.empty_tree_id.clone(),
-            ));
+            return Ok(ids::Commit::from_jj(jj_lib::backend::make_root_commit(
+                self.root_change_id.0.clone(),
+                self.empty_tree_id.0.clone(),
+            )));
         }
         let rev = self.odb.revision(&oid_of(id)?).await.map_err(|e| match e {
             crate::odb::OdbError::MissingRevision => not_found(id),
@@ -367,13 +324,14 @@ impl Backend for S3Backend {
             .metadata(rev.metadata_id)
             .await
             .map_err(|e| read_err(id, e))?;
-        rev.to_jj(&meta).map_err(|e| read_err(id, e))
+        (rev.to_jj(&meta).map(ids::Commit::from_jj)).map_err(|e| read_err(id, e))
     }
     async fn write_commit(
         &self,
-        mut contents: Commit,
-        sign_with: Option<&mut SigningFn>,
-    ) -> BackendResult<(CommitId, Commit)> {
+        contents: ids::Commit,
+        sign_with: Option<&mut SigningFn<'_>>,
+    ) -> BackendResult<(ids::CommitId, ids::Commit)> {
+        let mut contents = contents.into_jj();
         if contents.secure_sig.is_some() && sign_with.is_some() {
             return Err(BackendError::Other("Unexpected pre-signed commit".into()));
         }
@@ -403,9 +361,8 @@ impl Backend for S3Backend {
         let prepared = self
             .prepare_metadata(&contents, signed.as_ref().map(|s| s.metadata_id))
             .await?;
-        let roots = garnet_repo::history::prepare(self, self, &contents).await?;
         let mut native =
-            Revision::from_jj(&contents, roots, prepared.id).map_err(|e| write_err("commit", e))?;
+            Revision::from_jj(&contents, prepared.id).map_err(|e| write_err("commit", e))?;
         if let (Some(sig), Some(signed)) = (&contents.secure_sig, signed) {
             native.headers = signed.headers;
             if native.signing_bytes().map_err(|e| write_err("commit", e))? != sig.data {
@@ -435,105 +392,30 @@ impl Backend for S3Backend {
             .await
             .map_err(|e| write_err("commit", e))?;
         contents.predecessors.clear();
-        Ok((CommitId::from_bytes(&oid), contents))
+        Ok((
+            ids::CommitId::from_bytes(&oid),
+            ids::Commit::from_jj(contents),
+        ))
     }
 
-    fn get_copy_records(
+    async fn gc_objects(
         &self,
-        _paths: Option<&[RepoPathBuf]>,
-        _root: &CommitId,
-        _head: &CommitId,
-    ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
-        Ok(Box::pin(stream::empty()))
-    }
-
-    async fn gc(&self, _heads: &[CommitId], _keep_newer: SystemTime) -> BackendResult<()> {
+        _heads: &[ids::CommitId],
+        _keep_newer: SystemTime,
+    ) -> BackendResult<()> {
         // Garbage collection of remote objects is not implemented yet.
         Ok(())
     }
-}
 
-#[async_trait]
-impl garnet_repo::BaseObjectWriter for S3Backend {
-    async fn write_tree_from_base(&self, tree: &Tree, base: &TreeId) -> std::io::Result<TreeId> {
-        let id = self
-            .odb
-            .write_jj_tree(tree, Some(oid_of(base).map_err(std::io::Error::other)?))
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(TreeId::from_bytes(&id))
-    }
-    async fn write_sized_blob(
-        &self,
-        input: &mut (dyn AsyncRead + Send + Unpin),
-        size: u64,
-        base: Option<&garnet_repo::BlobId>,
-    ) -> std::io::Result<FileId> {
-        let (id, size) = self
-            .odb
-            .write_sized_blob(input, size, base)
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(gitfmt::make_file_id(&id, size))
-    }
-}
-#[async_trait]
-impl garnet_repo::RawBackend for S3Backend {
-    async fn open_blob(
-        &self,
-        id: &garnet_repo::BlobId,
-    ) -> std::io::Result<Arc<dyn garnet_repo::RawBlob>> {
-        let reader = self
-            .odb
-            .open_blob(id)
-            .await
-            .map_err(std::io::Error::other)?
-            .ok_or(std::io::ErrorKind::NotFound)?;
-        Ok(Arc::new(reader))
-    }
-}
-#[async_trait]
-impl garnet_repo::RawBlob for crate::odb::BlobReader {
-    fn size(&self) -> u64 {
-        self.size()
-    }
-    async fn map_range(&self, range: std::ops::Range<u64>) -> std::io::Result<Vec<bytes::Bytes>> {
-        self.read_range(range).await.map_err(std::io::Error::other)
-    }
-}
-#[async_trait]
-impl NativeObjects for S3Backend {
-    async fn read_directory(
-        &self,
-        index: DirectoryIndex,
-        id: Oid,
-        query: DirectoryQuery,
-    ) -> std::io::Result<Vec<DirectoryRow>> {
-        self.odb
-            .directory_rows(index, id, query)
-            .await
-            .map_err(std::io::Error::other)
-    }
-    async fn write_history(
-        &self,
-        rows: garnet_repo::records::DirectoryRows<'_>,
-        base: Option<HistoryId>,
-    ) -> std::io::Result<HistoryId> {
-        self.odb
-            .write_directory_stream(
-                DirectoryIndex::History,
-                rows.map_err(crate::odb::OdbError::Archive),
-                base.map(|b| b.0),
-            )
-            .await
-            .map(HistoryId)
-            .map_err(std::io::Error::other)
-    }
-    async fn read_meta(&self, id: MetaId) -> std::io::Result<Metadata> {
-        self.odb
-            .metadata(id)
-            .await
-            .map(|m| m.as_ref().clone())
-            .map_err(std::io::Error::other)
+    async fn read_metadata(&self, id: &ids::CommitId) -> BackendResult<Option<Metadata>> {
+        if *id == self.root_commit_id {
+            return Ok(None);
+        }
+        let rev = self.odb.revision(&oid_of(id)?).await.map_err(|e| match e {
+            crate::odb::OdbError::MissingRevision => not_found(id),
+            other => read_err(id, other),
+        })?;
+        let meta = self.odb.metadata(rev.metadata_id).await;
+        Ok(Some(meta.map_err(|e| read_err(id, e))?.as_ref().clone()))
     }
 }

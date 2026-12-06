@@ -1,10 +1,10 @@
 //! Name-anchored pages for directory contents and provenance. A root is just
 //! a page. IDs hash the resolved sorted rows, never a patch or its base ID.
 use super::*;
-use garnet_repo::records::{DirectoryIndex, DirectoryQuery, DirectoryRow as Row};
+use crate::native::{DirectoryIndex, DirectoryQuery, DirectoryRow as Row};
 use rkyv::{Archive, Deserialize, Serialize};
 mod stream;
-use garnet_repo::records::DirectoryHasher;
+use crate::native::DirectoryHasher;
 #[cfg(test)]
 mod tests;
 

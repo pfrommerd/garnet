@@ -99,9 +99,7 @@ pub async fn cmd_op_abandon(
             short_operation_hash(op.id())
         ));
         if current_head_ops.len() == 1 {
-            err.add_hint(
-                "Run `gn undo` to revert the current operation, then use `gn op abandon`",
-            );
+            err.add_hint("Run `gn undo` to revert the current operation, then use `gn op abandon`");
         }
         return Err(err);
     }

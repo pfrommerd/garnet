@@ -6,7 +6,8 @@ use std::io::Cursor;
 
 use futures::AsyncReadExt as _;
 use garnet_acl::Key;
-use garnet_repo::{Result, file_edit::FileEdit};
+use garnet_core::Result;
+use garnet_store::file_edit::FileEdit;
 use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;

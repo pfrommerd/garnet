@@ -1,5 +1,5 @@
 //! Amend the selected change with a single file edit.
-use crate::Result;
+use garnet_core::Result;
 use jj_lib::{
     backend::{CommitId, CopyId, TreeValue},
     merged_tree_builder::MergedTreeBuilder,
@@ -44,11 +44,11 @@ pub struct Saved {
     pub checkout: Option<String>,
     pub operation: String,
 }
-pub async fn save(
+pub async fn save<B: garnet_core::JjBackend>(
     loader: &RepoLoader,
-    workspace: crate::WorkspaceId,
+    workspace: garnet_core::WorkspaceId,
     edit: FileEdit,
-    writer: Option<&dyn crate::BaseObjectWriter>,
+    writer: Option<&B>,
 ) -> Result<Saved> {
     if edit.content.len() > 256 * 1024
         || (edit.delete && edit.create)
@@ -153,19 +153,17 @@ pub async fn save(
     } else {
         Some(TreeValue::File {
             id: if let Some(writer) = writer {
-                let base = match old.as_resolved() {
-                    Some(Some(TreeValue::File { id, .. })) => {
-                        crate::blob_reference(id).map(|(id, _)| id)
-                    }
+                use futures::AsyncWriteExt as _;
+                use garnet_core::{FileWriter as _, JjId};
+                let like = match old.as_resolved() {
+                    Some(Some(TreeValue::File { id, .. })) => Some(JjId::from_jj(id.clone())),
                     _ => None,
                 };
-                writer
-                    .write_sized_blob(
-                        &mut edit.content.as_bytes(),
-                        edit.content.len() as u64,
-                        base.as_ref(),
-                    )
-                    .await?
+                let size = edit.content.len() as u64;
+                let target = destination.as_ref().unwrap_or(&path);
+                let mut file = writer.write_file(target, like.as_ref(), Some(size)).await?;
+                file.write_all(edit.content.as_bytes()).await?;
+                file.finish().await?.into_jj()
             } else {
                 store
                     .write_file(

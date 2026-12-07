@@ -1,5 +1,5 @@
 //! One URL query for both search fields and every filter shortcut.
-use garnet_core::RevsetQuery;
+use garnet_core::Revset;
 use garnet_core::data_index::SearchQuery;
 #[derive(Default, Clone, Debug)]
 pub struct Query {
@@ -128,22 +128,22 @@ impl Query {
         q
     }
     /// `revisions` narrowed by the commit qualifiers: author, commit ID and change ID.
-    pub fn commits<C>(&self, mut revisions: RevsetQuery<C>) -> RevsetQuery<C> {
-        let text = |s: &str| RevsetQuery::String(s.to_owned());
+    pub fn commits<C>(&self, mut revisions: Revset<C>) -> Revset<C> {
+        let text = |s: &str| Revset::String(s.to_owned());
         let author = self.get("author");
         if !author.is_empty() {
-            let pattern = RevsetQuery::Pattern {
+            let pattern = Revset::Pattern {
                 kind: "substring".into(),
                 value: Box::new(text(author)),
             };
-            revisions = revisions.intersection(RevsetQuery::function("author", vec![pattern]));
+            revisions = revisions.intersection(Revset::function("author", vec![pattern]));
         }
         // An ID nothing has selects nothing; it is not an error.
         for (key, function) in [("id", "commit_id"), ("change", "change_id")] {
             let prefix = self.get(key).to_ascii_lowercase();
             if !prefix.is_empty() {
-                let id = RevsetQuery::function(function, vec![text(&prefix)]);
-                revisions = revisions.intersection(RevsetQuery::function("present", vec![id]));
+                let id = Revset::function(function, vec![text(&prefix)]);
+                revisions = revisions.intersection(Revset::function("present", vec![id]));
             }
         }
         revisions

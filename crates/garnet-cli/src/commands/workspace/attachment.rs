@@ -134,7 +134,7 @@ pub(crate) async fn create(
     let name = args.name.clone();
     command
         .workspace_loader()?
-        .create_workspace(name)
+        .create_workspace(command.settings(), name)
         .await
         .map_err(user_error)?;
     writeln!(ui.status(), "Created workspace {}", args.name)?;
@@ -205,7 +205,10 @@ pub(crate) async fn fork(
             .selected()
             .ok_or_else(|| user_error("No workspace selected; specify the source with --from"))?,
     };
-    let fork = session.fork(name, from).await.map_err(user_error)?;
+    let fork = session
+        .fork(command.settings(), name, from)
+        .await
+        .map_err(user_error)?;
     writeln!(
         ui.status(),
         "Created fork {}; switch to it with `gn workspace switch {}`",

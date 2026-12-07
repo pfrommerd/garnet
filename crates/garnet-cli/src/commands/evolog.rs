@@ -148,8 +148,11 @@ pub(crate) async fn cmd_evolog(
     let formatter = formatter.as_mut();
 
     let repo = workspace_command.repo();
-    let evolution_entries =
-        garnet_store::index::evolution(repo, &start_commit_ids).map_err(internal_error);
+    let evolution_entries = garnet_store::index::evolution_in::<
+        garnet_api::client::SocketReadonlyIndex,
+    >(repo, &start_commit_ids)
+    .unwrap_or_else(|| garnet_store::index::evolution(repo, &start_commit_ids))
+    .map_err(internal_error);
     if !args.no_graph {
         let mut raw_output = formatter.raw()?;
         let mut graph = get_graphlog(graph_style, raw_output.as_mut());

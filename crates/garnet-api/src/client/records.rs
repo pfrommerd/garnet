@@ -1,5 +1,5 @@
 //! Aliases and history directories share the socket session with jj's stores.
-use super::Connection;
+use super::RepoConnection as Connection;
 use garnet_core::RecordId;
 use std::io;
 use std::sync::Arc;

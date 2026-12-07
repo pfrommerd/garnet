@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use garnet_core::{
-    CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceCreator as _, WorkspaceFilter,
-    WorkspaceId, WorkspaceManager as _, WorkspaceManagerExt as _,
+    CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceFilter, WorkspaceId,
+    WorkspaceManager as _, WorkspaceManagerExt as _,
 };
 use garnet_store::S3OpStore;
 use garnet_store::mmap_store::MmapStore;

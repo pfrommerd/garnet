@@ -419,47 +419,6 @@ impl Table {
         }
         Ok(self.publish(op.id(), orders[op.id()], records, &bases)?)
     }
-
-    /// Names of the segments held locally.
-    pub fn held(&self) -> io::Result<Vec<String>> {
-        let mut names = vec![];
-        for entry in std::fs::read_dir(self.dir.join("segments"))? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if valid_name(&name) {
-                names.push(name);
-            }
-        }
-        Ok(names)
-    }
-
-    /// The association for an indexed operation and the segments of its chain
-    /// that `held` lacks.
-    pub fn export(
-        &self,
-        head: &Head,
-        held: &HashSet<&str>,
-    ) -> io::Result<(Vec<u8>, Vec<(String, Vec<u8>)>)> {
-        let mut segments = vec![];
-        for segment in self.chain(&head.segment) {
-            let (name, segment) = segment?;
-            if !held.contains(name.as_str()) {
-                segments.push((name, segment.data.clone()));
-            }
-        }
-        let association = format!("{}\n{}", head.order, head.segment).into_bytes();
-        Ok((association, segments))
-    }
-
-    pub fn import_segment(&self, name: &str, data: &[u8]) -> io::Result<()> {
-        if !valid_name(name) {
-            return Err(invalid("invalid evolution segment name"));
-        }
-        self.put("segments", name, data)
-    }
-
-    pub fn import_head(&self, op: &OperationId, association: &[u8]) -> io::Result<()> {
-        self.put("ops", &op.hex(), association)
-    }
 }
 
 #[cfg(test)]

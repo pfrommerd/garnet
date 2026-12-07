@@ -270,6 +270,7 @@ fn mount_and_web_edits_share_authorship() {
     tx.commit("create authored change").block_on().unwrap();
     records
         .edit_checkout(
+            &settings(root.path(), ""),
             workspace,
             Edit {
                 action: Action::Switch,
@@ -285,6 +286,7 @@ fn mount_and_web_edits_share_authorship() {
     let snapshot = daemon.head();
     records
         .edit_file(
+            &settings(root.path(), ""),
             workspace,
             FileEdit {
                 path: "notes".into(),

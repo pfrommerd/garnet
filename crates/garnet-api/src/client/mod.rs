@@ -1,8 +1,8 @@
-//! The client side of the daemon interface, as jj-lib trait implementations.
+//! The client side of both sockets, as store and working-copy implementations.
 //!
-//! [`Client::connect`] is the entry point for a command line: given
-//! a directory inside a mount, it connects to the daemon and builds a jj
-//! `Workspace` whose stores and working copy all forward to it.
+//! [`Client::connect`] is the entry point for a command line: given a
+//! directory inside a mount, it connects to the repository and the checkout
+//! served there and builds a jj `Workspace` that forwards to them.
 
 mod backend;
 mod connection;
@@ -14,12 +14,11 @@ mod working_copy;
 mod workspace;
 
 pub use backend::DaemonBackend;
-pub use connection::Connection;
-pub use index::SocketIndex;
+pub use connection::{CheckoutConnection, Connection, RepoConnection, Service};
+pub use index::{SocketIndex, SocketMutableIndex, SocketReadonlyIndex};
 pub use op_heads::{DaemonOpHeadsStore, DaemonWorkspaces};
 pub use op_store::DaemonOpStore;
 pub use records::DaemonAliases;
-pub use working_copy::DaemonWorkingCopy;
-pub use working_copy::LockedDaemonWorkingCopy;
+pub use working_copy::{LockedSocketWorkingCopy, SocketWorkingCopy};
 
 pub use workspace::{Client, DaemonRepository, NoWorkspaceSelected, SocketDataIndex};

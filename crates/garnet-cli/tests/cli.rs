@@ -1460,7 +1460,7 @@ fn mount_command_serves_until_interrupted() {
         .unwrap(),
     );
     let mount = root.join("mounted");
-    let socket = garnet_api::socket_path(&mount);
+    let socket = garnet_api::checkout_socket_path(&mount);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
         assert_eq!(

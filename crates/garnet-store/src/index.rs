@@ -1,13 +1,5 @@
 //! The index kept in a local directory, and its administration.
 use serde::{Deserialize, Serialize};
-/// jj's per-operation association and the immutable segments it references.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Snapshot {
-    pub association: Vec<u8>,
-    pub segments: Vec<(SegmentKind, String, Vec<u8>)>,
-    /// Which evolution segment the operation reads from.
-    pub evolution: Vec<u8>,
-}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum IndexAction {
     Inspect,
@@ -66,7 +58,7 @@ impl From<jj_lib::default_index::IndexStats> for IndexStats {
 }
 
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 mod evolution;
@@ -86,40 +78,21 @@ use jj_lib::index_store::{IndexStoreError, IndexStoreResult};
 use jj_lib::operation::Operation;
 use jj_lib::store::Store;
 
-/// Which table of the local index a snapshot segment belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SegmentKind {
-    Commits,
-    ChangedPaths,
-    Evolution,
-}
-
-impl SegmentKind {
-    fn dir(self) -> &'static str {
-        match self {
-            Self::Commits => "segments",
-            Self::ChangedPaths => "changed_paths",
-            Self::Evolution => "evolution",
-        }
-    }
-}
-
 /// Bumped when Garnet's own tables change shape; they are then rebuilt.
 const FORMAT: &str = "1";
 
 /// An index kept in a local directory. Graph queries are jj's default index;
 /// the evolution table is Garnet's.
 #[derive(Debug)]
-pub struct GraphCache {
+pub(crate) struct GraphCache {
     objects: Arc<Store>,
     origins: Arc<dyn ChangeOrigins>,
-    dir: PathBuf,
     graph: DefaultIndexStore,
     evolution: Arc<Table>,
 }
 
 impl GraphCache {
-    pub fn open(
+    fn open(
         dir: &Path,
         objects: Arc<Store>,
         origins: Arc<dyn ChangeOrigins>,
@@ -133,17 +106,12 @@ impl GraphCache {
             std::fs::write(format, FORMAT)?;
         }
         Ok(Self {
-            dir: dir.to_owned(),
             objects,
             origins,
             graph,
             evolution,
         })
     }
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Inspect or rebuild the index at `op`. Callers serialise rebuilds.
     pub async fn admin(
         &self,
@@ -170,98 +138,6 @@ impl GraphCache {
                     .into())
             }
         }
-    }
-
-    /// The associations for `op` and every segment they reference that the
-    /// requester does not hold yet.
-    pub async fn snapshot(
-        &self,
-        op: &Operation,
-        cached: Vec<String>,
-    ) -> garnet_core::Result<Snapshot> {
-        use jj_lib::object_id::ObjectId as _;
-        let index = self.index_at_operation(op).await?;
-        let stats: IndexStats = index.graph.stats().into();
-        let cached: std::collections::HashSet<_> = cached.iter().map(String::as_str).collect();
-        let mut segments = vec![];
-        for (kind, levels) in [
-            (SegmentKind::Commits, stats.commit_levels),
-            (SegmentKind::ChangedPaths, stats.changed_path_levels),
-        ] {
-            for level in levels {
-                let key = format!("{}/{}", kind.dir(), level.name);
-                if !cached.contains(key.as_str()) {
-                    segments.push((kind, level.name, std::fs::read(self.dir.join(key))?));
-                }
-            }
-        }
-        let held = cached
-            .iter()
-            .filter_map(|key| key.strip_prefix("evolution/"))
-            .collect();
-        let (evolution, missing) = self.evolution.export(&index.head, &held)?;
-        segments.extend(
-            missing
-                .into_iter()
-                .map(|(name, data)| (SegmentKind::Evolution, name, data)),
-        );
-        let association = std::fs::read(self.dir.join("op_links").join(op.id().hex()))?;
-        Ok(Snapshot {
-            association,
-            segments,
-            evolution,
-        })
-    }
-
-    /// Segment files already present, as [`Self::snapshot`] expects them.
-    pub fn cached_segments(&self) -> std::io::Result<Vec<String>> {
-        let mut cached = vec![];
-        for kind in [SegmentKind::Commits, SegmentKind::ChangedPaths] {
-            for e in std::fs::read_dir(self.dir.join(kind.dir()))? {
-                cached.push(format!(
-                    "{}/{}",
-                    kind.dir(),
-                    e?.file_name().to_string_lossy()
-                ));
-            }
-        }
-        let evolution = self.evolution.held()?;
-        cached.extend(
-            evolution
-                .into_iter()
-                .map(|name| format!("evolution/{name}")),
-        );
-        Ok(cached)
-    }
-
-    pub fn has_operation(&self, op: &jj_lib::op_store::OperationId) -> bool {
-        use jj_lib::object_id::ObjectId as _;
-        self.dir.join("op_links").join(op.hex()).is_file()
-            && matches!(self.evolution.head(op), Ok(Some(_)))
-    }
-
-    /// Install a snapshot taken from another store for `op`.
-    pub fn install(
-        &self,
-        op: &jj_lib::op_store::OperationId,
-        snapshot: Snapshot,
-    ) -> std::io::Result<()> {
-        use jj_lib::object_id::ObjectId as _;
-        for (kind, name, data) in snapshot.segments {
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(std::io::Error::other("invalid index segment name"));
-            }
-            match kind {
-                SegmentKind::Evolution => self.evolution.import_segment(&name, &data)?,
-                kind => std::fs::write(self.dir.join(kind.dir()).join(name), data)?,
-            }
-        }
-        // Segments first: an association must never name a missing segment.
-        self.evolution.import_head(op, &snapshot.evolution)?;
-        std::fs::write(
-            self.dir.join("op_links").join(op.hex()),
-            snapshot.association,
-        )
     }
 }
 
@@ -482,20 +358,38 @@ impl MutableGraphIndex for LocalMutableIndex {
 pub fn evolution<'a>(
     repo: &'a jj_lib::repo::ReadonlyRepo,
     starts: &[CommitId],
-) -> futures::stream::LocalBoxStream<'a, garnet_core::Result<jj_lib::evolution::CommitEvolutionEntry>>
+) -> EvolutionEntries<'a> {
+    evolution_in::<LocalIndex>(repo, starts).unwrap_or_else(|| {
+        // A stock jj repository has no evolution table; its operation log
+        // records predecessors instead.
+        use futures::{StreamExt as _, TryStreamExt as _};
+        jj_lib::evolution::walk_predecessors(repo, starts)
+            .map_err(garnet_core::Error::from)
+            .boxed_local()
+    })
+}
+
+pub type EvolutionEntries<'a> = futures::stream::LocalBoxStream<
+    'a,
+    garnet_core::Result<jj_lib::evolution::CommitEvolutionEntry>,
+>;
+
+/// [`evolution`] as index `I` records it, if that is the index `repo` was
+/// loaded with.
+pub fn evolution_in<'a, I>(
+    repo: &'a jj_lib::repo::ReadonlyRepo,
+    starts: &[CommitId],
+) -> Option<EvolutionEntries<'a>>
+where
+    I: ReadonlyGraphIndex<CommitId = ids::CommitId, OperationId = ids::OperationId>,
 {
     use futures::StreamExt as _;
     use jj_lib::repo::Repo as _;
-    let Some(index) = LocalIndex::of(repo) else {
-        // A stock jj repository has no evolution table; its operation log
-        // records predecessors instead.
-        use futures::TryStreamExt as _;
-        return jj_lib::evolution::walk_predecessors(repo, starts)
-            .map_err(garnet_core::Error::from)
-            .boxed_local();
-    };
+    let index = &(repo.readonly_index())
+        .downcast_ref::<garnet_core::Jj<I>>()?
+        .0;
     let starts: Vec<ids::CommitId> = starts.iter().map(Into::into).collect();
-    index
+    let entries = index
         .evolution(&starts)
         .map(move |entry| async move {
             let entry = entry?;
@@ -513,7 +407,8 @@ pub fn evolution<'a>(
             })
         })
         .buffered(repo.store().concurrency().max(1))
-        .boxed_local()
+        .boxed_local();
+    Some(entries)
 }
 
 fn typed(
@@ -565,9 +460,8 @@ impl<B: garnet_core::JjBackend<CommitId = ids::CommitId>> GraphIndexStore
     }
 }
 
-/// Implementation detail shared with the socket adapter, whose origins are remote.
-#[doc(hidden)]
-pub trait ChangeOrigins: Debug + Send + Sync {
+/// Where paths last changed, whatever backend the commits are read from.
+trait ChangeOrigins: Debug + Send + Sync {
     fn last_change<'a>(
         &'a self,
         at: &'a ids::CommitId,

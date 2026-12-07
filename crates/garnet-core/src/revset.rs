@@ -1,4 +1,4 @@
-//! Revsets as values. A [`RevsetQuery`] is jj's revset syntax as an owned,
+//! Revsets as values. A [`Revset`] is jj's revset syntax as an owned,
 //! serializable tree: it names revisions without resolving them, so `::@`
 //! costs the same to send whether it selects ten commits or a million.
 //! A [`RevsetEvaluator`] resolves one against a pinned repository view.
@@ -14,8 +14,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::revset::{
-    self, ExpressionKind, ExpressionNode, GENERATION_RANGE_FULL, PARENTS_RANGE_FULL,
-    ResolvedRevset, RevsetAliasesMap, RevsetDiagnostics, RevsetExpression, RevsetExtensions,
+    self, ExpressionKind, ExpressionNode, RevsetAliasesMap, RevsetDiagnostics, RevsetExtensions,
     RevsetParseContext, RevsetWorkspaceContext, SymbolResolver,
 };
 use jj_lib::ui_path::RepoPathUiConverter;
@@ -52,7 +51,7 @@ pub enum BinaryOp {
 /// is evaluated. A hex-looking token is a symbol like any other; [`Self::Commit`]
 /// is for callers that already hold an exact id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RevsetQuery<C> {
+pub enum Revset<C> {
     /// Exactly this commit, visible or not.
     Commit(C),
     /// An unquoted symbol: a bookmark, tag, or id prefix.
@@ -90,13 +89,13 @@ pub enum RevsetQuery<C> {
 }
 
 /// `::@`: the working-copy commit and its history.
-impl<C> Default for RevsetQuery<C> {
+impl<C> Default for Revset<C> {
     fn default() -> Self {
         Self::AtCurrentWorkspace.ancestors()
     }
 }
 
-impl<C> RevsetQuery<C> {
+impl<C> Revset<C> {
     /// Parse jj revset syntax. Names are not resolved and aliases not expanded.
     pub fn parse(text: &str) -> Result<Self> {
         let node = revset::parse_program(text).map_err(|e| e.to_string())?;
@@ -213,24 +212,24 @@ impl<C> RevsetQuery<C> {
     pub fn try_map_commit<D, E>(
         self,
         f: &mut impl FnMut(C) -> std::result::Result<D, E>,
-    ) -> std::result::Result<RevsetQuery<D>, E> {
+    ) -> std::result::Result<Revset<D>, E> {
         let boxed = |q: Box<Self>, f: &mut _| q.try_map_commit(f).map(Box::new);
         Ok(match self {
-            Self::Commit(c) => RevsetQuery::Commit(f(c)?),
-            Self::Identifier(s) => RevsetQuery::Identifier(s),
-            Self::String(s) => RevsetQuery::String(s),
-            Self::Pattern { kind, value } => RevsetQuery::Pattern {
+            Self::Commit(c) => Revset::Commit(f(c)?),
+            Self::Identifier(s) => Revset::Identifier(s),
+            Self::String(s) => Revset::String(s),
+            Self::Pattern { kind, value } => Revset::Pattern {
                 kind,
                 value: boxed(value, f)?,
             },
-            Self::RemoteSymbol { name, remote } => RevsetQuery::RemoteSymbol { name, remote },
-            Self::AtWorkspace(name) => RevsetQuery::AtWorkspace(name),
-            Self::AtCurrentWorkspace => RevsetQuery::AtCurrentWorkspace,
-            Self::DagRangeAll => RevsetQuery::DagRangeAll,
-            Self::RangeAll => RevsetQuery::RangeAll,
-            Self::Unary(op, arg) => RevsetQuery::Unary(op, boxed(arg, f)?),
-            Self::Binary(op, lhs, rhs) => RevsetQuery::Binary(op, boxed(lhs, f)?, boxed(rhs, f)?),
-            Self::UnionAll(all) => RevsetQuery::UnionAll(
+            Self::RemoteSymbol { name, remote } => Revset::RemoteSymbol { name, remote },
+            Self::AtWorkspace(name) => Revset::AtWorkspace(name),
+            Self::AtCurrentWorkspace => Revset::AtCurrentWorkspace,
+            Self::DagRangeAll => Revset::DagRangeAll,
+            Self::RangeAll => Revset::RangeAll,
+            Self::Unary(op, arg) => Revset::Unary(op, boxed(arg, f)?),
+            Self::Binary(op, lhs, rhs) => Revset::Binary(op, boxed(lhs, f)?, boxed(rhs, f)?),
+            Self::UnionAll(all) => Revset::UnionAll(
                 all.into_iter()
                     .map(|q| q.try_map_commit(f))
                     .collect::<std::result::Result<_, E>>()?,
@@ -239,7 +238,7 @@ impl<C> RevsetQuery<C> {
                 name,
                 args,
                 keyword_args,
-            } => RevsetQuery::FunctionCall {
+            } => Revset::FunctionCall {
                 name,
                 args: args
                     .into_iter()
@@ -431,7 +430,7 @@ fn quote(out: &mut String, text: &str) {
     out.push('"');
 }
 
-impl fmt::Display for RevsetQuery<CommitId> {
+impl fmt::Display for Revset<CommitId> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.render(&|id| id.hex()) {
             Ok(text) => f.write_str(&text),
@@ -441,23 +440,12 @@ impl fmt::Display for RevsetQuery<CommitId> {
     }
 }
 
-/// What a selection is known to be without enumerating it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape<'a, C> {
-    /// Exactly these commits.
-    Commits(&'a [C]),
-    /// These commits and all their ancestors.
-    Ancestors(&'a [C]),
-    Other,
-}
-
 /// The commits a revset selects in one repository view.
-pub trait RevsetSelection {
+pub trait ResolvedRevset {
     type CommitId;
 
     /// Identifies the selected set: two selections with one key hold the same commits.
     fn key(&self) -> &str;
-    fn shape(&self) -> Shape<'_, Self::CommitId>;
     /// Each selected commit once, children before parents. Nothing is
     /// enumerated beyond what is consumed.
     fn commits(&self) -> LocalBoxStream<'_, Result<Self::CommitId>>;
@@ -467,13 +455,13 @@ pub trait RevsetSelection {
 /// the view rather than copying the commits out of it.
 pub trait RevsetEvaluator {
     type CommitId;
-    type Selection<'repo>: RevsetSelection<CommitId = Self::CommitId>
+    type Selection<'repo>: ResolvedRevset<CommitId = Self::CommitId>
     where
         Self: 'repo;
 
     fn evaluate<'repo>(
         &'repo self,
-        query: &RevsetQuery<Self::CommitId>,
+        query: &Revset<Self::CommitId>,
     ) -> Result<Self::Selection<'repo>>;
 }
 
@@ -528,7 +516,7 @@ impl JjRevsets {
         }
     }
 
-    fn resolve(&self, text: &str) -> Result<ResolvedRevset<'_>> {
+    fn resolve(&self, text: &str) -> Result<revset::ResolvedRevset<'_>> {
         let now = jiff::Zoned::now();
         let now = (now.with().second(0).subsec_nanosecond(0).build()).unwrap_or(now);
         let context = RevsetParseContext {
@@ -572,75 +560,50 @@ impl RevsetEvaluator for JjRevsets {
     type CommitId = CommitId;
     type Selection<'repo> = JjSelection<'repo>;
 
-    fn evaluate<'repo>(&'repo self, query: &RevsetQuery<CommitId>) -> Result<JjSelection<'repo>> {
+    fn evaluate<'repo>(&'repo self, query: &Revset<CommitId>) -> Result<JjSelection<'repo>> {
         let text = query.render(&|id| id.hex())?;
         let (expression, other_views) = self.resolve(&text)?.into_inner();
-        let list = |ids: &[CommitId]| {
-            let mut ids = ids.to_vec();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        };
-        let (ancestors, commits) = match expression.as_ref() {
-            // at_operation() may name commits this view's index does not hold.
-            _ if !other_views.is_empty() => (false, None),
-            RevsetExpression::Commits(ids) => (false, Some(list(ids))),
-            RevsetExpression::Ancestors {
-                heads,
-                generation,
-                parents_range,
-            } if *generation == GENERATION_RANGE_FULL && *parents_range == PARENTS_RANGE_FULL => {
-                match heads.as_ref() {
-                    RevsetExpression::Commits(ids) => (true, Some(list(ids))),
-                    _ => (false, None),
-                }
-            }
-            _ => (false, None),
-        };
-        let hexes = |ids: &[CommitId]| ids.iter().map(|id| id.hex()).collect::<Vec<_>>().join(",");
-        let key = match &commits {
-            Some(ids) if ancestors => format!("ancestors:{}", hexes(ids)),
-            Some(ids) => format!("commits:{}", hexes(ids)),
-            // What `all()` and hidden commits mean depends on the visible heads.
-            None => {
-                let mut heads: Vec<_> = self.repo.view().heads().iter().cloned().collect();
-                heads.sort_unstable();
-                // Another operation is named relative to this one.
-                let operation = match other_views.is_empty() {
-                    true => String::new(),
-                    false => format!(" from {}", self.repo.op_id().hex()),
-                };
-                format!("{expression:?} at {}{operation}", hexes(&heads))
-            }
+        // What `all()` and hidden commits mean depends on the visible heads.
+        let mut heads: Vec<_> = self.repo.view().heads().iter().cloned().collect();
+        heads.sort_unstable();
+        let heads = heads
+            .iter()
+            .map(|id| id.hex())
+            .collect::<Vec<_>>()
+            .join(",");
+        // Another operation is named relative to this one.
+        let operation = match other_views.is_empty() {
+            true => String::new(),
+            false => format!(" from {}", self.repo.op_id().hex()),
         };
         Ok(JjSelection {
             resolved: self.resolve(&text)?,
-            key,
-            ancestors,
-            commits,
+            key: format!("{expression:?} at {heads}{operation}"),
+            expression: other_views.is_empty().then_some(expression),
         })
     }
 }
 
 pub struct JjSelection<'repo> {
-    resolved: ResolvedRevset<'repo>,
+    resolved: revset::ResolvedRevset<'repo>,
     key: String,
-    ancestors: bool,
-    commits: Option<Vec<CommitId>>,
+    expression: Option<Arc<revset::ResolvedRevsetExpression>>,
 }
 
-impl RevsetSelection for JjSelection<'_> {
+impl JjSelection<'_> {
+    /// The expression jj resolved the revset to. There is none when
+    /// `at_operation()` brings in another view, whose commits this view's
+    /// index may not hold.
+    pub fn expression(&self) -> Option<&revset::ResolvedRevsetExpression> {
+        self.expression.as_deref()
+    }
+}
+
+impl ResolvedRevset for JjSelection<'_> {
     type CommitId = CommitId;
 
     fn key(&self) -> &str {
         &self.key
-    }
-    fn shape(&self) -> Shape<'_, CommitId> {
-        match &self.commits {
-            Some(ids) if self.ancestors => Shape::Ancestors(ids),
-            Some(ids) => Shape::Commits(ids),
-            None => Shape::Other,
-        }
     }
     fn commits(&self) -> LocalBoxStream<'_, Result<CommitId>> {
         match self.resolved.evaluate() {
@@ -655,10 +618,10 @@ mod tests {
     use super::*;
 
     fn round_trip(text: &str) -> String {
-        let query = RevsetQuery::<CommitId>::parse(text).unwrap();
+        let query = Revset::<CommitId>::parse(text).unwrap();
         let rendered = query.to_string();
         assert_eq!(
-            RevsetQuery::<CommitId>::parse(&rendered).unwrap(),
+            Revset::<CommitId>::parse(&rendered).unwrap(),
             query,
             "{text} rendered as {rendered}"
         );
@@ -711,7 +674,7 @@ mod tests {
 
     #[test]
     fn built_expressions_render_as_jj_writes_them() {
-        type Q = RevsetQuery<CommitId>;
+        type Q = Revset<CommitId>;
         let id = CommitId::from_bytes(&[0xab; 4]);
         assert_eq!(Q::default().to_string(), "::@");
         assert_eq!(
@@ -742,7 +705,7 @@ mod tests {
             Q::Commit(id)
                 .try_map_commit(&mut |id: CommitId| Ok::<_, ()>(id.hex()))
                 .unwrap(),
-            RevsetQuery::Commit("abababab".to_owned())
+            Revset::Commit("abababab".to_owned())
         );
     }
 }

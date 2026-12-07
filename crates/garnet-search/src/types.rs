@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{SearchChangeId, SearchCommitId, SearchOperationId};
 pub use garnet_core::data_index::FileFilter;
-pub type RevsetQuery = garnet_core::RevsetQuery<SearchCommitId>;
+pub type Revset = garnet_core::Revset<SearchCommitId>;
 pub type SearchQuery = garnet_core::data_index::SearchQuery<SearchCommitId>;
 pub type FileHit = garnet_core::data_index::FileHit<SearchCommitId>;
 pub type CommitHit = garnet_core::data_index::CommitHit<SearchCommitId, SearchChangeId>;

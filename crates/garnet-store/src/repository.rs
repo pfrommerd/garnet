@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::data_index::LocalDataIndexStore;
 use crate::index::LocalGraphIndexStore;
 use garnet_core::{
-    Backend as _, CompositeRepository, CreateMode, Result, WorkspaceCreator as _, WorkspaceInfo,
+    Backend as _, CompositeRepository, CreateMode, Result, WorkspaceInfo, WorkspaceManager as _,
 };
 use jj_lib::operation::Operation;
 
@@ -126,15 +126,6 @@ impl ObjectStoreRepository {
     ) -> Result<crate::index::IndexStats> {
         let _guard = self.index_admin_lock.lock().await;
         self.repo.graph_index.cache.admin(op, store, action).await
-    }
-
-    pub async fn index_snapshot(
-        &self,
-        op: &Operation,
-        cached: Vec<String>,
-    ) -> Result<crate::index::Snapshot> {
-        let _guard = self.index_admin_lock.lock().await;
-        self.repo.graph_index.cache.snapshot(op, cached).await
     }
 
     /// Without a secondary catalog nothing owns the `local/` names.

@@ -1,4 +1,4 @@
-//! A connection to a mount daemon.
+//! A connection to one of the two sockets.
 
 use std::future::Future;
 use std::path::Path;
@@ -14,17 +14,17 @@ use tarpc::context::Context;
 use tokio::net::UnixStream;
 
 use crate::PROTOCOL_VERSION;
-use crate::service::DaemonClient;
+use crate::service::{CheckoutApiClient, RepositoryApiClient};
 use crate::transport;
 use crate::wire::ApiError;
 use crate::wire::ApiResult;
-use crate::wire::DaemonInfo;
+use crate::wire::RepositoryInfo;
 
 /// Requests can wait a long time: for the working-copy lock, or for a large
 /// snapshot to upload. A closed socket still fails them immediately.
 const DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The runtime that drives the socket. jj polls store futures from arbitrary
+/// The runtime that drives the sockets. jj polls store futures from arbitrary
 /// executors and calls some trait methods synchronously, so requests run
 /// here and callers only wait for the result.
 fn runtime() -> &'static tokio::runtime::Handle {
@@ -36,7 +36,7 @@ fn runtime() -> &'static tokio::runtime::Handle {
                 .thread_name("garnet-api")
                 .enable_all()
                 .build()
-                .expect("failed to start the daemon client runtime")
+                .expect("failed to start the client runtime")
         })
         .handle()
 }
@@ -47,24 +47,60 @@ fn request_context() -> Context {
     ctx
 }
 
-/// An open connection to a daemon, shared by all the stores of a workspace.
-pub struct Connection {
-    client: DaemonClient,
-    info: DaemonInfo,
+/// One of the two services, as a client speaks it.
+pub trait Service: Clone + Send + Sync + 'static {
+    /// What the server says about itself in `hello`.
+    type Info: Send + Sync + 'static;
+    fn open(stream: UnixStream) -> Self;
+    fn hello(
+        &self,
+        ctx: Context,
+        protocol_version: u32,
+    ) -> impl Future<Output = Result<ApiResult<Self::Info>, RpcError>> + Send;
+}
+
+impl Service for RepositoryApiClient {
+    type Info = RepositoryInfo;
+    fn open(stream: UnixStream) -> Self {
+        Self::new(tarpc::client::Config::default(), transport::wrap(stream)).spawn()
+    }
+    async fn hello(&self, ctx: Context, version: u32) -> Result<ApiResult<Self::Info>, RpcError> {
+        RepositoryApiClient::hello(self, ctx, version).await
+    }
+}
+
+impl Service for CheckoutApiClient {
+    type Info = ();
+    fn open(stream: UnixStream) -> Self {
+        Self::new(tarpc::client::Config::default(), transport::wrap(stream)).spawn()
+    }
+    async fn hello(&self, ctx: Context, version: u32) -> Result<ApiResult<()>, RpcError> {
+        CheckoutApiClient::hello(self, ctx, version).await
+    }
+}
+
+/// An open connection, shared by everything that forwards to it.
+pub struct Connection<S: Service> {
+    client: S,
+    info: S::Info,
     socket_path: PathBuf,
 }
 
-impl std::fmt::Debug for Connection {
+/// A connection to a repository.
+pub type RepoConnection = Connection<RepositoryApiClient>;
+/// A connection to a checkout.
+pub type CheckoutConnection = Connection<CheckoutApiClient>;
+
+impl<S: Service> std::fmt::Debug for Connection<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
             .field("socket_path", &self.socket_path)
-            .field("workspace_id", &self.info.workspace_id)
             .finish_non_exhaustive()
     }
 }
 
-impl Connection {
-    /// Connects to the daemon listening at `socket_path` and checks that it
+impl<S: Service> Connection<S> {
+    /// Connects to the server listening at `socket_path` and checks that it
     /// speaks this version of the protocol. Blocks until done.
     pub fn connect(socket_path: &Path) -> ApiResult<Arc<Self>> {
         let path = socket_path.to_owned();
@@ -72,9 +108,7 @@ impl Connection {
             let stream = UnixStream::connect(&path)
                 .await
                 .map_err(|err| ApiError::Transport(err.to_string()))?;
-            let client =
-                DaemonClient::new(tarpc::client::Config::default(), transport::wrap(stream))
-                    .spawn();
+            let client = S::open(stream);
             let info = flatten(client.hello(request_context(), PROTOCOL_VERSION).await)?;
             Ok(Arc::new(Self {
                 client,
@@ -84,8 +118,8 @@ impl Connection {
         })
     }
 
-    /// What the daemon said about itself when the connection was opened.
-    pub fn info(&self) -> &DaemonInfo {
+    /// What the server said about itself when the connection was opened.
+    pub fn info(&self) -> &S::Info {
         &self.info
     }
 
@@ -98,7 +132,7 @@ impl Connection {
     pub async fn call<T, F, Fut>(&self, request: F) -> ApiResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(DaemonClient, Context) -> Fut + Send + 'static,
+        F: FnOnce(S, Context) -> Fut + Send + 'static,
         Fut: Future<Output = Result<ApiResult<T>, RpcError>> + Send,
     {
         let client = self.client.clone();
@@ -113,7 +147,7 @@ impl Connection {
     pub fn call_blocking<T, F, Fut>(&self, request: F) -> ApiResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(DaemonClient, Context) -> Fut + Send + 'static,
+        F: FnOnce(S, Context) -> Fut + Send + 'static,
         Fut: Future<Output = Result<ApiResult<T>, RpcError>> + Send,
     {
         let client = self.client.clone();
@@ -124,7 +158,7 @@ impl Connection {
     pub fn send<T, F, Fut>(&self, request: F)
     where
         T: Send + 'static,
-        F: FnOnce(DaemonClient, Context) -> Fut + Send + 'static,
+        F: FnOnce(S, Context) -> Fut + Send + 'static,
         Fut: Future<Output = Result<ApiResult<T>, RpcError>> + Send,
     {
         let client = self.client.clone();

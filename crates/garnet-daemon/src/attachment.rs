@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use futures::StreamExt as _;
-use garnet_api::wire::{ApiError, ApiResult, DaemonInfo, Id};
+use garnet_api::server::Identity;
+use garnet_api::wire::{ApiError, ApiResult};
 use garnet_core::{
-    CompositeRepository, CreateMode, HeadSubscription, HeadsHandle, Jj, RepositoryExt as _,
-    RoutedWorkspaces, WorkspaceCreator as _, WorkspaceFilter, WorkspaceId, WorkspaceInfo,
-    WorkspaceManager as _, WorkspaceManagerExt as _,
+    CompositeRepository, HeadSubscription, HeadsHandle, Jj, RepositoryExt as _, RoutedWorkspaces,
+    WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager as _, WorkspaceManagerExt as _,
 };
 use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::workspaces::{ObjectWorkspaceProvider, SecondaryWorkspaceStores};
@@ -22,14 +22,39 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{Repo as _, RepoLoader};
 use jj_lib::settings::UserSettings;
+use jj_lib::store::Store;
 use sha2::Digest as _;
 use tokio::sync::{Mutex, Notify, watch};
 
-use crate::server::Shared;
 use crate::working_copy::WorkingCopy;
 
+/// One attachment of the mount: a workspace of a store, or none.
+pub struct Shared {
+    pub(crate) workspaces: Arc<Workspaces>,
+    /// What the repository's server says about itself.
+    pub identity: Identity,
+    pub workspace: Option<WorkspaceInfo>,
+    /// The mount shows a fixed operation and takes no writes.
+    pub detached: bool,
+    pub store: Arc<Store>,
+    pub op_store: Arc<dyn OpStore>,
+    /// Loads the repository for the snapshots the daemon commits itself.
+    pub loader: RepoLoader,
+    pub heads: HeadsHandle,
+    pub access: tokio::sync::RwLock<()>,
+    pub filesystem: Arc<Filesystem>,
+    pub working_copy: WorkingCopy,
+    pub shutdown: watch::Sender<bool>,
+}
+
+impl Shared {
+    pub fn workspace_id(&self) -> Option<WorkspaceId> {
+        self.workspace.as_ref().map(|info| info.id)
+    }
+}
+
 pub(crate) type Filesystem = garnet_fuse::Filesystem<RoutedRepository>;
-type Catalog = RoutedWorkspaces<ObjectWorkspaceProvider, ObjectWorkspaceProvider>;
+pub(crate) type Catalog = RoutedWorkspaces<ObjectWorkspaceProvider, ObjectWorkspaceProvider>;
 pub(crate) type RoutedRepository = CompositeRepository<
     S3Backend,
     S3OpStore,
@@ -98,7 +123,9 @@ const FOLLOW: u64 = u64::MAX - 1;
 
 pub(crate) struct Prepared {
     pub workspaces: Arc<Workspaces>,
-    pub info: DaemonInfo,
+    pub identity: Identity,
+    pub workspace: Option<WorkspaceInfo>,
+    pub detached: bool,
     pub loader: RepoLoader,
     /// Answers last-change queries for file times.
     pub heads: HeadsHandle,
@@ -214,24 +241,16 @@ pub(crate) async fn prepare(
         })
     })
     .await??;
-    let backend = loader.store().backend();
-    let info = DaemonInfo {
+    let identity = Identity {
         store_url: repository.live_url().to_owned(),
-        protocol_version: garnet_api::PROTOCOL_VERSION,
-        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-        workspace_id: info.as_ref().map(|i| i.id),
-        workspace_name: info.map(|i| i.name).unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
         cache_key: sha2::Sha256::digest(state.as_os_str().as_encoded_bytes()).into(),
-        detached,
-        root_commit_id: Id::of(backend.root_commit_id()),
-        root_change_id: Id::of(backend.root_change_id()),
-        empty_tree_id: Id::of(backend.empty_tree_id()),
-        root_operation_id: Id::of(loader.op_store().root_operation_id()),
-        concurrency: backend.concurrency(),
     };
     Ok(Prepared {
         workspaces,
-        info,
+        identity,
+        workspace: info,
+        detached,
         loader,
         heads,
         commit,
@@ -300,7 +319,7 @@ impl MountState {
 
     async fn record_now(&self, wait_for_commands: bool) -> garnet_core::Result<()> {
         let shared = self.active.read().unwrap().clone();
-        if shared.info.detached {
+        if shared.detached {
             return Ok(());
         }
         if shared.filesystem.is_dirty() {
@@ -395,7 +414,7 @@ impl MountState {
                 .map_err(other)?;
         }
         let commit = prepared.commit.clone();
-        let detached = prepared.info.detached;
+        let detached = prepared.detached;
         let raw = prepared.workspaces.repo.clone();
         let (new, subscription) =
             make_shared(prepared, old.filesystem.clone(), old.shutdown.clone());
@@ -411,32 +430,6 @@ impl MountState {
         Ok(())
     }
 
-    pub async fn create(
-        self: &Arc<Self>,
-        old: &Arc<Shared>,
-        name: String,
-    ) -> ApiResult<garnet_core::WorkspaceInfo> {
-        let _serial = self.serial.lock().await;
-        if !self.current(old) {
-            return Err(ApiError::WorkspaceChanged);
-        }
-        let loader = old.loader.clone();
-        let initial_name = name.clone();
-        let base = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(garnet_store::session::initial_operation(
-                &loader,
-                &initial_name,
-            ))
-        })
-        .await
-        .map_err(ApiError::other)?
-        .map_err(other)?;
-        old.workspaces
-            .create_workspace(&name, &[base.into()], CreateMode::New)
-            .await
-            .map_err(other)
-    }
-
     pub async fn abandon(
         self: &Arc<Self>,
         old: &Arc<Shared>,
@@ -446,7 +439,7 @@ impl MountState {
         if !self.current(old) {
             return Err(ApiError::WorkspaceChanged);
         }
-        if Some(target) == old.info.workspace_id {
+        if Some(target) == old.workspace_id() {
             let empty = prepare(
                 &self.settings,
                 &self.mount,
@@ -461,40 +454,6 @@ impl MountState {
         }
         old.workspaces
             .abandon_workspace(target)
-            .await
-            .map_err(other)
-    }
-
-    pub async fn fork(
-        self: &Arc<Self>,
-        old: &Arc<Shared>,
-        name: String,
-        source: WorkspaceId,
-    ) -> ApiResult<WorkspaceInfo> {
-        let _serial = self.serial.lock().await;
-        if !self.current(old) {
-            return Err(ApiError::WorkspaceChanged);
-        }
-        let base = if Some(source) == old.info.workspace_id {
-            self.record(false).await.map_err(other)?;
-            let _lock = old.working_copy.guard(INTERNAL).await;
-            old.working_copy.current().1
-        } else {
-            let handle = old.workspaces.open_workspace(source).await.map_err(other)?;
-            let ids: Vec<OperationId> = garnet_core::HeadLog::heads(handle.as_ref())
-                .await
-                .map_err(ApiError::other)?
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            select_head(old.op_store.as_ref(), &ids)
-                .await
-                .map_err(other)?
-                .ok_or_else(|| ApiError::Other("Cannot fork divergent workspace heads".into()))?
-                .clone()
-        };
-        old.workspaces
-            .create_workspace(&name, &[base.into()], CreateMode::New)
             .await
             .map_err(other)
     }
@@ -575,7 +534,9 @@ pub(crate) fn make_shared(
     (
         Arc::new(Shared {
             workspaces: prepared.workspaces,
-            info: prepared.info,
+            identity: prepared.identity,
+            workspace: prepared.workspace,
+            detached: prepared.detached,
             store: prepared.loader.store().clone(),
             op_store: prepared.loader.op_store().clone(),
             loader: prepared.loader,

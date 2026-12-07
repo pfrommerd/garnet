@@ -1,4 +1,6 @@
-//! Types that cross the daemon socket, and their conversions to jj's types.
+//! Types that cross the sockets, and their conversions to jj's types.
+
+pub mod revset;
 
 use std::error::Error;
 
@@ -127,8 +129,6 @@ impl From<ApiError> for OpStoreError {
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
-pub use garnet_store::index::Snapshot as IndexSnapshot;
-
 impl std::fmt::Debug for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for byte in &self.0 {
@@ -172,22 +172,19 @@ impl Id {
     }
 }
 
-/// What a client learns from `hello`.
+/// What a client learns from the repository's `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonInfo {
+pub struct RepositoryInfo {
     pub store_url: String,
     pub protocol_version: u32,
-    pub daemon_version: String,
-    pub workspace_id: Option<garnet_core::WorkspaceId>,
-    pub workspace_name: String,
-    pub detached: bool,
+    pub server_version: String,
     /// Opaque namespace for client-owned configuration and scratch data.
     pub cache_key: [u8; 32],
     pub root_commit_id: Id,
     pub root_change_id: Id,
     pub empty_tree_id: Id,
     pub root_operation_id: Id,
-    /// How many requests the daemon is happy to serve at once.
+    /// How many requests the server is happy to serve at once.
     pub concurrency: usize,
 }
 
@@ -408,12 +405,164 @@ impl TreeState {
     }
 }
 
-/// The mount's recorded workspace, operation and base tree.
+impl<T: garnet_core::JjId<TreeId>> From<garnet_core::CheckoutTree<T>> for TreeState {
+    fn from(tree: garnet_core::CheckoutTree<T>) -> Self {
+        Self {
+            tree_ids: tree.tree.into_iter().map(|id| Id::of(id.as_jj())).collect(),
+            labels: tree.conflict_labels,
+        }
+    }
+}
+
+impl TreeState {
+    pub fn into_checkout<T: garnet_core::JjId<TreeId>>(
+        self,
+    ) -> ApiResult<garnet_core::CheckoutTree<T>> {
+        let ids = self
+            .tree_ids
+            .iter()
+            .map(|id| T::from_jj(id.tree()))
+            .collect();
+        Ok(garnet_core::CheckoutTree {
+            tree: merge_from_vec(ids, "working-copy tree")?,
+            conflict_labels: self.labels,
+        })
+    }
+}
+
+/// A checkout's recorded workspace, operation and base tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingCopyState {
+    /// Absent while the checkout serves no workspace.
+    pub workspace: Option<garnet_core::WorkspaceId>,
     pub workspace_name: String,
     pub operation_id: Id,
     pub tree: TreeState,
+    /// The checkout is pinned to `operation_id` and cannot be changed.
+    pub detached: bool,
+}
+
+/// An index a connection holds open on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexRef {
+    Readonly(u64),
+    Mutable(u64),
+}
+
+/// Anything a connection holds open on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Handle {
+    Index(IndexRef),
+    Revset(u64),
+    Cursor(u64),
+}
+
+/// A question an index answers in one message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IndexQuery {
+    ShortestCommitPrefix(Id),
+    ResolveCommitPrefix(String),
+    Has(Id),
+    IsAncestor(Id, Id),
+    CommonAncestors(Vec<Id>, Vec<Id>),
+    AllHeadsForGc,
+    Heads(Vec<Id>),
+    ChangedPaths(Id),
+    Predecessors(Id),
+    LastChange {
+        at: Id,
+        path: String,
+        kind: garnet_core::graph_index::Origin,
+    },
+    /// One page of the last changes of the children of `dir`, in name order.
+    LastChangesIn {
+        at: Id,
+        dir: String,
+        kind: garnet_core::graph_index::Origin,
+        after: Option<String>,
+        limit: u32,
+    },
+    /// Change ids are resolved among the ancestors of `heads`.
+    ResolveChangePrefix {
+        heads: Vec<Id>,
+        prefix: String,
+    },
+    ShortestChangePrefix {
+        heads: Vec<Id>,
+        change: Id,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IndexAnswer {
+    Len(usize),
+    Bool(bool),
+    Prefix(PrefixMatch),
+    Commits(Vec<Id>),
+    MaybeCommit(Option<Id>),
+    Paths(Option<Vec<String>>),
+    Evolution(Option<WireEvolution>),
+    Entries(Vec<(String, Id)>),
+    Change(ChangeMatch),
+}
+
+/// Result of resolving a change id prefix.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ChangeMatch {
+    None,
+    /// The commits of the change, each with whether it is visible.
+    Single(Vec<(Id, bool)>),
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireEvolution {
+    pub commit: Id,
+    pub predecessors: Vec<Id>,
+    pub operation: Option<Id>,
+    pub order: u64,
+}
+
+/// Which of a revset's streams a cursor reads.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum RevsetStream {
+    Commits,
+    CommitChanges,
+    Graph,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum WireEdge {
+    Missing,
+    Direct,
+    Indirect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RevsetItems {
+    Commits(Vec<Id>),
+    CommitChanges(Vec<(Id, Id)>),
+    Graph(Vec<(Id, Vec<(Id, WireEdge)>)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevsetPage {
+    pub items: RevsetItems,
+    /// The stream ended and its cursor is gone.
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RevsetQuestion {
+    IsEmpty,
+    CountEstimate,
+    Contains(Id),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RevsetAnswer {
+    Bool(bool),
+    Count(usize, Option<usize>),
 }
 
 /// Counts of paths a checkout changed.

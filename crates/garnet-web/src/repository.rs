@@ -72,15 +72,29 @@ pub(crate) trait Host: Send + Sync {
         commit: &'a Commit,
     ) -> BoxFuture<'a, garnet_core::Result<Attribution>>;
     async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>>;
-    async fn create_workspace(&self, name: String) -> garnet_core::Result<WorkspaceInfo>;
-    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo>;
+    async fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> garnet_core::Result<WorkspaceInfo>;
+    async fn fork(
+        &self,
+        settings: &UserSettings,
+        name: String,
+        source: WorkspaceId,
+    ) -> garnet_core::Result<WorkspaceInfo>;
     async fn edit_checkout(
         &self,
+        settings: &UserSettings,
         workspace: WorkspaceId,
         edit: Edit,
     ) -> garnet_core::Result<Updated>;
-    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit)
-    -> garnet_core::Result<Saved>;
+    async fn edit_file(
+        &self,
+        settings: &UserSettings,
+        workspace: WorkspaceId,
+        edit: FileEdit,
+    ) -> garnet_core::Result<Saved>;
     fn search(
         &self,
         workspace: WorkspaceId,
@@ -112,25 +126,36 @@ impl<S: Session> Host for S {
     async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>> {
         self.repository().workspaces(filter).await
     }
-    async fn create_workspace(&self, name: String) -> garnet_core::Result<WorkspaceInfo> {
-        Session::create_workspace(self, name).await
+    async fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> garnet_core::Result<WorkspaceInfo> {
+        Session::create_workspace(self, settings, name).await
     }
-    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo> {
-        Session::fork(self, name, source).await
+    async fn fork(
+        &self,
+        settings: &UserSettings,
+        name: String,
+        source: WorkspaceId,
+    ) -> garnet_core::Result<WorkspaceInfo> {
+        Session::fork(self, settings, name, source).await
     }
     async fn edit_checkout(
         &self,
+        settings: &UserSettings,
         workspace: WorkspaceId,
         edit: Edit,
     ) -> garnet_core::Result<Updated> {
-        Session::edit_checkout(self, workspace, edit).await
+        Session::edit_checkout(self, settings, workspace, edit).await
     }
     async fn edit_file(
         &self,
+        settings: &UserSettings,
         workspace: WorkspaceId,
         edit: FileEdit,
     ) -> garnet_core::Result<Saved> {
-        Session::edit_file(self, workspace, edit).await
+        Session::edit_file(self, settings, workspace, edit).await
     }
     fn search(
         &self,
@@ -262,12 +287,15 @@ impl Sources {
         from: Option<WorkspaceId>,
     ) -> Result<WorkspaceId> {
         match self {
-            Self::Catalog { repository, .. } => {
-                let repository = repository.clone();
+            Self::Catalog {
+                repository,
+                settings,
+            } => {
+                let (repository, settings) = (repository.clone(), settings.clone());
                 local_query(move || async move {
                     let created = match from {
-                        Some(id) => repository.fork(name, id).await,
-                        None => repository.create_workspace(name).await,
+                        Some(id) => repository.fork(&settings, name, id).await,
+                        None => repository.create_workspace(&settings, name).await,
                     }
                     .map_err(|e| bad_request(e.to_string()))?;
                     Ok(created.id)
@@ -285,11 +313,14 @@ impl Sources {
         edit: garnet_store::checkout_edit::Edit,
     ) -> Result<garnet_store::checkout_edit::Updated> {
         match self {
-            Self::Catalog { repository, .. } => {
-                let repository = repository.clone();
+            Self::Catalog {
+                repository,
+                settings,
+            } => {
+                let (repository, settings) = (repository.clone(), settings.clone());
                 local_query(move || async move {
                     repository
-                        .edit_checkout(workspace, edit)
+                        .edit_checkout(&settings, workspace, edit)
                         .await
                         .map_err(|e| bad_request(e.to_string()).into())
                 })
@@ -305,11 +336,14 @@ impl Sources {
         edit: garnet_store::file_edit::FileEdit,
     ) -> Result<garnet_store::file_edit::Saved> {
         match self {
-            Self::Catalog { repository, .. } => {
-                let repository = repository.clone();
+            Self::Catalog {
+                repository,
+                settings,
+            } => {
+                let (repository, settings) = (repository.clone(), settings.clone());
                 local_query(move || async move {
                     repository
-                        .edit_file(workspace, edit)
+                        .edit_file(&settings, workspace, edit)
                         .await
                         .map_err(|e| bad_request(e.to_string()).into())
                 })

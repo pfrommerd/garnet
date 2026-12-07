@@ -82,8 +82,17 @@ pub trait SessionLoader: WorkspaceLoader {
     /// jj's loader over another workspace of the same repository.
     fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader>;
     async fn list(&self, filter: WorkspaceFilter) -> Result<Vec<WorkspaceInfo>>;
-    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo>;
-    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo>;
+    async fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> Result<WorkspaceInfo>;
+    async fn fork(
+        &self,
+        settings: &UserSettings,
+        name: String,
+        source: WorkspaceId,
+    ) -> Result<WorkspaceInfo>;
     async fn abandon(&self, id: WorkspaceId) -> Result<()>;
     async fn index_admin(&self, op: OperationId, action: IndexAction) -> Result<IndexStats>;
     /// The commit that last changed `path` as seen from `at`.
@@ -94,7 +103,12 @@ pub trait SessionLoader: WorkspaceLoader {
         kind: Origin,
     ) -> BackendResult<Option<CommitId>>;
     async fn search(&self, scope: Heads) -> Result<BoundWorkspace>;
-    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit) -> Result<Saved>;
+    async fn edit_file(
+        &self,
+        settings: &UserSettings,
+        workspace: WorkspaceId,
+        edit: FileEdit,
+    ) -> Result<Saved>;
     async fn serve_web(
         &self,
         listener: TcpListener,
@@ -219,11 +233,20 @@ impl<S: Transport> SessionLoader for Open<S> {
     async fn list(&self, filter: WorkspaceFilter) -> Result<Vec<WorkspaceInfo>> {
         self.session.repository().workspaces(filter).await
     }
-    async fn create_workspace(&self, name: String) -> Result<WorkspaceInfo> {
-        self.session.create_workspace(name).await
+    async fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> Result<WorkspaceInfo> {
+        self.session.create_workspace(settings, name).await
     }
-    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo> {
-        self.session.fork(name, source).await
+    async fn fork(
+        &self,
+        settings: &UserSettings,
+        name: String,
+        source: WorkspaceId,
+    ) -> Result<WorkspaceInfo> {
+        self.session.fork(settings, name, source).await
     }
     async fn abandon(&self, id: WorkspaceId) -> Result<()> {
         self.session.repository().abandon_workspace(id).await
@@ -251,8 +274,13 @@ impl<S: Transport> SessionLoader for Open<S> {
     async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
         self.session.search(scope).await
     }
-    async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit) -> Result<Saved> {
-        self.session.edit_file(workspace, edit).await
+    async fn edit_file(
+        &self,
+        settings: &UserSettings,
+        workspace: WorkspaceId,
+        edit: FileEdit,
+    ) -> Result<Saved> {
+        self.session.edit_file(settings, workspace, edit).await
     }
     async fn serve_web(
         &self,

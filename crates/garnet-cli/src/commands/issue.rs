@@ -292,7 +292,7 @@ pub(crate) async fn run(
         .await
         .map_err(user_error)?;
     let saved = catalog
-        .edit_file(ws, prepared.edit)
+        .edit_file(command.settings(), ws, prepared.edit)
         .await
         .map_err(user_error)?;
     writeln!(ui.stdout(), "{}  {}", prepared.id, saved.commit)?;

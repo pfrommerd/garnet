@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use garnet_core::{
-    CreateMode, Result, WorkspaceCreator, WorkspaceFilter, WorkspaceId, WorkspaceInfo,
-    WorkspaceManager, WorkspaceManagerExt as _, WorkspaceStream,
+    CreateMode, Result, WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager,
+    WorkspaceManagerExt as _, WorkspaceStream,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -61,7 +61,6 @@ pub struct ObjectWorkspaceProvider {
     io: Arc<Remote>,
     catalog: Arc<Catalog>,
     pub(crate) feed: Option<Arc<dyn HeadFeed>>,
-    selected: Option<WorkspaceId>,
 }
 
 impl ObjectWorkspaceProvider {
@@ -77,17 +76,7 @@ impl ObjectWorkspaceProvider {
                 repository: format!("s3://{}{}", url.host_str()?, url.path()),
             }) as Arc<dyn HeadFeed>)
         })();
-        Self {
-            io,
-            catalog,
-            feed,
-            selected: None,
-        }
-    }
-    /// The same catalog, opened on workspace `id`.
-    pub fn select(mut self, id: WorkspaceId) -> Self {
-        self.selected = Some(id);
-        self
+        Self { io, catalog, feed }
     }
 
     pub(crate) fn bind(&self, log: impl Into<String>) -> Arc<S3OpHeadsStore> {
@@ -119,10 +108,6 @@ impl ObjectWorkspaceProvider {
 impl WorkspaceManager for ObjectWorkspaceProvider {
     type WorkspaceId = WorkspaceId;
     type Heads = S3OpHeadsStore;
-
-    fn current_workspace(&self) -> Option<WorkspaceId> {
-        self.selected
-    }
 
     fn list_workspaces(&self, filter: WorkspaceFilter) -> WorkspaceStream<'_> {
         // The ID and name indexes answer without listing the catalog.
@@ -162,9 +147,7 @@ impl WorkspaceManager for ObjectWorkspaceProvider {
         self.catalog.forget(id).await?;
         Ok(())
     }
-}
 
-impl WorkspaceCreator for ObjectWorkspaceProvider {
     async fn create_workspace(
         &self,
         name: &str,

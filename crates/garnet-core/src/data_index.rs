@@ -1,5 +1,5 @@
 //! Typed repository search: one query over the revisions a revset selects.
-use crate::revset::RevsetQuery;
+use crate::revset::Revset;
 use crate::{Id, Result};
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchQuery<C> {
     /// Evaluated where the index lives, against the pinned operation.
-    pub revisions: RevsetQuery<C>,
+    pub revisions: Revset<C>,
     /// Matched case-sensitively against each line of a file and anywhere in a
     /// description. Empty matches every file path and every commit.
     pub text: String,
@@ -47,7 +47,7 @@ pub struct FileFilter {
 impl<C> Default for SearchQuery<C> {
     fn default() -> Self {
         Self {
-            revisions: RevsetQuery::default(),
+            revisions: Revset::default(),
             text: String::new(),
             regex: false,
             search_files: true,

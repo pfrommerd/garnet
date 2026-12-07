@@ -10,7 +10,7 @@ use jj_lib::op_store::OpStoreResult;
 use jj_lib::op_store::View;
 
 use crate::STORE_NAME;
-use crate::client::Connection;
+use crate::client::RepoConnection as Connection;
 use crate::wire::Id;
 use crate::wire::PrefixMatch;
 use crate::wire::millis_since_epoch;

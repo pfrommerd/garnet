@@ -64,8 +64,8 @@ async fn bookmark(repo: &Arc<ReadonlyRepo>, name: &str, commit: &Commit) -> Arc<
     tx.commit("bookmark").await.unwrap()
 }
 
-fn revset(text: &str) -> RevsetQuery {
-    RevsetQuery::parse(text).unwrap()
+fn revset(text: &str) -> Revset {
+    Revset::parse(text).unwrap()
 }
 
 /// Every event of a search, waiting out indexing.
@@ -300,7 +300,7 @@ async fn one_search_covers_the_files_and_commits_a_revset_selects() {
     );
     // An exact id needs no name, and need not be visible to be searched.
     let exact = SearchQuery {
-        revisions: RevsetQuery::Commit(SearchCommitId::try_from(c.id()).unwrap()).ancestors(),
+        revisions: Revset::Commit(SearchCommitId::try_from(c.id()).unwrap()).ancestors(),
         search_files: false,
         ..Default::default()
     };

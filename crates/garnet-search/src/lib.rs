@@ -8,7 +8,7 @@ mod scale_test;
 use async_trait::async_trait;
 mod types;
 use garnet_core::Result;
-use garnet_core::revset::{JjRevsets, RevsetEvaluator as _, RevsetSelection as _, Shape};
+use garnet_core::revset::{JjRevsets, JjSelection, ResolvedRevset as _, RevsetEvaluator as _};
 pub use ids::{SearchChangeId, SearchCommitId, SearchOperationId};
 use ingest::{Level, Source};
 use std::{
@@ -19,7 +19,10 @@ use std::{
 };
 pub use types::*;
 type RawHeadHandle = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
-use jj_lib::{backend::CommitId, op_store::OperationId, repo::RepoLoader};
+use jj_lib::revset::{GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, RevsetExpression};
+use jj_lib::{
+    backend::CommitId, object_id::ObjectId as _, op_store::OperationId, repo::RepoLoader,
+};
 use rusqlite::Connection;
 
 #[derive(Debug)]
@@ -123,7 +126,7 @@ impl Index {
 struct Job {
     loader: RepoLoader,
     operation: OperationId,
-    revisions: garnet_core::RevsetQuery<CommitId>,
+    revisions: garnet_core::Revset<CommitId>,
     known: Option<(bool, Vec<CommitId>)>,
 }
 impl Job {
@@ -141,6 +144,29 @@ impl Job {
         };
         ingest::build(db, &store, sel, level, source).await
     }
+}
+
+/// The commits of a selection the index can hold without enumerating it:
+/// exactly these, or when the flag is set, these and all their ancestors.
+fn listed(selection: &JjSelection<'_>) -> Option<(bool, Vec<CommitId>)> {
+    let (closure, ids) = match selection.expression()? {
+        RevsetExpression::Commits(ids) => (false, ids),
+        RevsetExpression::Ancestors {
+            heads,
+            generation,
+            parents_range,
+        } if *generation == GENERATION_RANGE_FULL && *parents_range == PARENTS_RANGE_FULL => {
+            match heads.as_ref() {
+                RevsetExpression::Commits(ids) => (true, ids),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut ids = ids.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    Some((closure, ids))
 }
 
 /// The repository as it stood at `operation`. Heads are not reconciled.
@@ -187,14 +213,22 @@ impl Batches for Bound {
             })?;
             let revsets = tokio::runtime::Handle::current().block_on(view(&loader, &operation))?;
             let selection = revsets.evaluate(&revisions)?;
-            let (closure, known) = match selection.shape() {
-                Shape::Ancestors(heads) => (true, Some(heads.to_vec())),
-                Shape::Commits(ids) => (false, Some(ids.to_vec())),
-                Shape::Other => (false, None),
+            let known = listed(&selection);
+            let (closure, members) = match &known {
+                Some((closure, ids)) => (*closure, ids.as_slice()),
+                None => (false, Default::default()),
+            };
+            // A listed selection holds the same commits whatever the view.
+            let key = match &known {
+                Some(_) => {
+                    let ids = members.iter().map(|id| id.hex()).collect::<Vec<_>>();
+                    let kind = if closure { "ancestors" } else { "commits" };
+                    format!("{kind}:{}", ids.join(","))
+                }
+                None => selection.key().to_owned(),
             };
             let mut db = index.connect()?;
-            let members = known.as_deref().unwrap_or_default();
-            let (sel, indexed) = ingest::select(&mut db, selection.key(), closure, members)?;
+            let (sel, indexed) = ingest::select(&mut db, &key, closure, members)?;
             let level = if q.search_files {
                 Level::Files
             } else {
@@ -206,7 +240,7 @@ impl Batches for Bound {
                     loader,
                     operation,
                     revisions,
-                    known: known.map(|ids| (closure, ids)),
+                    known,
                 };
                 index.pending(sel, level, job)?;
                 return Ok(Page::Indexing { operation: at });

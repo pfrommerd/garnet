@@ -1,54 +1,35 @@
-//! The RPC service a mount daemon exposes.
+//! The two RPC services: a repository, and the checkout of one workspace.
 
 use garnet_core::RecordId;
-use garnet_core::graph_index::Origin;
+use garnet_core::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use garnet_store::native::Metadata;
 use serde_bytes::ByteBuf;
 
 use crate::wire::ApiResult;
 use crate::wire::CheckoutCounts;
-use crate::wire::DaemonInfo;
 use crate::wire::Id;
 use crate::wire::PrefixMatch;
+use crate::wire::RepositoryInfo;
 use crate::wire::TreeState;
 use crate::wire::WireCommit;
 use crate::wire::WorkingCopyState;
+use crate::wire::revset::WireExpression;
+use crate::wire::{Handle, IndexAnswer, IndexQuery, IndexRef};
+use crate::wire::{RevsetAnswer, RevsetPage, RevsetQuestion, RevsetStream};
 use crate::wire::{WireOperation, WireTree, WireView};
 
-/// Everything a client can ask of a mount daemon.
-///
-/// The calls fall into four groups that mirror jj-lib's traits: the commit
-/// backend, the operation store, the operation heads, and the working copy
-/// (the `wc_*` calls).
+/// Everything a client can ask of a repository. The calls mirror the store
+/// traits of `garnet-core` one group at a time: the commit backend, the
+/// operation store, the workspace catalog and its head logs, aliases, search
+/// and the commit index.
 ///
 /// Paths are jj's internal repo-path strings (`dir/file`, empty for the
 /// root). Views and operations use serde wire wrappers.
 #[tarpc::service]
-pub trait Daemon {
-    /// Keep hello first so clients and daemons can negotiate the protocol
-    /// before exchanging any version-specific message.
-    async fn hello(protocol_version: u32) -> ApiResult<DaemonInfo>;
-    async fn edit_checkout(
-        workspace: garnet_core::WorkspaceId,
-        edit: garnet_store::checkout_edit::Edit,
-    ) -> ApiResult<garnet_store::checkout_edit::Updated>;
-    async fn edit_file(
-        workspace: garnet_core::WorkspaceId,
-        edit: garnet_store::file_edit::FileEdit,
-    ) -> ApiResult<garnet_store::file_edit::Saved>;
-    /// One batch of a search. `operation` is the one to resolve the revset at;
-    /// without it the daemon uses the workspace's head and reports which it was.
-    async fn search(
-        scope: garnet_search::Heads,
-        operation: Option<garnet_search::SearchOperationId>,
-        query: garnet_search::SearchQuery,
-    ) -> ApiResult<garnet_search::Page>;
-    async fn ensure_index(op: Id) -> ApiResult<()>;
-    async fn index_snapshot(op: Id, cached: Vec<String>) -> ApiResult<crate::wire::IndexSnapshot>;
-    async fn index_admin(
-        op: Id,
-        action: garnet_store::index::IndexAction,
-    ) -> ApiResult<garnet_store::index::IndexStats>;
+pub trait RepositoryApi {
+    /// Keep hello first so both ends can negotiate the protocol before
+    /// exchanging any version-specific message.
+    async fn hello(protocol_version: u32) -> ApiResult<RepositoryInfo>;
 
     // Commit backend.
     async fn read_file(path: String, id: Id) -> ApiResult<ByteBuf>;
@@ -72,6 +53,8 @@ pub trait Daemon {
         signature: Option<ByteBuf>,
     ) -> ApiResult<(Id, WireCommit)>;
     async fn backend_gc(heads: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
+    /// Authorship recorded beside a commit.
+    async fn read_metadata(commit: Id) -> ApiResult<Option<Metadata>>;
 
     // Operation store.
     async fn read_view(id: Id) -> ApiResult<WireView>;
@@ -81,44 +64,27 @@ pub trait Daemon {
     async fn resolve_operation_id_prefix(hex_prefix: String) -> ApiResult<PrefixMatch>;
     async fn op_store_gc(head_ids: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
-    // Operation heads of this workspace's log.
-    async fn get_op_heads(heads: garnet_search::Heads) -> ApiResult<Vec<Id>>;
-    async fn update_op_heads(
-        heads: garnet_search::Heads,
-        old_ids: Vec<Id>,
-        new_id: Id,
-    ) -> ApiResult<()>;
+    // The head log of one workspace.
+    async fn get_op_heads(workspace: WorkspaceId) -> ApiResult<Vec<Id>>;
+    async fn update_op_heads(workspace: WorkspaceId, old_ids: Vec<Id>, new_id: Id)
+    -> ApiResult<()>;
+    /// Waits for the log's lock and returns a token for [`Self::unlock_op_heads`].
+    /// The lock is released when the connection closes.
+    async fn lock_op_heads(workspace: WorkspaceId) -> ApiResult<u64>;
+    async fn unlock_op_heads(token: u64) -> ApiResult<()>;
 
-    /// Management requests operate on the mount, not on jj's working copy.
-    /// Entries are in presentation order for `filter`.
-    async fn list_workspaces(
-        store: Option<String>,
-        filter: garnet_core::WorkspaceFilter,
-    ) -> ApiResult<Vec<garnet_core::WorkspaceInfo>>;
-    async fn switch_workspace(
-        id: garnet_core::WorkspaceId,
-        store: Option<String>,
-        revision: Option<String>,
-    ) -> ApiResult<garnet_core::WorkspaceInfo>;
-    async fn fork_workspace(
+    // Workspace catalog. Entries are in presentation order for `filter`.
+    async fn list_workspaces(filter: WorkspaceFilter) -> ApiResult<Vec<WorkspaceInfo>>;
+    /// With `open_existing`, a workspace that already has the name is returned as it is.
+    async fn create_workspace(
         name: String,
-        from: garnet_core::WorkspaceId,
-    ) -> ApiResult<garnet_core::WorkspaceInfo>;
-    async fn create_workspace(name: String) -> ApiResult<garnet_core::WorkspaceInfo>;
-    async fn abandon_workspace(target: garnet_core::WorkspaceId) -> ApiResult<()>;
+        bases: Vec<Id>,
+        open_existing: bool,
+    ) -> ApiResult<WorkspaceInfo>;
+    async fn fork_workspace(name: String, source: WorkspaceId) -> ApiResult<WorkspaceInfo>;
+    async fn abandon_workspace(target: WorkspaceId) -> ApiResult<()>;
 
-    /// The commit that last changed `path` as seen from `at`.
-    async fn last_change(at: Id, path: String, kind: Origin) -> ApiResult<Option<Id>>;
-    /// One page of the last changes of the children of `dir`, in name order.
-    async fn last_changes_in(
-        at: Id,
-        dir: String,
-        kind: Origin,
-        after: Option<String>,
-        limit: u32,
-    ) -> ApiResult<Vec<(String, Id)>>;
-    /// Authorship recorded beside a commit.
-    async fn read_metadata(commit: Id) -> ApiResult<Option<Metadata>>;
+    // Aliases.
     async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
     async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
     async fn register_alias(
@@ -129,26 +95,71 @@ pub trait Daemon {
         reverse: bool,
     ) -> ApiResult<()>;
 
-    // Working copy. Everything but `wc_state` and `wc_lock` requires the
-    // lock, which belongs to the connection and is released when the
-    // connection closes.
-    /// The operation and base tree recorded for the mount.
-    async fn wc_state() -> ApiResult<WorkingCopyState>;
+    /// One batch of a search. `operation` is the one to resolve the revset at;
+    /// without it the workspace's head is used and the page reports which it was.
+    async fn search(
+        workspace: WorkspaceId,
+        operation: Option<garnet_search::SearchOperationId>,
+        query: garnet_search::SearchQuery,
+    ) -> ApiResult<garnet_search::Page>;
+
+    // Commit index. An index, a revset evaluated on one and a position in a
+    // revset's stream are held open for the connection until released.
+    async fn index_open(operation: Id) -> ApiResult<u64>;
+    /// A mutable index starting from readonly index `base`.
+    async fn index_start_modification(base: u64) -> ApiResult<u64>;
+    async fn index_add_commit(index: u64, commit: Id) -> ApiResult<()>;
+    async fn index_merge_in(index: u64, other: u64) -> ApiResult<()>;
+    /// Stores mutable index `index` as the index of `operation`, consuming it,
+    /// and returns the resulting readonly index.
+    async fn index_write(index: u64, operation: Id) -> ApiResult<u64>;
+    async fn index_query(index: IndexRef, query: IndexQuery) -> ApiResult<IndexAnswer>;
+    async fn revset_evaluate(index: IndexRef, expression: WireExpression) -> ApiResult<u64>;
+    async fn revset_query(revset: u64, question: RevsetQuestion) -> ApiResult<RevsetAnswer>;
+    /// A cursor at the start of one of the revset's streams.
+    async fn revset_stream(revset: u64, stream: RevsetStream) -> ApiResult<u64>;
+    async fn revset_next(cursor: u64, limit: u32) -> ApiResult<RevsetPage>;
+    async fn release(handle: Handle) -> ApiResult<()>;
+    async fn index_admin(
+        op: Id,
+        action: garnet_store::index::IndexAction,
+    ) -> ApiResult<garnet_store::index::IndexStats>;
+}
+
+/// Everything a client can ask of a checkout. Everything from `snapshot` to
+/// `unlock` requires the lock, which belongs to the connection and is released
+/// when the connection closes.
+#[tarpc::service]
+pub trait CheckoutApi {
+    async fn hello(protocol_version: u32) -> ApiResult<()>;
+    /// The workspace, operation and base tree recorded for the checkout.
+    async fn state() -> ApiResult<WorkingCopyState>;
     /// Waits for the working-copy lock and returns the state at that moment.
-    async fn wc_lock() -> ApiResult<WorkingCopyState>;
-    /// Flushes pending writes and returns the tree of the mounted files.
-    async fn wc_snapshot() -> ApiResult<TreeState>;
-    /// Makes the mount show `commit_id`'s tree.
-    async fn wc_check_out(commit_id: Id) -> ApiResult<CheckoutCounts>;
-    /// Records `commit_id`'s tree as the base without changing any file.
-    async fn wc_reset(commit_id: Id) -> ApiResult<()>;
-    async fn wc_rename_workspace(name: String) -> ApiResult<()>;
+    async fn lock() -> ApiResult<WorkingCopyState>;
+    /// Flushes pending writes and returns the tree of the files.
+    async fn snapshot() -> ApiResult<TreeState>;
+    /// Makes the files show `commit`'s tree.
+    async fn check_out(commit: Id) -> ApiResult<CheckoutCounts>;
+    /// Records `commit`'s tree as the base without changing any file.
+    async fn reset(commit: Id) -> ApiResult<()>;
+    async fn rename_workspace(name: String) -> ApiResult<()>;
     /// Records the operation the working copy now corresponds to and
     /// releases the lock.
-    async fn wc_finish(operation_id: Id) -> ApiResult<()>;
+    async fn finish(operation: Id) -> ApiResult<()>;
     /// Releases the lock without recording anything.
-    async fn wc_unlock() -> ApiResult<()>;
+    async fn unlock() -> ApiResult<()>;
 
+    // The mount that shows the checkout.
+    /// Workspaces of `store`, which need not be the one checked out.
+    async fn list_workspaces(
+        store: String,
+        filter: WorkspaceFilter,
+    ) -> ApiResult<Vec<WorkspaceInfo>>;
+    async fn switch_workspace(
+        id: WorkspaceId,
+        store: Option<String>,
+        revision: Option<String>,
+    ) -> ApiResult<WorkspaceInfo>;
     /// Takes a final snapshot, unmounts and exits.
     async fn shutdown() -> ApiResult<()>;
 }

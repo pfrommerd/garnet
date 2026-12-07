@@ -24,7 +24,9 @@ use crate::{Attr, Filesystem, NodeKind, SetAttr};
 
 const ROOT: InodeId = InodeId(FUSE_ROOT_ID);
 const DOT: InodeId = InodeId(2);
-const SOCKET: InodeId = InodeId(3);
+/// Virtual sockets take the inodes from here up to the first tracked one.
+const FIRST_SOCKET: u64 = 3;
+const MAX_SOCKETS: usize = 8;
 // Lookups revalidate against the current checkout. A checkout gives a changed
 // file a new inode and nothing but the kernel's own writes changes an
 // existing one, so the kernel may keep an inode's pages across opens.
@@ -37,13 +39,18 @@ pub struct Mount {
 
 impl Mount {
     /// Starts the io_uring session. A successful filesystem operation through
-    /// the mount (e.g. binding the daemon socket) also proves initialization.
+    /// the mount (e.g. binding a daemon socket) also proves initialization.
+    /// `socket_names` are the sockets that may be bound in the virtual
+    /// `dot_name` directory.
     pub async fn start<B: garnet_core::RepositoryExt>(
         path: PathBuf,
         filesystem: Arc<Filesystem<B>>,
         dot_name: &'static str,
-        socket_name: &'static str,
+        socket_names: &[&'static str],
     ) -> io::Result<Self> {
+        if socket_names.len() > MAX_SOCKETS {
+            return Err(io::Error::other("too many virtual sockets"));
+        }
         let path = tokio::task::spawn_blocking(move || path.canonicalize()).await??;
         let mount_path = path.clone();
         let options = MountOptions::new()
@@ -59,8 +66,9 @@ impl Mount {
             filesystem,
             runtime: Handle::current(),
             dot_name,
-            socket_name,
-            socket_exists: AtomicBool::new(false),
+            sockets: (socket_names.iter())
+                .map(|name| (*name, AtomicBool::new(false)))
+                .collect(),
             // SAFETY: These libc functions have no preconditions.
             uid: unsafe { libc::geteuid() },
             gid: unsafe { libc::getegid() },
@@ -148,8 +156,8 @@ struct Binding<B> {
     // fractal-fuse runs on compio threads. The object store uses Tokio IO.
     runtime: Handle,
     dot_name: &'static str,
-    socket_name: &'static str,
-    socket_exists: AtomicBool,
+    /// Each virtual socket and whether it has been bound.
+    sockets: Vec<(&'static str, AtomicBool)>,
     uid: u32,
     gid: u32,
 }
@@ -220,18 +228,33 @@ impl<B: garnet_core::RepositoryExt> Binding<B> {
         self.raw_attr(FileType::Directory, DOT.0, 0o700, 0, Timestamp::default())
     }
 
-    fn socket_attr(&self) -> FileAttr {
-        self.raw_attr(FileType::Socket, SOCKET.0, 0o600, 0, Timestamp::default())
+    fn socket_attr(&self, socket: usize) -> FileAttr {
+        let inode = FIRST_SOCKET + socket as u64;
+        self.raw_attr(FileType::Socket, inode, 0o600, 0, Timestamp::default())
+    }
+
+    /// Which virtual socket `inode` is, bound or not.
+    fn socket(&self, inode: InodeId) -> Option<usize> {
+        let socket = inode.0.checked_sub(FIRST_SOCKET)? as usize;
+        (socket < self.sockets.len()).then_some(socket)
+    }
+
+    fn socket_named(&self, name: &OsStr) -> Option<usize> {
+        self.sockets.iter().position(|(socket, _)| name == *socket)
+    }
+
+    fn bound(&self, socket: usize) -> bool {
+        self.sockets[socket].1.load(Ordering::Acquire)
     }
 
     fn is_virtual(&self, inode: InodeId) -> bool {
-        inode == DOT || inode == SOCKET
+        inode == DOT || self.socket(inode).is_some()
     }
 
     /// Refuses to create, remove or rename the virtual entries or anything
     /// inside the virtual directory.
     fn tracked(&self, parent: InodeId, name: &OsStr) -> FsResult<()> {
-        if parent == DOT || parent == SOCKET || (parent == ROOT && name == self.dot_name) {
+        if self.is_virtual(parent) || (parent == ROOT && name == self.dot_name) {
             Err(EPERM)
         } else {
             Ok(())
@@ -257,10 +280,9 @@ impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
 
     async fn lookup(&self, _: Request, parent: InodeId, name: &OsStr) -> FsResult<ReplyEntry> {
         if parent == DOT {
-            return if name == self.socket_name && self.socket_exists.load(Ordering::Acquire) {
-                Ok(entry(self.socket_attr()))
-            } else {
-                Err(ENOENT)
+            return match self.socket_named(name) {
+                Some(socket) if self.bound(socket) => Ok(entry(self.socket_attr(socket))),
+                _ => Err(ENOENT),
             };
         }
         if parent == ROOT && name == self.dot_name {
@@ -288,11 +310,11 @@ impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
     ) -> FsResult<ReplyAttr> {
         let attr = if inode == DOT {
             self.dot_attr()
-        } else if inode == SOCKET {
-            if !self.socket_exists.load(Ordering::Acquire) {
+        } else if let Some(socket) = self.socket(inode) {
+            if !self.bound(socket) {
                 return Err(ENOENT);
             }
-            self.socket_attr()
+            self.socket_attr(socket)
         } else {
             self.attr(
                 self.run(|fs| async move { fs.getattr(inode.0).await })
@@ -334,7 +356,7 @@ impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
         })
     }
 
-    // bind(2) creates the virtual socket via FUSE MKNOD. Its fixed inode
+    // bind(2) creates a virtual socket via FUSE MKNOD. Its fixed inode
     // survives FORGET and checkouts, and `.gn` never enters the repo tree.
     async fn mknod(
         &self,
@@ -345,16 +367,16 @@ impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
         _: u32,
     ) -> FsResult<ReplyEntry> {
         if parent == DOT {
-            if req.uid != self.uid
-                || name != self.socket_name
-                || mode & libc::S_IFMT != libc::S_IFSOCK
-            {
+            let socket = self.socket_named(name);
+            let Some(socket) =
+                socket.filter(|_| req.uid == self.uid && mode & libc::S_IFMT == libc::S_IFSOCK)
+            else {
                 return Err(EPERM);
-            }
-            if self.socket_exists.swap(true, Ordering::AcqRel) {
+            };
+            if self.sockets[socket].1.swap(true, Ordering::AcqRel) {
                 return Err(EEXIST);
             }
-            return Ok(entry(self.socket_attr()));
+            return Ok(entry(self.socket_attr(socket)));
         }
         self.tracked(parent, name)?;
         // The tree holds files, directories and symlinks only.
@@ -572,41 +594,46 @@ impl<B: garnet_core::RepositoryExt> fractal_fuse::Filesystem for Binding<B> {
         offset: u64,
         _: u32,
     ) -> FsResult<Vec<DirectoryEntry>> {
+        // Each entry with its inode; zero leaves the kernel to look it up.
         let mut entries = vec![
-            (b".".to_vec(), FileType::Directory),
-            (b"..".to_vec(), FileType::Directory),
+            (b".".to_vec(), FileType::Directory, inode.0),
+            (b"..".to_vec(), FileType::Directory, 0),
         ];
+        if inode == ROOT || inode == DOT {
+            entries[1].2 = ROOT.0;
+        }
         if inode == DOT {
-            if self.socket_exists.load(Ordering::Acquire) {
-                entries.push((self.socket_name.as_bytes().to_vec(), FileType::Socket));
+            for (socket, (name, _)) in self.sockets.iter().enumerate() {
+                if self.bound(socket) {
+                    let inode = FIRST_SOCKET + socket as u64;
+                    entries.push((name.as_bytes().to_vec(), FileType::Socket, inode));
+                }
             }
         } else {
             let children = self
                 .run(|fs| async move { fs.readdir(inode.0).await })
                 .await?;
             if inode == ROOT {
-                entries.push((self.dot_name.as_bytes().to_vec(), FileType::Directory));
+                entries.push((
+                    self.dot_name.as_bytes().to_vec(),
+                    FileType::Directory,
+                    DOT.0,
+                ));
             }
             entries.extend(
                 children
                     .into_iter()
                     .filter(|(name, _)| inode != ROOT || name != self.dot_name)
-                    .map(|(name, kind)| (name.into_bytes(), file_type(kind))),
+                    .map(|(name, kind)| (name.into_bytes(), file_type(kind), 0)),
             );
         }
         Ok(entries
             .into_iter()
             .enumerate()
-            .filter_map(|(i, (name, kind))| {
+            .filter_map(|(i, (name, kind, ino))| {
                 let next = i as u64 + 1;
                 (next > offset).then_some(DirectoryEntry {
-                    ino: match i {
-                        0 => inode.0,
-                        1 if inode == ROOT || inode == DOT => ROOT.0,
-                        2 if inode == ROOT => DOT.0,
-                        2 if inode == DOT => SOCKET.0,
-                        _ => 0,
-                    },
+                    ino,
                     offset: next,
                     kind,
                     name,

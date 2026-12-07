@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::Repo as _;
 
-use crate::server::Shared;
+use crate::attachment::Shared;
 
 /// The working-copy lock session of the daemon's own snapshots.
 pub(crate) const SESSION: u64 = u64::MAX - 2;

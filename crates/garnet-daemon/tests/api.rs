@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use futures::AsyncReadExt as _;
 use garnet_api::ApiError;
-use garnet_api::client::Connection;
 use garnet_api::client::DaemonBackend;
+use garnet_api::client::{CheckoutConnection, RepoConnection};
 use garnet_api::wire::Id;
 use garnet_api::wire::WireCommit;
 use garnet_daemon::DaemonConfig;
@@ -122,8 +122,21 @@ impl TestDaemon {
         self.root.path().join("mount")
     }
 
-    fn connect(&self) -> Arc<Connection> {
-        Connection::connect(&garnet_api::socket_path(&self.mount())).unwrap()
+    /// A connection to the repository's socket.
+    fn connect(&self) -> Arc<RepoConnection> {
+        RepoConnection::connect(&garnet_api::repository_socket_path(&self.mount())).unwrap()
+    }
+
+    /// A connection to the checkout's socket.
+    fn checkout(&self) -> Arc<CheckoutConnection> {
+        CheckoutConnection::connect(&garnet_api::checkout_socket_path(&self.mount())).unwrap()
+    }
+
+    /// What the mount shows now.
+    fn state(&self) -> garnet_api::wire::WorkingCopyState {
+        self.checkout()
+            .call_blocking(|rpc, ctx| async move { rpc.state(ctx).await })
+            .unwrap()
     }
 
     /// Loads the mounted workspace the way the command line does.
@@ -143,9 +156,18 @@ impl TestDaemon {
 fn direct_and_mounted_command_repositories_share_the_same_contract() {
     use garnet_core::WorkspaceManagerExt as _;
     use garnet_store::session::{Heads, Session};
-    async fn exercise<S: Session>(repo: &S) {
+    async fn exercise<S: Session>(repo: &S)
+    where
+        <S::Repository as garnet_core::graph_index::GraphIndexStore>::Readonly:
+            garnet_core::graph_index::ReadonlyGraphIndex<
+                    CommitId = garnet_store::ids::CommitId,
+                    OperationId = garnet_store::ids::OperationId,
+                >,
+    {
         let settings = settings();
-        repo.create_workspace("contract".into()).await.unwrap();
+        repo.create_workspace(&settings, "contract".into())
+            .await
+            .unwrap();
         let id = repo
             .repository()
             .workspaces(garnet_core::WorkspaceFilter::All)
@@ -155,7 +177,7 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .find(|w| w.name == "contract")
             .unwrap()
             .id;
-        let other = repo.fork("trunk".into(), id).await.unwrap();
+        let other = repo.fork(&settings, "trunk".into(), id).await.unwrap();
         let trunk = repo.loader(&settings, other.id.into()).unwrap();
         let workspace = repo.loader(&settings, Heads::Workspace(id)).unwrap();
         assert_eq!(
@@ -184,6 +206,7 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         tx.commit("set up trunk main").await.unwrap();
         let saved = repo
             .edit_file(
+                &settings,
                 other.id,
                 FileEdit {
                     reference: "local:main".into(),
@@ -212,11 +235,13 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         assert_eq!(file_commit.description(), original.description());
         // The index answers how the change evolved without the operation log.
         use futures::TryStreamExt as _;
-        assert!(garnet_store::index::LocalIndex::of(&after).is_some());
-        let evolved: Vec<_> = garnet_store::index::evolution(&after, std::slice::from_ref(tip))
-            .try_collect()
-            .await
-            .unwrap();
+        let evolved: Vec<_> = garnet_store::index::evolution_in::<
+            <S::Repository as garnet_core::graph_index::GraphIndexStore>::Readonly,
+        >(&after, std::slice::from_ref(tip))
+        .expect("the repository's own index")
+        .try_collect()
+        .await
+        .unwrap();
         assert_eq!(evolved[0].commit.id(), tip);
         assert!(evolved[0].operation.is_some());
         assert!(!evolved[0].predecessor_ids().is_empty());
@@ -322,10 +347,10 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
 #[test]
 fn generated_file_is_scoped_and_searchable_through_the_mount() {
     use futures::TryStreamExt as _;
-    use garnet_core::RevsetQuery;
+    use garnet_core::Revset;
     use garnet_core::data_index::{Event, FileFilter, SearchHit, SearchQuery};
     let id = |function: &str, prefix: &str| {
-        RevsetQuery::function(function, vec![RevsetQuery::String(prefix.to_owned())])
+        Revset::function(function, vec![Revset::String(prefix.to_owned())])
     };
     use garnet_search::Heads;
     use garnet_store::file_edit::FileEdit;
@@ -363,6 +388,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
         let base = seed.id().hex();
         let saved = repository
             .edit_file(
+                &settings(),
                 selected,
                 FileEdit {
                     reference: String::new(),
@@ -418,7 +444,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                 None,
                 SearchQuery {
                     // The daemon resolves the names; only an exact id is sent as one.
-                    revisions: RevsetQuery::Commit(amended.id().into())
+                    revisions: Revset::Commit(amended.id().into())
                         .ancestors()
                         .intersection(id("commit_id", &amended.id().hex()[..7]))
                         .intersection(id("change_id", &amended.change_id().reverse_hex()[..5])),
@@ -446,9 +472,13 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             loader.op_heads_store().get_op_heads().await.unwrap().len(),
             1
         );
-        let fork = repository.fork("offline".into(), selected).await.unwrap();
+        let fork = repository
+            .fork(&settings(), "offline".into(), selected)
+            .await
+            .unwrap();
         repository
             .edit_file(
+                &settings(),
                 fork.id,
                 FileEdit {
                     reference: String::new(),
@@ -470,7 +500,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                     id,
                     None,
                     SearchQuery {
-                        revisions: RevsetQuery::AtCurrentWorkspace,
+                        revisions: Revset::AtCurrentWorkspace,
                         text: "needle".into(),
                         search_text: false,
                         files: FileFilter {
@@ -613,14 +643,14 @@ fn mounts_follow_shared_heads_without_running_a_command_on_the_follower() {
             &settings(),
         ))
         .unwrap();
-    let conn = Connection::connect(&garnet_api::socket_path(&mount)).unwrap();
+    let conn = CheckoutConnection::connect(&garnet_api::checkout_socket_path(&mount)).unwrap();
     let repo = write_file_in_wc(&mut first.workspace(), "shared.txt", "hello\n").block_on();
     let expected = Id::of(repo.op_id());
     first.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let state = conn
-                    .call(|rpc, ctx| async move { rpc.wc_state(ctx).await })
+                    .call(|rpc, ctx| async move { rpc.state(ctx).await })
                     .await
                     .unwrap();
                 if state.operation_id == expected {
@@ -651,7 +681,8 @@ fn switch_to_secondary(kernel: bool) {
     use jj_lib::object_id::ObjectId as _;
     let daemon = TestDaemon::start_with_mount(kernel);
     let original = daemon.connect();
-    let live_id = original.info().workspace_id.unwrap();
+    let mounted = daemon.checkout();
+    let live_id = daemon.state().workspace.unwrap();
     let repo = write_file_in_wc(&mut daemon.workspace(), "file.txt", "forked\n").block_on();
     let original_head = repo.op_id().clone();
     let fork = original
@@ -672,7 +703,7 @@ fn switch_to_secondary(kernel: bool) {
     );
     let ids = original
         .call_blocking(|rpc, ctx| async move {
-            rpc.list_workspaces(ctx, None, garnet_core::WorkspaceFilter::All)
+            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::All)
                 .await
         })
         .unwrap();
@@ -681,36 +712,36 @@ fn switch_to_secondary(kernel: bool) {
     assert!(ids.iter().any(|entry| entry.name == "demo"));
     assert!(ids.contains(&fork));
 
-    original
+    mounted
         .call_blocking(move |rpc, ctx| async move {
             rpc.switch_workspace(ctx, fork_id, None, None).await
         })
         .unwrap();
-    let now = daemon.connect();
-    assert_eq!(now.info().workspace_id, Some(fork_id));
-    let entries = now
+    let now = daemon.checkout();
+    assert_eq!(daemon.state().workspace, Some(fork_id));
+    let entries = daemon
+        .connect()
         .call_blocking(|rpc, ctx| async move {
-            rpc.list_workspaces(ctx, None, garnet_core::WorkspaceFilter::All)
+            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::All)
                 .await
         })
         .unwrap();
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| entry.reachable));
+    // A checkout connection belongs to what the mount showed when it was
+    // opened. The repository is still the same store's.
     assert_eq!(
-        original
-            .call_blocking(|rpc, ctx| async move { rpc.wc_lock(ctx).await })
+        mounted
+            .call_blocking(|rpc, ctx| async move { rpc.lock(ctx).await })
             .unwrap_err(),
         ApiError::WorkspaceChanged
     );
-    assert_eq!(
-        original
-            .call_blocking(|rpc, ctx| async move {
-                rpc.write_file(ctx, "file".into(), None, ByteBuf::from(vec![1]))
-                    .await
-            })
-            .unwrap_err(),
-        ApiError::WorkspaceChanged
-    );
+    original
+        .call_blocking(|rpc, ctx| async move {
+            rpc.write_file(ctx, "file".into(), None, ByteBuf::from(vec![1]))
+                .await
+        })
+        .unwrap();
 
     let mut workspace = daemon.workspace();
     let offline = workspace.load_at_head().block_on().unwrap();
@@ -758,10 +789,10 @@ fn switch_to_secondary(kernel: bool) {
         rpc.switch_workspace(ctx, fork_id, None, Some(pinned)).await
     })
     .unwrap();
-    let detached = daemon.connect();
-    assert!(detached.info().detached);
+    let detached = daemon.checkout();
+    assert!(daemon.state().detached);
     assert!(matches!(
-        detached.call_blocking(|rpc, ctx| async move { rpc.wc_lock(ctx).await }),
+        detached.call_blocking(|rpc, ctx| async move { rpc.lock(ctx).await }),
         Err(ApiError::Unsupported(_))
     ));
     if kernel {
@@ -775,7 +806,7 @@ fn switch_to_secondary(kernel: bool) {
             rpc.switch_workspace(ctx, live_id, None, None).await
         })
         .unwrap();
-    assert_eq!(daemon.connect().info().workspace_id, Some(live_id));
+    assert_eq!(daemon.state().workspace, Some(live_id));
     assert_eq!(
         daemon
             .workspace()
@@ -799,9 +830,14 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
         .try_init();
     let daemon = TestDaemon::start_with_mount(true);
     let mount = daemon.mount();
-    let socket = std::fs::symlink_metadata(garnet_api::socket_path(&mount)).unwrap();
-    assert!(socket.file_type().is_socket());
-    assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+    for socket in [
+        garnet_api::repository_socket_path(&mount),
+        garnet_api::checkout_socket_path(&mount),
+    ] {
+        let socket = std::fs::symlink_metadata(socket).unwrap();
+        assert!(socket.file_type().is_socket());
+        assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+    }
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 1);
 
     let mut workspace = daemon.workspace();
@@ -834,7 +870,15 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
             .file_name(),
         "file.txt",
     );
-    assert_eq!(daemon.connect().info().workspace_name, "demo");
+    let demo = daemon.state().workspace.unwrap();
+    let names = daemon
+        .connect()
+        .call_blocking(move |rpc, ctx| async move {
+            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::Id(demo))
+                .await
+        })
+        .unwrap();
+    assert_eq!(names[0].name, "demo");
 
     let mut old_file = std::fs::File::open(&path).unwrap();
     write_file_in_wc(&mut workspace, "dir/file.txt", "new checkout\n").block_on();
@@ -851,23 +895,23 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
     held_open.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"defghabc");
 
-    let conn = daemon.connect();
+    let conn = daemon.checkout();
     let checked_out = conn
-        .call_blocking(|client, ctx| async move { client.wc_lock(ctx).await })
+        .call_blocking(|client, ctx| async move { client.lock(ctx).await })
         .unwrap();
-    let root = conn.info().root_commit_id.clone();
-    conn.call_blocking(|client, ctx| async move { client.wc_reset(ctx, root).await })
+    let root = daemon.connect().info().root_commit_id.clone();
+    conn.call_blocking(|client, ctx| async move { client.reset(ctx, root).await })
         .unwrap();
     let base = conn
-        .call_blocking(|client, ctx| async move { client.wc_state(ctx).await })
+        .call_blocking(|client, ctx| async move { client.state(ctx).await })
         .unwrap();
     assert_ne!(base.tree, checked_out.tree);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new checkout\n");
     let snapshot = conn
-        .call_blocking(|client, ctx| async move { client.wc_snapshot(ctx).await })
+        .call_blocking(|client, ctx| async move { client.snapshot(ctx).await })
         .unwrap();
     assert_eq!(snapshot, checked_out.tree);
-    conn.call_blocking(|client, ctx| async move { client.wc_unlock(ctx).await })
+    conn.call_blocking(|client, ctx| async move { client.unlock(ctx).await })
         .unwrap();
 
     // Shut down via RPC while a checkout file and the RPC connection remain
@@ -906,23 +950,23 @@ fn snapshot_returns_the_checked_out_tree() {
 #[test]
 fn working_copy_lock_is_exclusive_and_dies_with_the_connection() {
     let daemon = TestDaemon::start();
-    let first = daemon.connect();
-    let second = daemon.connect();
+    let first = daemon.checkout();
+    let second = daemon.checkout();
 
     // Mutations need the lock.
-    let root = first.info().root_commit_id.clone();
+    let root = daemon.connect().info().root_commit_id.clone();
     let result = first.call_blocking({
         let root = root.clone();
-        |client, ctx| async move { client.wc_check_out(ctx, root).await }
+        |client, ctx| async move { client.check_out(ctx, root).await }
     });
     assert_eq!(result.unwrap_err(), ApiError::LockNotHeld);
 
     first
-        .call_blocking(|client, ctx| async move { client.wc_lock(ctx).await })
+        .call_blocking(|client, ctx| async move { client.lock(ctx).await })
         .unwrap();
     let waiter = std::thread::spawn(move || {
         second
-            .call_blocking(|client, ctx| async move { client.wc_lock(ctx).await })
+            .call_blocking(|client, ctx| async move { client.lock(ctx).await })
             .unwrap();
         second
     });
@@ -933,7 +977,7 @@ fn working_copy_lock_is_exclusive_and_dies_with_the_connection() {
     drop(first);
     let second = waiter.join().unwrap();
     second
-        .call_blocking(|client, ctx| async move { client.wc_check_out(ctx, root).await })
+        .call_blocking(|client, ctx| async move { client.check_out(ctx, root).await })
         .unwrap();
 }
 

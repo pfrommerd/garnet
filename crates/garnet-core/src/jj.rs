@@ -32,13 +32,12 @@ use crate::ids::Id as _;
 use crate::working_copy::{
     CheckoutStats, CheckoutTree, LockedWorkingCopy as _, StateOf, WorkingCopy,
 };
+use crate::{Backend, FileWriter as _, OperationStore, Repository};
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::working_copy::{
-    CheckoutError, ResetError, SnapshotError, SnapshotOptions, SnapshotStats,
-    WorkingCopyStateError,
+    CheckoutError, ResetError, SnapshotError, SnapshotOptions, SnapshotStats, WorkingCopyStateError,
 };
-use crate::{Backend, FileWriter as _, OperationStore, Repository};
 
 /// An id that jj addresses the same object by, as `J`. jj borrows the ids of
 /// root objects, so the id holds jj's form rather than computing it.
@@ -586,8 +585,11 @@ impl<W: JjCheckout> jj_lib::working_copy::WorkingCopy for JjWorkingCopy<W> {
     ) -> Result<Box<dyn jj_lib::working_copy::LockedWorkingCopy>, WorkingCopyStateError> {
         let locked = (self.copy.lock().await)
             .map_err(|err| state_error("Failed to lock the working copy", err))?;
-        let current =
-            Self::from_state(self.copy.clone(), self.store.clone(), locked.state().clone());
+        let current = Self::from_state(
+            self.copy.clone(),
+            self.store.clone(),
+            locked.state().clone(),
+        );
         Ok(Box::new(JjLockedWorkingCopy {
             old_operation_id: current.operation_id.clone(),
             old_tree: current.tree.clone(),
@@ -683,7 +685,9 @@ impl<W: JjCheckout> jj_lib::working_copy::LockedWorkingCopy for JjLockedWorkingC
             ..
         } = *self;
         if renamed {
-            (locked.rename_workspace(current.workspace_name.as_str()).await)
+            (locked
+                .rename_workspace(current.workspace_name.as_str())
+                .await)
                 .map_err(|err| state_error("Failed to rename the workspace", err))?;
         }
         (locked.finish(own(&operation_id)).await)

@@ -467,9 +467,9 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     let across_revisions = mode == "history" || revset.is_some();
     let mut error = None;
     if query(cx, "q").is_some() || query(cx, "offset").is_some() || mode == "issues" {
-        let start = from_id.map_or(RevsetQuery::AtCurrentWorkspace, RevsetQuery::Commit);
+        let start = from_id.map_or(Revset::AtCurrentWorkspace, Revset::Commit);
         let revisions = match &revset {
-            Some(text) => RevsetQuery::parse(text).map_err(|e| bad_request(e.to_string()))?,
+            Some(text) => Revset::parse(text).map_err(|e| bad_request(e.to_string()))?,
             None if matches!(mode, "commits" | "history") => start.ancestors(),
             None => start,
         };

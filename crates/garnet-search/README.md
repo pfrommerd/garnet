@@ -5,7 +5,7 @@ revset selects:
 
 ```rust
 SearchQuery {
-    revisions: RevsetQuery::parse("main..@")?, // default: `::@`
+    revisions: Revset::parse("main..@")?, // default: `::@`
     text: "needle".into(),
     search_files: true, // file hits
     search_text: true,  // commit hits
@@ -13,7 +13,7 @@ SearchQuery {
 }
 ```
 
-`RevsetQuery` (in `garnet-core`) is jj's revset syntax as a typed tree. It is
+`Revset` (in `garnet-core`) is jj's revset syntax as a typed tree. It is
 sent unresolved, so `::@` costs the same whether it selects ten commits or a
 million, and it is evaluated by jj where the index lives: aliases, filesets,
 `at_operation()` and `@` mean what they mean to `jj log -r`. The workspace is

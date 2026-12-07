@@ -2,19 +2,20 @@
 //!
 //! One daemon serves one workspace at one mount point. It opens the
 //! workspace from the object store, runs the filesystem (through
-//! `garnet-fuse`), and answers `garnet-api` requests on a Unix socket at
-//! `<mount>/.gn/daemon.sock`, which is how the `garnet` command line reads
-//! and writes the repository and drives the working copy.
+//! `garnet-fuse`), and serves two `garnet-api` sockets in `<mount>/.gn`:
+//! `repo.socket` is the store's repository and `checkout.socket` is the
+//! mount as a working copy. That is how the `garnet` command line reads and
+//! writes the repository and drives the working copy.
 //!
 //! Files written through the mount are recorded by the daemon itself: it
 //! amends the working-copy commit when the mount has been idle for a
 //! moment, on `fsync`, and when it shuts down. Those commits carry the
 //! mounting user as committer and are always signed, so a daemon does not
-//! start without an author and a working signing key. The daemon socket is
-//! a virtual entry in the mount, separate from tracked files.
+//! start without an author and a working signing key. The sockets are
+//! virtual entries in the mount, separate from tracked files.
 
 mod attachment;
-mod server;
+mod serve;
 mod settings;
 mod snapshot;
 mod working_copy;
@@ -26,8 +27,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use garnet_api::wire::DaemonInfo;
-use garnet_core::{CreateMode, WorkspaceCreator as _, WorkspaceFilter, WorkspaceManagerExt as _};
+use garnet_core::{
+    CreateMode, WorkspaceFilter, WorkspaceId, WorkspaceManager as _, WorkspaceManagerExt as _,
+};
 use garnet_store::local;
 use garnet_store::workspaces::SecondaryWorkspaceStores;
 use jj_lib::settings::UserSettings;
@@ -37,7 +39,6 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::attachment::MountState;
-use crate::server::Session;
 
 /// How long the mount must be quiet before its changes are snapshotted.
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(2);
@@ -128,10 +129,21 @@ async fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     Ok(listener)
 }
 
+/// What a mount shows.
+#[derive(Debug, Clone)]
+pub struct MountInfo {
+    pub store_url: String,
+    pub workspace_id: Option<WorkspaceId>,
+    pub workspace_name: String,
+    /// The mount shows a fixed commit and takes no writes.
+    pub detached: bool,
+}
+
 /// A daemon that is serving requests.
 pub struct RunningDaemon {
-    info: DaemonInfo,
-    socket_path: PathBuf,
+    info: MountInfo,
+    /// The repository's socket and the checkout's.
+    socket_paths: [PathBuf; 2],
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
@@ -221,55 +233,80 @@ impl RunningDaemon {
         )
         .await
         .map_err(DaemonError::Open)?;
-        let info = prepared.info.clone();
+        let info = MountInfo {
+            store_url: prepared.identity.store_url.clone(),
+            workspace_id: prepared.workspace.as_ref().map(|info| info.id),
+            workspace_name: (prepared.workspace.as_ref())
+                .map(|info| info.name.clone())
+                .unwrap_or_default(),
+            detached: prepared.detached,
+        };
         let filesystem = Arc::new(garnet_fuse::Filesystem::new(
             prepared.commit.tree(),
             prepared.workspaces.repo.clone(),
             root.join("scratch"),
-            prepared.info.detached,
+            prepared.detached,
         ));
 
         filesystem.set_history(prepared.commit.clone());
-        let socket_path = garnet_api::socket_path(&config.mount_point);
+        let socket_paths = [
+            garnet_api::repository_socket_path(&config.mount_point),
+            garnet_api::checkout_socket_path(&config.mount_point),
+        ];
         let (shutdown, shutdown_receiver) = watch::channel(false);
-        let (listener, mount) = if mount_filesystem {
-            if UnixStream::connect(&socket_path).await.is_ok() {
-                return Err(DaemonError::AlreadyRunning(socket_path));
+        let (listeners, mount) = if mount_filesystem {
+            for path in &socket_paths {
+                if UnixStream::connect(path).await.is_ok() {
+                    return Err(DaemonError::AlreadyRunning(path.clone()));
+                }
             }
             let mut mount = garnet_fuse::Mount::start(
                 config.mount_point.clone(),
                 filesystem.clone(),
                 garnet_api::DOT_DIR,
-                garnet_api::SOCKET_NAME,
+                &[
+                    garnet_api::REPOSITORY_SOCKET_NAME,
+                    garnet_api::CHECKOUT_SOCKET_NAME,
+                ],
             )
             .await
             .map_err(io_at(&config.mount_point))?;
             // bind(2) traverses the mount and must not block a Tokio worker.
-            // MKNOD supplies the socket's permissions directly.
-            let path = socket_path.clone();
-            let listener =
-                tokio::task::spawn_blocking(move || std::os::unix::net::UnixListener::bind(path))
-                    .await
-                    .map_err(io::Error::from)
-                    .and_then(|result| result)
-                    .and_then(|listener| {
-                        listener.set_nonblocking(true)?;
-                        UnixListener::from_std(listener)
-                    });
-            let listener = match listener {
-                Ok(listener) => listener,
-                Err(err) => {
-                    mount.shutdown();
-                    mount.stopped().await.map_err(io_at(&config.mount_point))?;
-                    return Err(io_at(&socket_path)(err));
+            // MKNOD supplies the sockets' permissions directly.
+            let mut listeners = Vec::new();
+            for path in &socket_paths {
+                let bound = path.clone();
+                let listener = tokio::task::spawn_blocking(move || {
+                    std::os::unix::net::UnixListener::bind(bound)
+                })
+                .await
+                .map_err(io::Error::from)
+                .and_then(|result| result)
+                .and_then(|listener| {
+                    listener.set_nonblocking(true)?;
+                    UnixListener::from_std(listener)
+                });
+                match listener {
+                    Ok(listener) => listeners.push(listener),
+                    Err(err) => {
+                        mount.shutdown();
+                        mount.stopped().await.map_err(io_at(&config.mount_point))?;
+                        return Err(io_at(path)(err));
+                    }
                 }
-            };
-            (listener, Some(mount))
+            }
+            (listeners, Some(mount))
         } else {
             let dot_dir = config.mount_point.join(garnet_api::DOT_DIR);
             std::fs::create_dir_all(&dot_dir).map_err(io_at(&dot_dir))?;
-            (bind_socket(&socket_path).await?, None)
+            let mut listeners = Vec::new();
+            for path in &socket_paths {
+                listeners.push(bind_socket(path).await?);
+            }
+            (listeners, None)
         };
+        let [repository_listener, checkout_listener]: [UnixListener; 2] =
+            listeners.try_into().expect("one listener per socket");
         let (shared, subscription) =
             attachment::make_shared(prepared, filesystem.clone(), shutdown.clone());
         let attachment = MountState::new(
@@ -300,9 +337,18 @@ impl RunningDaemon {
             shutdown.subscribe(),
         ));
         let stop = shutdown.clone();
-        let path = socket_path.clone();
+        let paths = socket_paths.clone();
         let task = tokio::spawn(async move {
-            let serve = accept_loop(listener, attachment.clone(), shutdown_receiver);
+            let serve = async {
+                tokio::join!(
+                    serve_repository(
+                        repository_listener,
+                        attachment.clone(),
+                        shutdown_receiver.clone()
+                    ),
+                    serve_checkout(checkout_listener, attachment.clone(), shutdown_receiver),
+                );
+            };
             let result = if let Some(mut mount) = mount {
                 tokio::select! {
                     result = mount.stopped() => {
@@ -316,7 +362,7 @@ impl RunningDaemon {
                 }
             } else {
                 serve.await;
-                std::fs::remove_file(path)
+                paths.iter().try_for_each(std::fs::remove_file)
             };
             // The files are out of reach now, so nothing more can be
             // written: record what was.
@@ -331,20 +377,24 @@ impl RunningDaemon {
         });
         Ok(Self {
             info,
-            socket_path,
+            socket_paths,
             shutdown,
             task,
         })
     }
 
-    /// Information about the initial attachment. New RPC connections get the
-    /// currently attached workspace in `hello`.
-    pub fn info(&self) -> &DaemonInfo {
+    /// What the mount showed when the daemon started. A connection to the
+    /// checkout's socket learns what it shows now.
+    pub fn info(&self) -> &MountInfo {
         &self.info
     }
 
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+    pub fn repository_socket_path(&self) -> &Path {
+        &self.socket_paths[0]
+    }
+
+    pub fn checkout_socket_path(&self) -> &Path {
+        &self.socket_paths[1]
     }
 
     /// Asks the daemon to stop, as the `shutdown` request does.
@@ -367,7 +417,7 @@ impl RunningDaemon {
             .await
             .map_err(io::Error::from)
             .and_then(|result| result)
-            .map_err(io_at(&self.socket_path))
+            .map_err(io_at(&self.socket_paths[0]))
     }
 }
 
@@ -434,12 +484,11 @@ fn peer_is_owner(stream: &UnixStream) -> bool {
     }
 }
 
-async fn accept_loop(
-    listener: UnixListener,
-    mount: Arc<MountState>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let mut next_session_id = 0u64;
+/// The next connection of the daemon's user, or `None` once it is stopping.
+async fn accept(
+    listener: &UnixListener,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<UnixStream> {
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -449,24 +498,42 @@ async fn accept_loop(
                     continue;
                 }
             },
-            _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = shutdown.wait_for(|stop| *stop) => return None,
         };
-        if !peer_is_owner(&stream) {
-            continue;
+        if peer_is_owner(&stream) {
+            return Some(stream);
         }
+    }
+}
+
+/// Serves the repository of the store the mount shows when a client connects.
+async fn serve_repository(
+    listener: UnixListener,
+    mount: Arc<MountState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    while let Some(stream) = accept(&listener, &mut shutdown).await {
+        let (repository, identity, options) = serve::repository(&mount);
+        tokio::spawn(garnet_api::server::serve_repository(
+            stream, repository, identity, options,
+        ));
+    }
+}
+
+/// Serves the mount as a working copy.
+async fn serve_checkout(
+    listener: UnixListener,
+    mount: Arc<MountState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut next_session_id = 0u64;
+    while let Some(stream) = accept(&listener, &mut shutdown).await {
         next_session_id += 1;
-        let session = Session::new(mount.clone(), next_session_id);
-        tokio::spawn(async move {
-            use futures::StreamExt as _;
-            use garnet_api::Daemon as _;
-            use tarpc::server::{BaseChannel, Channel as _};
-            BaseChannel::with_defaults(garnet_api::transport::wrap(stream))
-                .execute(session.clone().serve())
-                .for_each(|req| async {
-                    tokio::spawn(req);
-                })
-                .await;
-            session.disconnected();
-        });
+        let checkout = Arc::new(serve::MountCheckout::new(mount.clone(), next_session_id));
+        tokio::spawn(garnet_api::server::serve_checkout(
+            stream,
+            checkout.clone(),
+            checkout,
+        ));
     }
 }

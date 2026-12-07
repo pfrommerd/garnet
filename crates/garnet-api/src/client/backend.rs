@@ -17,7 +17,7 @@ use serde_bytes::ByteBuf;
 use std::task::{Context, Poll};
 
 use crate::STORE_NAME;
-use crate::client::Connection;
+use crate::client::RepoConnection as Connection;
 use crate::wire::Id;
 use crate::wire::WireCommit;
 use crate::wire::WireTree;

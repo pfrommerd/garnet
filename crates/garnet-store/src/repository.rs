@@ -76,11 +76,18 @@ impl ObjectStoreRepository {
         )?);
         let search = Arc::new(garnet_search::Index::new(&dir));
         let catalog = ObjectWorkspaceProvider::new(io.clone(), Some(state));
+        // A session that knows its user searches with that user's settings instead.
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )?;
         let data = Arc::new(LocalDataIndexStore::new(
             search.clone(),
             catalog.clone(),
             backend.clone(),
             ops.clone(),
+            index.clone(),
+            settings,
         ));
         Ok(Self {
             search,

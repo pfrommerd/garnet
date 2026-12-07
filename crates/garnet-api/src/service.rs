@@ -36,14 +36,13 @@ pub trait Daemon {
         workspace: garnet_core::WorkspaceId,
         edit: garnet_store::file_edit::FileEdit,
     ) -> ApiResult<garnet_store::file_edit::Saved>;
-    async fn search_files(
+    /// One batch of a search. `operation` is the one to resolve the revset at;
+    /// without it the daemon uses the workspace's head and reports which it was.
+    async fn search(
         scope: garnet_search::Heads,
-        query: garnet_search::FileQuery,
-    ) -> ApiResult<garnet_search::Page<garnet_search::FileHit>>;
-    async fn search_commits(
-        scope: garnet_search::Heads,
-        query: garnet_search::CommitQuery,
-    ) -> ApiResult<garnet_search::Page<garnet_search::CommitHit>>;
+        operation: Option<garnet_search::SearchOperationId>,
+        query: garnet_search::SearchQuery,
+    ) -> ApiResult<garnet_search::Page>;
     async fn ensure_index(op: Id) -> ApiResult<()>;
     async fn index_snapshot(op: Id, cached: Vec<String>) -> ApiResult<crate::wire::IndexSnapshot>;
     async fn index_admin(

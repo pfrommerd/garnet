@@ -8,14 +8,14 @@ use jj_lib::object_id::{HexPrefix, PrefixResolution};
 use jj_lib::op_store::{OpStoreResult, View};
 use jj_lib::repo_path::RepoPath;
 
-use crate::data_index::{CommitHit, CommitQuery, DataIndexStore, FileHit, FileQuery, Results};
+use crate::data_index::{DataIndexStore, Results, SearchQuery};
 use crate::graph_index::{GraphIndexStore, ReadonlyGraphIndex};
 use crate::heads::HeadLog;
 
 use crate::ids::RecordId;
 use crate::objects::{Commit, Metadata, Operation, Tree};
 use crate::workspaces::{
-    CreateMode, WorkspaceCreator, WorkspaceFilter, WorkspaceInfo, WorkspaceManager, WorkspaceStream,
+    CreateMode, WorkspaceFilter, WorkspaceInfo, WorkspaceManager, WorkspaceStream,
 };
 use crate::{AliasStore, Backend, OperationStore, Result};
 
@@ -24,7 +24,7 @@ pub trait Repository:
     + OperationStore
     + WorkspaceManager
     + AliasStore
-    + DataIndexStore<Self::WorkspaceId, Self::CommitId, Self::ChangeId>
+    + DataIndexStore<Self::WorkspaceId, Self::OperationId, Self::CommitId, Self::ChangeId>
     + GraphIndexStore<
         Readonly: ReadonlyGraphIndex<
             CommitId = Self::CommitId,
@@ -39,7 +39,7 @@ impl<T> Repository for T where
         + OperationStore
         + WorkspaceManager
         + AliasStore
-        + DataIndexStore<T::WorkspaceId, T::CommitId, T::ChangeId>
+        + DataIndexStore<T::WorkspaceId, T::OperationId, T::CommitId, T::ChangeId>
         + GraphIndexStore<
             Readonly: ReadonlyGraphIndex<
                 CommitId = T::CommitId,
@@ -273,9 +273,6 @@ impl<
     type WorkspaceId = W::WorkspaceId;
     type Heads = W::Heads;
 
-    fn current_workspace(&self) -> Option<Self::WorkspaceId> {
-        self.workspaces.current_workspace()
-    }
     fn list_workspaces(
         &self,
         filter: WorkspaceFilter<Self::WorkspaceId>,
@@ -291,17 +288,13 @@ impl<
     fn abandon_workspace(&self, id: Self::WorkspaceId) -> impl Future<Output = Result<()>> + Send {
         self.workspaces.abandon_workspace(id)
     }
-}
-
-impl<
-    B: Send + Sync + 'static,
-    P: Send + Sync + 'static,
-    W: WorkspaceCreator,
-    A: Send + Sync + 'static,
-    G: Send + Sync + 'static,
-    D: Send + Sync + 'static,
-> WorkspaceCreator for CompositeRepository<B, P, W, A, G, D>
-{
+    fn fork_workspace(
+        &self,
+        name: &str,
+        source: Self::WorkspaceId,
+    ) -> impl Future<Output = Result<WorkspaceInfo<Self::WorkspaceId>>> + Send {
+        self.workspaces.fork_workspace(name, source)
+    }
     fn create_workspace(
         &self,
         name: &str,
@@ -386,30 +379,24 @@ impl<
 
 impl<
     B: Backend,
-    P,
+    P: OperationStore,
     W: WorkspaceManager,
     A,
     G,
-    D: DataIndexStore<W::WorkspaceId, B::CommitId, B::ChangeId>,
-> DataIndexStore<W::WorkspaceId, B::CommitId, B::ChangeId> for CompositeRepository<B, P, W, A, G, D>
+    D: DataIndexStore<W::WorkspaceId, P::OperationId, B::CommitId, B::ChangeId>,
+> DataIndexStore<W::WorkspaceId, P::OperationId, B::CommitId, B::ChangeId>
+    for CompositeRepository<B, P, W, A, G, D>
 where
-    P: Send + Sync,
     A: Send + Sync,
     G: Send + Sync,
 {
-    fn search_files(
+    fn search(
         &self,
         workspace: W::WorkspaceId,
-        query: FileQuery<B::CommitId>,
-    ) -> Results<'_, FileHit<B::CommitId>, B::CommitId> {
-        self.data_index.search_files(workspace, query)
-    }
-    fn search_commits(
-        &self,
-        workspace: W::WorkspaceId,
-        query: CommitQuery<B::CommitId, B::ChangeId>,
-    ) -> Results<'_, CommitHit<B::CommitId, B::ChangeId>, B::CommitId> {
-        self.data_index.search_commits(workspace, query)
+        operation: Option<P::OperationId>,
+        query: SearchQuery<B::CommitId>,
+    ) -> Results<'_, B::CommitId, B::ChangeId, P::OperationId> {
+        self.data_index.search(workspace, operation, query)
     }
 }
 

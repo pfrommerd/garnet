@@ -133,8 +133,10 @@ pub fn load_repo_loader(
     let remote = open_remote(&repo_dir.join("store")).map_err(other)?;
     let log = read_config(&repo_dir.join("op_heads"), LOG_FILE).map_err(other)?;
     let backend = S3Backend::new(remote.clone());
-    let index = LocalGraphIndexStore::open(&repo_dir.join("index"), Arc::new(backend.clone()))
-        .map_err(io_at(repo_dir))?;
+    let index = Arc::new(
+        LocalGraphIndexStore::open(&repo_dir.join("index"), Arc::new(backend.clone()))
+            .map_err(io_at(repo_dir))?,
+    );
     let operations = S3OpStore::new(
         remote.clone(),
         jj_lib::op_store::RootOperationData {
@@ -148,13 +150,15 @@ pub fn load_repo_loader(
         catalog.clone(),
         backend.clone(),
         operations.clone(),
+        index.clone(),
+        settings.clone(),
     ));
     let repository = Arc::new(CompositeRepository::new(
         backend,
         operations,
         catalog,
         S3Aliases::new(remote.clone()),
-        Arc::new(index),
+        index,
         data,
     ));
     repository

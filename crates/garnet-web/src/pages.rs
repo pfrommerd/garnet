@@ -429,19 +429,19 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         None => None,
     };
     let regex = query(cx, "regex").is_some();
-    let query_pattern = parsed.files(
-        FileQuery {
+    let query_pattern = parsed.search(
+        SearchQuery {
             regex,
             ..Default::default()
         },
         false,
     );
-    let pattern = if query_pattern.pattern.is_empty() {
+    let pattern = if query_pattern.text.is_empty() {
         None
     } else if query_pattern.regex {
-        regex::Regex::new(&query_pattern.pattern).ok()
+        regex::Regex::new(&query_pattern.text).ok()
     } else {
-        regex::Regex::new(&regex::escape(&query_pattern.pattern)).ok()
+        regex::Regex::new(&regex::escape(&query_pattern.text)).ok()
     };
     let offset = query(cx, "offset")
         .and_then(|s| s.parse::<u32>().ok())
@@ -451,61 +451,47 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     let mut rows = vec![];
     let mut pending = false;
     let mut next = None;
-    let mut pinned = from.clone();
-    let from_id = from
+    let from_id: Option<SearchCommitId> = from
         .as_deref()
         .map(str::parse)
         .transpose()
         .map_err(|_| bad_request("invalid search commit ID"))?;
+    // Later pages resolve the revset in the view the first page did.
+    let mut pinned: Option<SearchOperationId> = query(cx, "op")
+        .filter(|op| !op.is_empty())
+        .map(|op| op.parse())
+        .transpose()
+        .map_err(|_| bad_request("invalid search operation ID"))?;
+    // A revset of the reader's own replaces the scope the page would choose.
+    let revset = query(cx, "revset").filter(|text| !text.trim().is_empty());
+    let across_revisions = mode == "history" || revset.is_some();
     let mut error = None;
     if query(cx, "q").is_some() || query(cx, "offset").is_some() || mode == "issues" {
-        let mut stream = if mode == "commits" {
-            let q = parsed
-                .commits(CommitQuery {
-                    from: from_id,
-                    offset: 0,
-                    limit: 51,
-                    ..Default::default()
-                })
-                .map_err(|e| bad_request(e.to_string()))?;
-            workspace
-                .search_commits(q)
-                .map(|e| {
-                    e.map(|v| match v {
-                        Event::Hit(h) => Event::Hit((h.commit, None, None, h.description)),
-                        Event::Snapshot { root } => Event::Snapshot { root },
-                        Event::Indexing { root } => Event::Indexing { root },
-                        Event::Complete { root } => Event::Complete { root },
-                    })
-                })
-                .boxed()
-        } else {
-            let scope = if mode == "history" {
-                Scope::History { from: from_id }
-            } else {
-                from_id.map_or(Scope::Workspace, Scope::Commit)
-            };
-            let options = FileQuery {
-                scope,
-                regex,
-                include: (!path.is_empty()).then(|| path.clone()),
-                offset: 0,
-                limit: 51,
-                ..Default::default()
-            };
-            let q = parsed.files(options, mode == "issues");
-            workspace
-                .search_files(q)
-                .map(|e| {
-                    e.map(|v| match v {
-                        Event::Hit(h) => Event::Hit((h.commit, Some(h.path), h.line, h.snippet)),
-                        Event::Snapshot { root } => Event::Snapshot { root },
-                        Event::Indexing { root } => Event::Indexing { root },
-                        Event::Complete { root } => Event::Complete { root },
-                    })
-                })
-                .boxed()
+        let start = from_id.map_or(RevsetQuery::AtCurrentWorkspace, RevsetQuery::Commit);
+        let revisions = match &revset {
+            Some(text) => RevsetQuery::parse(text).map_err(|e| bad_request(e.to_string()))?,
+            None if matches!(mode, "commits" | "history") => start.ancestors(),
+            None => start,
         };
+        let options = SearchQuery {
+            revisions,
+            regex,
+            search_files: mode != "commits",
+            // A revision alone is not a result for itself; a chosen set of them is.
+            search_text: mode == "commits" || (mode == "all" && revset.is_some()),
+            files: FileFilter {
+                include: (!path.is_empty()).then(|| path.clone()),
+                ..Default::default()
+            },
+            offset: 0,
+            limit: 51,
+            ..Default::default()
+        };
+        let mut q = parsed.search(options, mode == "issues");
+        if mode == "commits" {
+            q.revisions = parsed.commits(q.revisions);
+        }
+        let mut stream = workspace.search(pinned, q);
         let mut seen = std::collections::HashSet::new();
         let mut skip = offset;
         while let Some(e) = stream.next().await {
@@ -514,14 +500,18 @@ pub(crate) async fn search(cx: &Cx) -> Result {
                     error = Some(err.to_string());
                     break;
                 }
-                Ok(Event::Snapshot { root }) => pinned = Some(root.hex()),
-                Ok(Event::Indexing { root }) => {
+                Ok(Event::Snapshot { operation }) => pinned = Some(operation),
+                Ok(Event::Indexing { operation }) => {
                     pending = true;
-                    pinned = Some(root.hex());
+                    pinned = Some(operation);
                     break;
                 }
                 Ok(Event::Complete { .. }) => break,
-                Ok(Event::Hit((commit, path, line, snippet))) => {
+                Ok(Event::Hit(hit)) => {
+                    let (commit, path, line, snippet) = match hit {
+                        SearchHit::File(h) => (h.commit, Some(h.path), h.line, h.snippet),
+                        SearchHit::Commit(h) => (h.commit, None, None, h.description),
+                    };
                     let commit = commit.hex();
                     if preview
                         && let Some(p) = &path
@@ -621,6 +611,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             for (url,label,snippet,meta,_) in rows {<a href=(url)>(label) if let Some((closed,author,_))=meta {<small>(if closed{"Closed"}else{"Open"}) " · " (author)</small><small>(snippet)</small>}</a>}
         </div> };
     }
+    let op = pinned.map(SearchOperationId::hex).unwrap_or_default();
     let page_link = |offset: u32| {
         let offset = offset.to_string();
         let mut pairs = vec![
@@ -628,7 +619,9 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             ("ref", reference.as_str()),
             ("q", text.as_str()),
             ("path", path.as_str()),
-            ("from", pinned.as_deref().unwrap_or("")),
+            ("from", from.as_deref().unwrap_or("")),
+            ("op", op.as_str()),
+            ("revset", revset.as_deref().unwrap_or("")),
             ("offset", &offset),
         ];
         if mode == "history" {
@@ -686,18 +679,23 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     }
     let body = view! {
         <section class="search-results"><h2>"Search results"</h2>
+            <form action="/search" class="search-revisions">
+                <input type="hidden" name="workspace" value=(&selected.key)><input type="hidden" name="ref" value=(&reference)><input type="hidden" name="q" value=(&text)>
+                if regex { <input type="hidden" name="regex" value="1"> }
+                <label>"Revisions " <input type="text" name="revset" class="mono" value=(revset.as_deref().unwrap_or("")) placeholder=(if mode == "all" || mode == "files" || mode == "issues" { "@" } else { "::@" }) autocomplete="off" spellcheck="false"></label>
+            </form>
             if !searched { <p>"Enter a query to search this repository."</p> }
             if pending { <p>"Indexing this revision. "<a href=(page_link(offset))>"Refresh"</a></p> }
             if searched && !pending && error.is_none() && cards.is_empty() { <p>"No matches."</p> }
             if let Some(err)=error { <p>(err)</p> }
-            <ul>for (file,url,label,text,meta) in cards { if let Some(file) = &file { (search_ui::file_card(cx, file, pattern.as_ref(), mode == "history").await?) } else { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> } }</ul>
+            <ul>for (file,url,label,text,meta) in cards { if let Some(file) = &file { (search_ui::file_card(cx, file, pattern.as_ref(), across_revisions).await?) } else { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> } }</ul>
             if let Some(n)=next { <a class="button" href=(page_link(n))>"Next page"</a> }
         </section>
     }?;
     let links = Links {
         workspace: selected.key.clone(),
         reference: query(cx, "ref").unwrap_or_default(),
-        id: pinned.unwrap_or_default(),
+        id: from.clone().unwrap_or_default(),
         op: String::new(),
     };
     shell_layout(

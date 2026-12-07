@@ -1,7 +1,7 @@
 //! Bind a head log and a repository-owned search engine at session construction.
 use async_trait::async_trait;
 use garnet_core::{HeadSubscription, HeadsHandle, Result, WatchableOpHeadsStore};
-use garnet_search::{CommitHit, CommitQuery, FileHit, FileQuery, Heads, Results, Search};
+use garnet_search::{Heads, Results, Search, SearchOperationId, SearchQuery};
 use jj_lib::{
     op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock},
     op_store::OperationId,
@@ -59,10 +59,7 @@ impl OpHeadsStore for BoundWorkspace {
     }
 }
 impl Search for BoundWorkspace {
-    fn search_files(&self, q: FileQuery) -> Results<'_, FileHit> {
-        self.search.search_files(q)
-    }
-    fn search_commits(&self, q: CommitQuery) -> Results<'_, CommitHit> {
-        self.search.search_commits(q)
+    fn search(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Results<'_> {
+        self.search.search(operation, q)
     }
 }

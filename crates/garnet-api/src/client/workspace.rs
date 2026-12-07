@@ -32,25 +32,18 @@ use std::{
 #[error("no workspace selected.")]
 pub struct NoWorkspaceSelected;
 
-use garnet_search::{Batches, CommitHit, CommitQuery, FileHit, FileQuery, Page};
+use garnet_search::{Batches, Page, SearchOperationId, SearchQuery};
 struct SearchClient {
     conn: Arc<Connection>,
     scope: Heads,
 }
 #[async_trait]
 impl Batches for SearchClient {
-    async fn file_batch(&self, q: FileQuery) -> Result<Page<FileHit>> {
+    async fn batch(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Result<Page> {
         let scope = self.scope;
         Ok(self
             .conn
-            .call(move |c, x| async move { c.search_files(x, scope, q).await })
-            .await?)
-    }
-    async fn commit_batch(&self, q: CommitQuery) -> Result<Page<CommitHit>> {
-        let scope = self.scope;
-        Ok(self
-            .conn
-            .call(move |c, x| async move { c.search_commits(x, scope, q).await })
+            .call(move |c, x| async move { c.search(x, scope, operation, q).await })
             .await?)
     }
 }
@@ -252,52 +245,32 @@ impl Session for Client {
 #[derive(Debug)]
 pub struct SocketDataIndex(Arc<Connection>);
 
+/// The daemon resolves the revset and owns the index; only the query and its hits cross the socket.
 impl
     garnet_core::data_index::DataIndexStore<
         WorkspaceId,
+        garnet_store::ids::OperationId,
         garnet_store::ids::CommitId,
         garnet_store::ids::ChangeId,
     > for SocketDataIndex
 {
-    fn search_files(
+    fn search(
         &self,
         workspace: WorkspaceId,
-        query: garnet_core::data_index::FileQuery<garnet_store::ids::CommitId>,
+        operation: Option<garnet_store::ids::OperationId>,
+        query: garnet_core::data_index::SearchQuery<garnet_store::ids::CommitId>,
     ) -> garnet_core::data_index::Results<
         '_,
-        garnet_core::data_index::FileHit<garnet_store::ids::CommitId>,
         garnet_store::ids::CommitId,
+        garnet_store::ids::ChangeId,
+        garnet_store::ids::OperationId,
     > {
         use futures::StreamExt as _;
-        use garnet_core::JjId as _;
         use garnet_search::Search as _;
         Box::pin(async_stream::try_stream! {
             let search = SearchClient { conn: self.0.clone(), scope: workspace.into() };
-            let mut entries = garnet_store::data_index::FileResults::typed(search.search_files(query.try_map_commit(|id| garnet_search::SearchCommitId::try_from(id.as_jj()))?));
-            while let Some(entry) = entries.next().await { yield entry?; }
-        })
-    }
-    fn search_commits(
-        &self,
-        workspace: WorkspaceId,
-        query: garnet_core::data_index::CommitQuery<
-            garnet_store::ids::CommitId,
-            garnet_store::ids::ChangeId,
-        >,
-    ) -> garnet_core::data_index::Results<
-        '_,
-        garnet_core::data_index::CommitHit<
-            garnet_store::ids::CommitId,
-            garnet_store::ids::ChangeId,
-        >,
-        garnet_store::ids::CommitId,
-    > {
-        use futures::StreamExt as _;
-        use garnet_core::JjId as _;
-        use garnet_search::Search as _;
-        Box::pin(async_stream::try_stream! {
-            let search = SearchClient { conn: self.0.clone(), scope: workspace.into() };
-            let mut entries = garnet_store::data_index::CommitResults::typed(search.search_commits(query.try_map_ids(|id| garnet_search::SearchCommitId::try_from(id.as_jj()))?));
+            let (operation, query) = garnet_store::data_index::untyped(operation, query)?;
+            let mut entries = garnet_store::data_index::typed(search.search(operation, query));
             while let Some(entry) = entries.next().await { yield entry?; }
         })
     }

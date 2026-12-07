@@ -1,5 +1,6 @@
 //! One URL query for both search fields and every filter shortcut.
-use garnet_search::{CommitQuery, FileQuery};
+use garnet_core::RevsetQuery;
+use garnet_core::data_index::SearchQuery;
 #[derive(Default, Clone, Debug)]
 pub struct Query {
     pub filters: Vec<(String, String)>,
@@ -97,19 +98,20 @@ impl Query {
             .trim()
             .into()
     }
-    pub fn files(&self, mut q: FileQuery, issues: bool) -> FileQuery {
+    /// The text and file filters of this query, over the revisions `q` selects.
+    pub fn search<C>(&self, mut q: SearchQuery<C>, issues: bool) -> SearchQuery<C> {
         q.context = true;
         if self.get("type") == "file" {
-            q.exclude_subtree = Some(".issues".into());
+            q.files.exclude_subtree = Some(".issues".into());
         }
         if issues {
-            q.subtree = Some(".issues".into());
+            q.files.subtree = Some(".issues".into());
         }
         for (k, v) in &self.filters {
             match k.as_str() {
-                "path" => q.include = Some(v.clone()),
-                "-path" => q.exclude = Some(v.clone()),
-                "language" => q.language = Some(v.clone()),
+                "path" => q.files.include = Some(v.clone()),
+                "-path" => q.files.exclude = Some(v.clone()),
+                "language" => q.files.language = Some(v.clone()),
                 _ => {}
             }
         }
@@ -119,24 +121,32 @@ impl Query {
             .and_then(|s| s.strip_suffix('/'))
         {
             q.regex = true;
-            q.pattern = expr.into()
+            q.text = expr.into()
         } else {
-            q.pattern = unquote(&self.text).into()
+            q.text = unquote(&self.text).into()
         }
         q
     }
-    pub fn commits(&self, mut q: CommitQuery) -> garnet_core::Result<CommitQuery> {
-        q.author = self.get("author").into();
-        q.commit_prefix = Some(self.get("id"))
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .transpose()?;
-        q.change_prefix = Some(self.get("change"))
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .transpose()?;
-        q.description = unquote(&self.text).into();
-        Ok(q)
+    /// `revisions` narrowed by the commit qualifiers: author, commit ID and change ID.
+    pub fn commits<C>(&self, mut revisions: RevsetQuery<C>) -> RevsetQuery<C> {
+        let text = |s: &str| RevsetQuery::String(s.to_owned());
+        let author = self.get("author");
+        if !author.is_empty() {
+            let pattern = RevsetQuery::Pattern {
+                kind: "substring".into(),
+                value: Box::new(text(author)),
+            };
+            revisions = revisions.intersection(RevsetQuery::function("author", vec![pattern]));
+        }
+        // An ID nothing has selects nothing; it is not an error.
+        for (key, function) in [("id", "commit_id"), ("change", "change_id")] {
+            let prefix = self.get(key).to_ascii_lowercase();
+            if !prefix.is_empty() {
+                let id = RevsetQuery::function(function, vec![text(&prefix)]);
+                revisions = revisions.intersection(RevsetQuery::function("present", vec![id]));
+            }
+        }
+        revisions
     }
 }
 fn token_len(s: &str) -> usize {

@@ -255,49 +255,35 @@ impl Daemon for Session {
         })
         .await
     }
-    async fn search_files(
+    async fn search(
         self,
         _: Context,
         scope: garnet_search::Heads,
-        query: garnet_search::FileQuery,
-    ) -> ApiResult<garnet_search::Page<garnet_search::FileHit>> {
+        operation: Option<garnet_search::SearchOperationId>,
+        query: garnet_search::SearchQuery,
+    ) -> ApiResult<garnet_search::Page> {
         use garnet_search::Batches as _;
         let _gate = self.repository_guard().await?;
+        let other = |e: garnet_core::Error| ApiError::Other(wire::error_chain(e.as_ref()));
+        // A detached mount shows an operation the workspace's log may have left behind.
+        let detached =
+            self.shared.info.detached && Some(scope.id()) == self.shared.info.workspace_id;
+        let operation = match operation {
+            None if detached => Some(
+                garnet_search::SearchOperationId::try_from(&self.shared.working_copy.current().1)
+                    .map_err(other)?,
+            ),
+            operation => operation,
+        };
+        // Operations are shared by every workspace of the store, so one loader reads them all.
         self.shared
             .workspaces
             .repository
             .search
-            .bind(
-                scope,
-                self.heads(scope).await?,
-                self.shared.op_store.clone(),
-                self.shared.store.clone(),
-            )
-            .file_batch(query)
+            .bind(scope, self.heads(scope).await?, self.shared.loader.clone())
+            .batch(operation, query)
             .await
-            .map_err(|e| ApiError::Other(e.to_string()))
-    }
-    async fn search_commits(
-        self,
-        _: Context,
-        scope: garnet_search::Heads,
-        query: garnet_search::CommitQuery,
-    ) -> ApiResult<garnet_search::Page<garnet_search::CommitHit>> {
-        use garnet_search::Batches as _;
-        let _gate = self.repository_guard().await?;
-        self.shared
-            .workspaces
-            .repository
-            .search
-            .bind(
-                scope,
-                self.heads(scope).await?,
-                self.shared.op_store.clone(),
-                self.shared.store.clone(),
-            )
-            .commit_batch(query)
-            .await
-            .map_err(|e| ApiError::Other(e.to_string()))
+            .map_err(other)
     }
     async fn ensure_index(self, _: Context, op: Id) -> ApiResult<()> {
         let _gate = self.repository_guard().await?;

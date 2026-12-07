@@ -322,7 +322,11 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
 #[test]
 fn generated_file_is_scoped_and_searchable_through_the_mount() {
     use futures::TryStreamExt as _;
-    use garnet_core::data_index::{Event, FileQuery};
+    use garnet_core::RevsetQuery;
+    use garnet_core::data_index::{Event, FileFilter, SearchHit, SearchQuery};
+    let id = |function: &str, prefix: &str| {
+        RevsetQuery::function(function, vec![RevsetQuery::String(prefix.to_owned())])
+    };
     use garnet_search::Heads;
     use garnet_store::file_edit::FileEdit;
     use jj_lib::object_id::ObjectId as _;
@@ -409,21 +413,32 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             .unwrap();
         let events = repository
             .repository()
-            .search_commits(
+            .search(
                 selected,
-                garnet_core::data_index::CommitQuery {
-                    from: Some(amended.id().into()),
-                    description: "Notes".into(),
-                    commit_prefix: Some(amended.id().hex()[..7].parse().unwrap()),
-                    change_prefix: Some(amended.change_id().reverse_hex()[..5].parse().unwrap()),
+                None,
+                SearchQuery {
+                    // The daemon resolves the names; only an exact id is sent as one.
+                    revisions: RevsetQuery::Commit(amended.id().into())
+                        .ancestors()
+                        .intersection(id("commit_id", &amended.id().hex()[..7]))
+                        .intersection(id("change_id", &amended.change_id().reverse_hex()[..5])),
+                    text: "Notes".into(),
+                    search_files: false,
                     ..Default::default()
                 },
             )
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert!(events.iter().any(|event| matches!(event, Event::Hit(hit)
-            if hit.commit.as_jj() == amended.id() && hit.change.as_jj() == amended.change_id())));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Hit(SearchHit::Commit(hit))
+            if hit.commit.as_jj() == amended.id() && hit.change.as_jj() == amended.change_id()))
+        );
+        let head = loader.op_heads_store().get_op_heads().await.unwrap();
+        assert!(matches!(events.last(), Some(Event::Complete { operation })
+            if [operation.as_jj().clone()] == head.as_slice()));
         assert_eq!(meta.message, b"Notes");
         assert_eq!(meta.additional_authors.len(), 1);
         assert_eq!(meta.additional_authors[0].email, b"test@example.com");
@@ -451,11 +466,17 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
         for (id, expected) in [(selected, "mounted needle"), (fork.id, "offline needle")] {
             let events = repository
                 .repository()
-                .search_files(
+                .search(
                     id,
-                    FileQuery {
-                        pattern: "needle".into(),
-                        subtree: Some("notes".into()),
+                    None,
+                    SearchQuery {
+                        revisions: RevsetQuery::AtCurrentWorkspace,
+                        text: "needle".into(),
+                        search_text: false,
+                        files: FileFilter {
+                            subtree: Some("notes".into()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 )
@@ -465,7 +486,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             let hits: Vec<_> = events
                 .iter()
                 .filter_map(|e| {
-                    if let Event::Hit(h) = e {
+                    if let Event::Hit(SearchHit::File(h)) = e {
                         Some(h.snippet.as_str())
                     } else {
                         None

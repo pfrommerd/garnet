@@ -8,7 +8,9 @@ mod scale_test;
 use async_trait::async_trait;
 mod types;
 use garnet_core::Result;
-pub use ids::{SearchChangeId, SearchCommitId};
+use garnet_core::revset::{JjRevsets, RevsetEvaluator as _, RevsetSelection as _, Shape};
+pub use ids::{SearchChangeId, SearchCommitId, SearchOperationId};
+use ingest::{Level, Source};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -17,25 +19,20 @@ use std::{
 };
 pub use types::*;
 type RawHeadHandle = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
-use jj_lib::{backend::CommitId, object_id::ObjectId as _, op_store::OpStore, store::Store};
+use jj_lib::{backend::CommitId, op_store::OperationId, repo::RepoLoader};
 use rusqlite::Connection;
 
 #[derive(Debug)]
 pub struct Index {
     path: PathBuf,
-    jobs: Mutex<HashMap<(String, Kind), Option<String>>>,
+    /// Indexing under way, or the error it ended with, by selection.
+    jobs: Mutex<HashMap<(i64, Level), Option<String>>>,
     workers: tokio::sync::Semaphore,
-}
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-enum Kind {
-    Tree,
-    History,
-    Metadata,
 }
 impl Index {
     pub fn new(dir: &Path) -> Self {
         Self {
-            path: dir.join("search-v1.sqlite"),
+            path: dir.join("search-v2.sqlite"),
             jobs: Default::default(),
             workers: tokio::sync::Semaphore::new(2),
         }
@@ -51,43 +48,34 @@ impl Index {
         builder.create(self.path.parent().unwrap())?;
         let db = Connection::open(&self.path)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? < 2 {
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? < 1 {
             db.execute_batch(include_str!("schema.sql"))?;
-            db.pragma_update(None, "user_version", 2)?;
+            db.pragma_update(None, "user_version", 1)?;
         }
         Ok(db)
     }
+    /// Search the workspace `heads` belongs to. `loader` reads the repository
+    /// those heads refer to; any of its operations can be searched.
     pub fn bind(
         self: &Arc<Self>,
         scope: Heads,
         heads: RawHeadHandle,
-        ops: Arc<dyn OpStore>,
-        store: Arc<Store>,
+        loader: RepoLoader,
     ) -> Arc<Bound> {
         Arc::new(Bound {
             index: self.clone(),
             scope,
             heads,
-            ops,
-            store,
+            loader,
         })
     }
-    fn ready(
-        self: &Arc<Self>,
-        db: &Connection,
-        store: Arc<Store>,
-        id: CommitId,
-        kind: Kind,
-    ) -> Result<bool> {
-        let root = id.hex();
-        if ingest::covered(db, &root, kind)? {
-            return Ok(true);
-        }
-        let key = (root, kind);
+    /// Whether indexing of `sel` to `level` is still under way, having started it if need be.
+    fn pending(self: &Arc<Self>, sel: i64, level: Level, job: Job) -> Result<()> {
+        let key = (sel, level);
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(state) = jobs.get(&key) {
             if state.is_none() {
-                return Ok(false);
+                return Ok(());
             }
             let err = jobs.remove(&key).flatten().unwrap();
             return Err(err.into());
@@ -98,7 +86,7 @@ impl Index {
                 return Err("search indexing queue is full".into());
             }
         }
-        jobs.insert(key.clone(), None);
+        jobs.insert(key, None);
         let index = self.clone();
         tokio::spawn(async move {
             let _permit = index
@@ -110,7 +98,7 @@ impl Index {
             let result = tokio::task::spawn_blocking(move || {
                 let mut db = worker.connect()?;
                 db.busy_timeout(Duration::from_secs(60))?;
-                tokio::runtime::Handle::current().block_on(ingest::build(&mut db, store, id, kind))
+                tokio::runtime::Handle::current().block_on(job.run(&mut db, sel, level))
             })
             .await
             .map_err(garnet_core::Error::from)
@@ -125,83 +113,113 @@ impl Index {
                 }
             }
         });
-        Ok(false)
+        Ok(())
     }
 }
+
+/// What a worker needs to index a selection. A selection that is not a
+/// plain list is resolved again there: its evaluation is tied to the thread
+/// that started it.
+struct Job {
+    loader: RepoLoader,
+    operation: OperationId,
+    revisions: garnet_core::RevsetQuery<CommitId>,
+    known: Option<(bool, Vec<CommitId>)>,
+}
+impl Job {
+    async fn run(self, db: &mut Connection, sel: i64, level: Level) -> Result<()> {
+        let store = self.loader.store().clone();
+        let source = match self.known {
+            Some((true, heads)) => Source::Ancestors(heads),
+            Some((false, ids)) => Source::Commits(ids),
+            None => {
+                let revsets = view(&self.loader, &self.operation).await?;
+                let selection = revsets.evaluate(&self.revisions)?;
+                return ingest::build(db, &store, sel, level, Source::Stream(selection.commits()))
+                    .await;
+            }
+        };
+        ingest::build(db, &store, sel, level, source).await
+    }
+}
+
+/// The repository as it stood at `operation`. Heads are not reconciled.
+async fn view(loader: &RepoLoader, operation: &OperationId) -> Result<JjRevsets> {
+    let operation = loader.load_operation(operation).await?;
+    Ok(JjRevsets::new(loader.load_at(&operation).await?))
+}
+
 pub struct Bound {
     index: Arc<Index>,
     scope: Heads,
     heads: RawHeadHandle,
-    ops: Arc<dyn OpStore>,
-    store: Arc<Store>,
+    loader: RepoLoader,
 }
 impl Bound {
-    async fn root(&self, explicit: Option<SearchCommitId>) -> Result<CommitId> {
+    pub fn scope(&self) -> Heads {
+        self.scope
+    }
+    async fn operation(&self, explicit: Option<SearchOperationId>) -> Result<OperationId> {
         if let Some(id) = explicit {
             return Ok(id.into_jj());
         }
         let heads = self.heads.get_op_heads().await?;
         let [op] = heads.as_slice() else {
-            return Err("select an explicit commit when operation heads are ambiguous".into());
+            return Err("select an operation when the workspace has several heads".into());
         };
-        let op = self.ops.read_operation(op).await?;
-        let view = self.ops.read_view(&op.view_id).await?;
-        self.scope.id().default_commit(&view).cloned()
-    }
-    async fn run<T: Send + 'static>(
-        &self,
-        id: CommitId,
-        kind: Kind,
-        f: impl FnOnce(&Connection, &str, bool) -> Result<(Vec<T>, bool)> + Send + 'static,
-    ) -> Result<Page<T>> {
-        let index = self.index.clone();
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = index.connect()?;
-            let root_id = SearchCommitId::try_from(&id)?;
-            let root = id.hex();
-            let complete = index.ready(&db, store, id, kind)?;
-            if !complete && (kind != Kind::History || !ingest::covered(&db, &root, Kind::Tree)?) {
-                return Ok(Page::Indexing { root: root_id });
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            db.progress_handler(2000, Some(move || std::time::Instant::now() > deadline))?;
-            let (hits, more) = f(&db, &root, complete)?;
-            if hits.is_empty() && !complete {
-                return Ok(Page::Indexing { root: root_id });
-            }
-            Ok(Page::Ready {
-                root: root_id,
-                hits,
-                more: more || !complete,
-            })
-        })
-        .await?
+        Ok(op.clone())
     }
 }
 #[async_trait]
 impl Batches for Bound {
-    async fn file_batch(&self, q: FileQuery) -> Result<Page<FileHit>> {
-        let (id, k) = match &q.scope {
-            Scope::Workspace => (None, Kind::Tree),
-            Scope::Commit(id) => (Some(*id), Kind::Tree),
-            Scope::History { from } => (*from, Kind::History),
-        };
-        let root = self.root(id).await?;
-        self.run(root, k, move |db, id, complete| {
-            let mut q = q;
-            if !complete {
-                q.scope = Scope::Commit(id.parse()?)
+    async fn batch(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Result<Page> {
+        if !q.search_files && !q.search_text {
+            return Err("search files, commit descriptions, or both".into());
+        }
+        let operation = self.operation(operation).await?;
+        let at = SearchOperationId::try_from(&operation)?;
+        let index = self.index.clone();
+        let loader = self.loader.clone();
+        // jj loads and evaluates on the calling thread.
+        tokio::task::spawn_blocking(move || {
+            let revisions = (q.revisions.clone()).try_map_commit(&mut |id: SearchCommitId| {
+                Ok::<_, garnet_core::Error>(id.into_jj())
+            })?;
+            let revsets = tokio::runtime::Handle::current().block_on(view(&loader, &operation))?;
+            let selection = revsets.evaluate(&revisions)?;
+            let (closure, known) = match selection.shape() {
+                Shape::Ancestors(heads) => (true, Some(heads.to_vec())),
+                Shape::Commits(ids) => (false, Some(ids.to_vec())),
+                Shape::Other => (false, None),
+            };
+            let mut db = index.connect()?;
+            let members = known.as_deref().unwrap_or_default();
+            let (sel, indexed) = ingest::select(&mut db, selection.key(), closure, members)?;
+            let level = if q.search_files {
+                Level::Files
+            } else {
+                Level::Metadata
+            };
+            if indexed < level as u8 {
+                drop(selection);
+                let job = Job {
+                    loader,
+                    operation,
+                    revisions,
+                    known: known.map(|ids| (closure, ids)),
+                };
+                index.pending(sel, level, job)?;
+                return Ok(Page::Indexing { operation: at });
             }
-            query::files(db, id, q)
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            db.progress_handler(2000, Some(move || std::time::Instant::now() > deadline))?;
+            let (hits, more) = query::search(&db, sel, closure, &q)?;
+            Ok(Page::Ready {
+                operation: at,
+                hits,
+                more,
+            })
         })
-        .await
-    }
-    async fn commit_batch(&self, q: CommitQuery) -> Result<Page<CommitHit>> {
-        let root = self.root(q.from).await?;
-        self.run(root, Kind::Metadata, move |db, id, _| {
-            query::commits(db, id, q)
-        })
-        .await
+        .await?
     }
 }

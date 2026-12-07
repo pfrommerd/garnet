@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
 use garnet_core::data_index::DataIndexStore as _;
-use garnet_core::{Backend, JjBackend, JjId as _, RepositoryExt as _, WorkspaceId};
-use garnet_search::{
-    CommitHit, CommitQuery, FileHit, FileQuery, Results, SearchChangeId, SearchCommitId,
-};
+use garnet_core::{JjId as _, RepositoryExt as _, WorkspaceId};
+use garnet_search::{Results, SearchChangeId, SearchCommitId, SearchOperationId, SearchQuery};
 use jj_lib::backend::{
     BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
 };
@@ -83,8 +81,12 @@ pub(crate) trait Host: Send + Sync {
     ) -> garnet_core::Result<Updated>;
     async fn edit_file(&self, workspace: WorkspaceId, edit: FileEdit)
     -> garnet_core::Result<Saved>;
-    fn search_files(&self, workspace: WorkspaceId, q: FileQuery) -> Results<'_, FileHit>;
-    fn search_commits(&self, workspace: WorkspaceId, q: CommitQuery) -> Results<'_, CommitHit>;
+    fn search(
+        &self,
+        workspace: WorkspaceId,
+        operation: Option<SearchOperationId>,
+        q: SearchQuery,
+    ) -> Results<'_>;
     /// Where each entry of `dir` last changed, as of `commit`.
     async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins>;
 }
@@ -130,44 +132,25 @@ impl<S: Session> Host for S {
     ) -> garnet_core::Result<Saved> {
         Session::edit_file(self, workspace, edit).await
     }
-    fn search_files(&self, workspace: WorkspaceId, q: FileQuery) -> Results<'_, FileHit> {
-        let query = q.map_commit(search_commit::<S::Repository>);
+    fn search(
+        &self,
+        workspace: WorkspaceId,
+        operation: Option<SearchOperationId>,
+        q: SearchQuery,
+    ) -> Results<'_> {
+        let query = q.try_map_commit(|id| Ok::<_, std::convert::Infallible>(from_jj(id.into_jj())));
+        let Ok(query) = query;
         self.repository()
-            .search_files(workspace, query)
+            .search(workspace, operation.map(|id| from_jj(id.into_jj())), query)
             .and_then(|event| async move {
                 event.try_map(
                     |hit| {
-                        Ok(FileHit {
-                            commit: SearchCommitId::try_from(hit.commit.as_jj())?,
-                            path: hit.path,
-                            line: hit.line,
-                            snippet: hit.snippet,
-                        })
+                        hit.try_map(
+                            |commit| SearchCommitId::try_from(commit.as_jj()),
+                            |change| SearchChangeId::try_from(change.as_jj()),
+                        )
                     },
-                    |root| SearchCommitId::try_from(root.as_jj()),
-                )
-            })
-            .boxed()
-    }
-    fn search_commits(&self, workspace: WorkspaceId, q: CommitQuery) -> Results<'_, CommitHit> {
-        let query = match q.try_map_ids(|id| Ok(search_commit::<S::Repository>(id))) {
-            Ok(query) => query,
-            Err(e) => return futures::stream::iter([Err(e)]).boxed(),
-        };
-        self.repository()
-            .search_commits(workspace, query)
-            .and_then(|event| async move {
-                event.try_map(
-                    |hit| {
-                        Ok(CommitHit {
-                            commit: SearchCommitId::try_from(hit.commit.as_jj())?,
-                            change: SearchChangeId::try_from(hit.change.as_jj())?,
-                            description: hit.description,
-                            author: hit.author,
-                            timestamp_ms: hit.timestamp_ms,
-                        })
-                    },
-                    |root| SearchCommitId::try_from(root.as_jj()),
+                    |operation| SearchOperationId::try_from(operation.as_jj()),
                 )
             })
             .boxed()
@@ -181,20 +164,17 @@ impl<S: Session> Host for S {
     }
 }
 
-fn search_commit<B: JjBackend>(id: SearchCommitId) -> <B as Backend>::CommitId {
-    garnet_core::JjId::from_jj(id.into_jj())
-}
-
 pub(crate) struct RepositorySearch {
     host: Arc<dyn Host>,
     workspace: WorkspaceId,
 }
+fn from_jj<J, T: garnet_core::JjId<J>>(id: J) -> T {
+    T::from_jj(id)
+}
+
 impl garnet_search::Search for RepositorySearch {
-    fn search_files(&self, q: FileQuery) -> Results<'_, FileHit> {
-        self.host.search_files(self.workspace, q)
-    }
-    fn search_commits(&self, q: CommitQuery) -> Results<'_, CommitHit> {
-        self.host.search_commits(self.workspace, q)
+    fn search(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Results<'_> {
+        self.host.search(self.workspace, operation, q)
     }
 }
 

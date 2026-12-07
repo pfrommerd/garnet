@@ -1,7 +1,7 @@
 use crate::{IssueDocument, query::Query};
 use futures::{AsyncReadExt as _, StreamExt as _};
 use garnet_core::Result;
-use garnet_search::{Event, FileQuery, Scope};
+use garnet_search::{Event, RevsetQuery, SearchHit, SearchQuery};
 use garnet_store::file_edit::FileEdit;
 use jj_lib::tree::TreeMergeExt as _;
 use jj_lib::{
@@ -126,16 +126,15 @@ pub async fn matching_ids(
     revision: &str,
     query: &Query,
 ) -> Result<BTreeSet<String>> {
-    let mut stream = engine.search_files(query.files(
-        FileQuery {
-            scope: Scope::Commit(revision.parse()?),
-            ..Default::default()
-        },
-        true,
-    ));
+    let files = SearchQuery {
+        revisions: RevsetQuery::Commit(revision.parse()?),
+        search_text: false,
+        ..Default::default()
+    };
+    let mut stream = engine.search(None, query.search(files, true));
     let mut ids = BTreeSet::new();
     while let Some(event) = stream.next().await {
-        if let Event::Hit(hit) = event?
+        if let Event::Hit(SearchHit::File(hit)) = event?
             && let Some(id) = crate::id_from_path(&hit.path)
         {
             ids.insert(id.into());

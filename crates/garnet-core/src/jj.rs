@@ -29,6 +29,15 @@ use jj_lib::workspace_store::{WorkspaceStore, WorkspaceStoreError};
 use crate::graph_index::{GraphIndexStore, MutableGraphIndex, ReadonlyGraphIndex};
 use crate::heads::{HeadLog, HeadSubscription, WatchableOpHeadsStore};
 use crate::ids::Id as _;
+use crate::working_copy::{
+    CheckoutStats, CheckoutTree, LockedWorkingCopy as _, StateOf, WorkingCopy,
+};
+use jj_lib::conflict_labels::ConflictLabels;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::working_copy::{
+    CheckoutError, ResetError, SnapshotError, SnapshotOptions, SnapshotStats,
+    WorkingCopyStateError,
+};
 use crate::{Backend, FileWriter as _, OperationStore, Repository};
 
 /// An id that jj addresses the same object by, as `J`. jj borrows the ids of
@@ -416,6 +425,33 @@ impl jj_lib::submodule_store::SubmoduleStore for Submodules {
     }
 }
 
+/// Assemble jj's loader over separate stores, without opening, resolving, or
+/// reconciling any heads.
+pub fn loader<B, P, G, H>(
+    settings: &UserSettings,
+    backend: Arc<B>,
+    operations: Arc<P>,
+    index: Arc<G>,
+    heads: Arc<H>,
+    checkout: Option<(&WorkspaceName, &Path)>,
+) -> crate::Result<RepoLoader>
+where
+    B: JjBackend,
+    P: JjOperationStore,
+    G: GraphIndexStore,
+    H: HeadLog<OperationId: JjId<OperationId>>,
+{
+    Ok(RepoLoader::new(
+        revision_settings(settings)?,
+        Jj(backend).into_store(settings)?,
+        checkout_path(checkout),
+        Arc::new(Jj(operations)),
+        Arc::new(Jj(heads)),
+        Arc::new(Jj(index)),
+        Arc::new(Submodules),
+    ))
+}
+
 /// What jj needs of a whole repository.
 pub trait RepositoryExt: Repository + JjBackend + JjOperationStore {
     /// Use a minimal graph snapshot for commit-scoped queries that do not depend on a view.
@@ -438,15 +474,221 @@ pub trait RepositoryExt: Repository + JjBackend + JjOperationStore {
         heads: Arc<H>,
         checkout: Option<(&WorkspaceName, &Path)>,
     ) -> crate::Result<RepoLoader> {
-        Ok(RepoLoader::new(
-            revision_settings(settings)?,
-            Jj(self.clone()).into_store(settings)?,
-            checkout_path(checkout),
-            Arc::new(Jj(self.clone())),
-            Arc::new(Jj(heads)),
-            Arc::new(Jj(self.clone())),
-            Arc::new(Submodules),
-        ))
+        loader(
+            settings,
+            self.clone(),
+            self.clone(),
+            self.clone(),
+            heads,
+            checkout,
+        )
     }
 }
 impl<T: Repository + JjBackend + JjOperationStore> RepositoryExt for T {}
+
+/// A working copy jj can address: its ids have jj's form.
+pub trait JjCheckout:
+    WorkingCopy<OperationId: JjId<OperationId>, CommitId: JjId<CommitId>, TreeId: JjId<TreeId>>
+{
+}
+impl<W> JjCheckout for W where
+    W: WorkingCopy<OperationId: JjId<OperationId>, CommitId: JjId<CommitId>, TreeId: JjId<TreeId>>
+{
+}
+
+impl<T: JjId<TreeId>> CheckoutTree<T> {
+    pub fn from_jj(tree: &MergedTree) -> Self {
+        Self {
+            tree: tree.tree_ids().clone().into_map(T::from_jj),
+            conflict_labels: tree.labels().as_slice().to_vec(),
+        }
+    }
+    pub fn into_jj(self, store: &Arc<Store>) -> MergedTree {
+        MergedTree::new(
+            store.clone(),
+            self.tree.into_map(T::into_jj),
+            ConflictLabels::from_vec(self.conflict_labels),
+        )
+    }
+}
+
+fn state_error(message: &str, err: crate::Error) -> WorkingCopyStateError {
+    WorkingCopyStateError {
+        message: message.to_owned(),
+        err,
+    }
+}
+
+/// Presents a Garnet working copy to jj. jj reads the state without waiting,
+/// so this holds the state as it was when loaded.
+pub struct JjWorkingCopy<W: JjCheckout> {
+    copy: Arc<W>,
+    store: Arc<Store>,
+    workspace: Option<W::WorkspaceId>,
+    workspace_name: WorkspaceNameBuf,
+    operation_id: OperationId,
+    tree: MergedTree,
+    detached: bool,
+    /// A checkout always shows the whole tree.
+    sparse_patterns: Vec<RepoPathBuf>,
+}
+
+impl<W: JjCheckout> JjWorkingCopy<W> {
+    /// Reads what the checkout currently shows.
+    pub async fn load(copy: Arc<W>, store: Arc<Store>) -> crate::Result<Self> {
+        let state = copy.state().await?;
+        Ok(Self::from_state(copy, store, state))
+    }
+    fn from_state(copy: Arc<W>, store: Arc<Store>, state: StateOf<W>) -> Self {
+        Self {
+            copy,
+            workspace: state.workspace,
+            workspace_name: WorkspaceNameBuf::from(state.workspace_name),
+            operation_id: state.operation.into_jj(),
+            tree: state.tree.into_jj(&store),
+            detached: state.detached,
+            store,
+            sparse_patterns: vec![RepoPathBuf::root()],
+        }
+    }
+    /// The workspace the checkout serves, if any.
+    pub fn workspace(&self) -> Option<W::WorkspaceId> {
+        self.workspace
+    }
+    /// Whether the checkout is pinned to an operation rather than following a workspace.
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
+    pub fn checkout(&self) -> &Arc<W> {
+        &self.copy
+    }
+}
+
+#[async_trait(?Send)]
+impl<W: JjCheckout> jj_lib::working_copy::WorkingCopy for JjWorkingCopy<W> {
+    fn name(&self) -> &str {
+        W::NAME
+    }
+    fn workspace_name(&self) -> &WorkspaceName {
+        &self.workspace_name
+    }
+    fn operation_id(&self) -> &OperationId {
+        &self.operation_id
+    }
+    fn tree(&self) -> Result<&MergedTree, WorkingCopyStateError> {
+        Ok(&self.tree)
+    }
+    fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {
+        Ok(&self.sparse_patterns)
+    }
+    async fn start_mutation(
+        &self,
+    ) -> Result<Box<dyn jj_lib::working_copy::LockedWorkingCopy>, WorkingCopyStateError> {
+        let locked = (self.copy.lock().await)
+            .map_err(|err| state_error("Failed to lock the working copy", err))?;
+        let current =
+            Self::from_state(self.copy.clone(), self.store.clone(), locked.state().clone());
+        Ok(Box::new(JjLockedWorkingCopy {
+            old_operation_id: current.operation_id.clone(),
+            old_tree: current.tree.clone(),
+            renamed: false,
+            current,
+            locked,
+        }))
+    }
+}
+
+/// A Garnet working copy while jj holds its lock.
+struct JjLockedWorkingCopy<W: JjCheckout> {
+    current: JjWorkingCopy<W>,
+    locked: W::Locked,
+    old_operation_id: OperationId,
+    old_tree: MergedTree,
+    /// jj renames without waiting; the checkout hears of it on `finish`.
+    renamed: bool,
+}
+
+#[async_trait]
+impl<W: JjCheckout> jj_lib::working_copy::LockedWorkingCopy for JjLockedWorkingCopy<W> {
+    fn old_operation_id(&self) -> &OperationId {
+        &self.old_operation_id
+    }
+    fn old_tree(&self) -> &MergedTree {
+        &self.old_tree
+    }
+    async fn snapshot(
+        &mut self,
+        _: &SnapshotOptions,
+    ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
+        // What to track and what to ignore is the checkout's business, so the
+        // options have no effect here.
+        let tree = (self.locked.snapshot().await).map_err(|err| SnapshotError::Other {
+            message: "Failed to snapshot the working copy".to_owned(),
+            err,
+        })?;
+        self.current.tree = tree.into_jj(&self.current.store);
+        Ok((self.current.tree.clone(), SnapshotStats::default()))
+    }
+    async fn check_out(
+        &mut self,
+        commit: &jj_lib::commit::Commit,
+    ) -> Result<CheckoutStats, CheckoutError> {
+        let stats = (self.locked.check_out(&own(commit.id())).await).map_err(|err| {
+            CheckoutError::Other {
+                message: "Failed to update the working copy".to_owned(),
+                err,
+            }
+        })?;
+        self.current.tree = commit.tree();
+        Ok(stats)
+    }
+    fn rename_workspace(&mut self, name: WorkspaceNameBuf) {
+        self.current.workspace_name = name;
+        self.renamed = true;
+    }
+    async fn reset(&mut self, commit: &jj_lib::commit::Commit) -> Result<(), ResetError> {
+        (self.locked.reset(&own(commit.id())).await).map_err(|err| ResetError::Other {
+            message: "Failed to reset the working copy".to_owned(),
+            err,
+        })?;
+        self.current.tree = commit.tree();
+        Ok(())
+    }
+    async fn recover(&mut self, commit: &jj_lib::commit::Commit) -> Result<(), ResetError> {
+        self.reset(commit).await
+    }
+    fn sparse_patterns(&self) -> Result<&[RepoPathBuf], WorkingCopyStateError> {
+        Ok(&self.current.sparse_patterns)
+    }
+    async fn set_sparse_patterns(
+        &mut self,
+        patterns: Vec<RepoPathBuf>,
+    ) -> Result<CheckoutStats, CheckoutError> {
+        if patterns == self.current.sparse_patterns {
+            return Ok(CheckoutStats::default());
+        }
+        Err(CheckoutError::Other {
+            message: "This working copy always shows the whole tree".to_owned(),
+            err: "sparse patterns are not supported".into(),
+        })
+    }
+    async fn finish(
+        self: Box<Self>,
+        operation_id: OperationId,
+    ) -> Result<Box<dyn jj_lib::working_copy::WorkingCopy>, WorkingCopyStateError> {
+        let Self {
+            mut current,
+            mut locked,
+            renamed,
+            ..
+        } = *self;
+        if renamed {
+            (locked.rename_workspace(current.workspace_name.as_str()).await)
+                .map_err(|err| state_error("Failed to rename the workspace", err))?;
+        }
+        (locked.finish(own(&operation_id)).await)
+            .map_err(|err| state_error("Failed to record the working copy's operation", err))?;
+        current.operation_id = operation_id;
+        Ok(Box::new(current))
+    }
+}

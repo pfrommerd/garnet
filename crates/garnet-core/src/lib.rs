@@ -11,6 +11,8 @@ mod jj;
 pub mod objects;
 mod operations;
 mod repository;
+pub mod revset;
+mod working_copy;
 mod workspaces;
 
 pub use aliases::AliasStore;
@@ -19,13 +21,19 @@ pub use heads::{
     HeadEvent, HeadLog, HeadSubscription, HeadsHandle, RootHeads, WatchableOpHeadsStore,
 };
 pub use ids::{Id, IdPrefix, InvalidWorkspaceId, Prefix, RecordId, WorkspaceId};
-pub use jj::{Jj, JjBackend, JjId, JjOperationStore, RepositoryExt};
+pub use jj::{
+    Jj, JjBackend, JjId, JjOperationStore, JjWorkingCopy, RepositoryExt, loader as jj_loader,
+};
 pub use objects::{Commit, Operation, Tree, TreeValue};
 pub use operations::OperationStore;
 pub use repository::{CompositeRepository, Repository};
+pub use revset::RevsetQuery;
+pub use working_copy::{
+    CheckoutStats, CheckoutTree, LockedWorkingCopy, StateOf, WorkingCopy, WorkingCopyState,
+};
 pub use workspaces::{
-    CreateMode, RoutedWorkspaces, WorkspaceAlreadyExists, WorkspaceCreator, WorkspaceFilter,
-    WorkspaceInfo, WorkspaceManager, WorkspaceManagerExt, WorkspaceStream,
+    CreateMode, RoutedWorkspaces, WorkspaceAlreadyExists, WorkspaceFilter,
+    WorkspaceInfo, WorkspaceKey, WorkspaceManager, WorkspaceManagerExt, WorkspaceStream,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

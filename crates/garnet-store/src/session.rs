@@ -76,7 +76,7 @@ impl Direct {
     pub fn open(url: &str, state: &Path, settings: &UserSettings) -> Result<Self> {
         let repo = Arc::new(ObjectStoreRepository::from_url(url, state)?);
         Ok(Self {
-            selected: repo.repo.clone(),
+            selected: Arc::new(as_user(&repo.repo, repo.repo.workspaces.clone(), settings)),
             repo,
             settings: settings.clone(),
             root: PathBuf::new(),
@@ -87,7 +87,7 @@ impl Direct {
         let workspaces = self.repo.repo.workspaces.clone().select(id);
         Self {
             repo: self.repo.clone(),
-            selected: Arc::new(self.repo.repo.with_workspaces(workspaces)),
+            selected: Arc::new(as_user(&self.repo.repo, workspaces, &self.settings)),
             settings: self.settings.clone(),
             root: self.root.clone(),
         }
@@ -120,12 +120,8 @@ impl Session for Direct {
     }
     async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
         let heads = Arc::new(Jj(self.repo.repo.open_workspace(scope.id()).await?));
-        let search = self.repo.search.bind(
-            scope,
-            heads.clone(),
-            Arc::new(Jj(self.repo.repo.clone())),
-            self.import_store(&self.settings)?,
-        );
+        let loader = self.loader(&self.settings, scope)?;
+        let search = self.repo.search.bind(scope, heads.clone(), loader);
         Ok(BoundWorkspace::new(scope, heads, search))
     }
     async fn edit_checkout(&self, workspace: WorkspaceId, edit: Edit) -> Result<Updated> {
@@ -182,4 +178,17 @@ pub async fn initial_operation(
         .leave_unpublished()
         .op_id()
         .clone())
+}
+
+/// `repo` under another catalog, searching as the user `settings` describe.
+fn as_user(
+    repo: &StoreRepository,
+    workspaces: crate::workspaces::ObjectWorkspaceProvider,
+    settings: &UserSettings,
+) -> StoreRepository {
+    let repo = repo.with_workspaces(workspaces);
+    StoreRepository {
+        data_index: Arc::new(repo.data_index.with_settings(settings)),
+        ..repo
+    }
 }

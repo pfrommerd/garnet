@@ -1945,6 +1945,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "jiff 0.2.46",
  "jj-lib",
  "serde",
  "thiserror 2.0.21",

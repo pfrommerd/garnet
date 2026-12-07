@@ -142,11 +142,6 @@ pub trait WorkspaceManager: Send + Sync + 'static {
     type WorkspaceId: WorkspaceKey;
     type Heads: HeadLog;
 
-    /// The workspace this repository was opened on, if any: the one a mount
-    /// serves, or one the caller selected.
-    fn current_workspace(&self) -> Option<Self::WorkspaceId> {
-        None
-    }
     fn list_workspaces(
         &self,
         filter: WorkspaceFilter<Self::WorkspaceId>,
@@ -156,17 +151,25 @@ pub trait WorkspaceManager: Send + Sync + 'static {
         id: Self::WorkspaceId,
     ) -> impl Future<Output = Result<Arc<Self::Heads>>> + Send;
     fn abandon_workspace(&self, id: Self::WorkspaceId) -> impl Future<Output = Result<()>> + Send;
-}
-
-/// Managers that own their catalog can publish a workspace at given heads.
-/// A daemon connection cannot: its daemon chooses the base itself.
-pub trait WorkspaceCreator: WorkspaceManager {
+    /// Publish a workspace whose head log starts at `bases`.
     fn create_workspace(
         &self,
         name: &str,
         bases: &[<Self::Heads as crate::HeadLog>::OperationId],
         mode: CreateMode,
     ) -> impl Future<Output = Result<WorkspaceInfo<Self::WorkspaceId>>> + Send;
+    /// Publish a workspace at the heads of `source`, all of them: the fork of
+    /// a divergent workspace is divergent.
+    fn fork_workspace(
+        &self,
+        name: &str,
+        source: Self::WorkspaceId,
+    ) -> impl Future<Output = Result<WorkspaceInfo<Self::WorkspaceId>>> + Send {
+        async move {
+            let heads = self.open_workspace(source).await?.heads().await?;
+            self.create_workspace(name, &heads, CreateMode::New).await
+        }
+    }
 }
 
 /// Conveniences over any manager.
@@ -207,9 +210,6 @@ impl<T: WorkspaceManager + ?Sized> WorkspaceManagerExt for T {}
 impl<T: WorkspaceManager> WorkspaceManager for Arc<T> {
     type WorkspaceId = T::WorkspaceId;
     type Heads = T::Heads;
-    fn current_workspace(&self) -> Option<Self::WorkspaceId> {
-        (**self).current_workspace()
-    }
     fn list_workspaces(
         &self,
         filter: WorkspaceFilter<Self::WorkspaceId>,
@@ -225,8 +225,13 @@ impl<T: WorkspaceManager> WorkspaceManager for Arc<T> {
     fn abandon_workspace(&self, id: Self::WorkspaceId) -> impl Future<Output = Result<()>> + Send {
         (**self).abandon_workspace(id)
     }
-}
-impl<T: WorkspaceCreator> WorkspaceCreator for Arc<T> {
+    fn fork_workspace(
+        &self,
+        name: &str,
+        source: Self::WorkspaceId,
+    ) -> impl Future<Output = Result<WorkspaceInfo<Self::WorkspaceId>>> + Send {
+        (**self).fork_workspace(name, source)
+    }
     fn create_workspace(
         &self,
         name: &str,
@@ -267,10 +272,6 @@ where
     type WorkspaceId = P::WorkspaceId;
     type Heads = P::Heads;
 
-    fn current_workspace(&self) -> Option<Self::WorkspaceId> {
-        self.primary.current_workspace()
-    }
-
     fn list_workspaces(
         &self,
         filter: WorkspaceFilter<Self::WorkspaceId>,
@@ -307,13 +308,7 @@ where
             self.primary.abandon_workspace(id).await
         }
     }
-}
 
-impl<P, S> WorkspaceCreator for RoutedWorkspaces<P, S>
-where
-    P: WorkspaceCreator,
-    S: WorkspaceCreator<WorkspaceId = P::WorkspaceId, Heads = P::Heads>,
-{
     async fn create_workspace(
         &self,
         name: &str,

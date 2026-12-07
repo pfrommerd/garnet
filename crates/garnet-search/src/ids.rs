@@ -57,6 +57,53 @@ search_id!(
     true
 );
 
+/// The operation a search resolved its revset at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SearchOperationId([u8; 64]);
+
+impl Id for SearchOperationId {
+    type Prefix = garnet_core::IdPrefix<Self, false>;
+    const LENGTH: usize = 64;
+}
+impl SearchOperationId {
+    pub fn into_jj(self) -> jj_lib::op_store::OperationId {
+        jj_lib::op_store::OperationId::from_bytes(&self.0)
+    }
+    pub fn hex(self) -> String {
+        self.into_jj().hex()
+    }
+}
+impl TryFrom<&jj_lib::op_store::OperationId> for SearchOperationId {
+    type Error = garnet_core::Error;
+    fn try_from(id: &jj_lib::op_store::OperationId) -> Result<Self> {
+        Ok(Self(id.as_bytes().try_into()?))
+    }
+}
+impl std::str::FromStr for SearchOperationId {
+    type Err = garnet_core::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let id = jj_lib::op_store::OperationId::try_from_hex(text).ok_or("invalid OperationId")?;
+        Self::try_from(&id)
+    }
+}
+// serde implements arrays only up to 32 elements.
+impl Serialize for SearchOperationId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let (a, b) = self.0.split_at(32);
+        let halves: [[u8; 32]; 2] = [a.try_into().unwrap(), b.try_into().unwrap()];
+        halves.serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for SearchOperationId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let [a, b] = <[[u8; 32]; 2]>::deserialize(d)?;
+        let mut id = [0; 64];
+        id[..32].copy_from_slice(&a);
+        id[32..].copy_from_slice(&b);
+        Ok(Self(id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

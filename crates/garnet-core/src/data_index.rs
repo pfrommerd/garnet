@@ -1,209 +1,187 @@
-//! Typed repository search contracts and their streamed results.
-use crate::{Id, Prefix, Result};
+//! Typed repository search: one query over the revisions a revset selects.
+use crate::revset::RevsetQuery;
+use crate::{Id, Result};
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+/// What to look for in the revisions `revisions` selects.
+///
+/// File contents are searched as they stand in each selected revision, not as
+/// diffs; a version of a file that many revisions share is reported once, at
+/// the newest of them. Commits are matched on their descriptions. Narrow
+/// commits by author, date or id in the revset itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Scope<C: Id> {
-    /// The working-copy commit recorded for the workspace ID passed to the search.
-    Workspace,
-    Commit(C),
-    /// Ancestors inclusive; None means the workspace's recorded working-copy commit.
-    History {
-        from: Option<C>,
-    },
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FileQuery<C: Id> {
-    pub scope: Scope<C>,
-    /// Empty for a path-only search. Patterns match individual lines.
-    pub pattern: String,
+pub struct SearchQuery<C> {
+    /// Evaluated where the index lives, against the pinned operation.
+    pub revisions: RevsetQuery<C>,
+    /// Matched case-sensitively against each line of a file and anywhere in a
+    /// description. Empty matches every file path and every commit.
+    pub text: String,
+    /// Read `text` as a regular expression rather than literally.
     pub regex: bool,
+    /// Report file hits.
+    pub search_files: bool,
+    /// Report commits whose description matches.
+    pub search_text: bool,
+    /// Which files are searched within the selected revisions.
+    pub files: FileFilter,
+    /// Give file snippets a line of context on either side.
+    pub context: bool,
+    /// Hits to skip. Commit hits come first, newest first; file hits follow.
+    pub offset: u32,
+    /// Batch size, not the length of the stream; zero means the default.
+    pub limit: u16,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FileFilter {
     pub subtree: Option<String>,
     pub exclude_subtree: Option<String>,
-    pub context: bool,
     /// Common language name, e.g. "rust", "python", "typescript" or "markdown".
     pub language: Option<String>,
     pub include: Option<String>,
     pub exclude: Option<String>,
-    pub offset: u32,
-    pub limit: u16,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommitQuery<C: Id, G: Id> {
-    /// Search the specified commit and all its ancestors, or the workspace's ancestry.
-    pub from: Option<C>,
-    pub description: String,
-    pub commit_prefix: Option<C::Prefix>,
-    pub change_prefix: Option<G::Prefix>,
-    pub author: String,
-    pub since_ms: Option<i64>,
-    pub until_ms: Option<i64>,
-    pub offset: u32,
-    pub limit: u16,
+
+/// Files and commits throughout the history of the working copy.
+impl<C> Default for SearchQuery<C> {
+    fn default() -> Self {
+        Self {
+            revisions: RevsetQuery::default(),
+            text: String::new(),
+            regex: false,
+            search_files: true,
+            search_text: true,
+            files: FileFilter::default(),
+            context: false,
+            offset: 0,
+            limit: 0,
+        }
+    }
 }
+
+impl<C> SearchQuery<C> {
+    pub fn try_map_commit<D, E>(
+        self,
+        mut f: impl FnMut(C) -> std::result::Result<D, E>,
+    ) -> std::result::Result<SearchQuery<D>, E> {
+        Ok(SearchQuery {
+            revisions: self.revisions.try_map_commit(&mut f)?,
+            text: self.text,
+            regex: self.regex,
+            search_files: self.search_files,
+            search_text: self.search_text,
+            files: self.files,
+            context: self.context,
+            offset: self.offset,
+            limit: self.limit,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FileHit<C: Id> {
+pub struct FileHit<C> {
     pub commit: C,
     pub path: String,
     pub line: Option<usize>,
     pub snippet: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommitHit<C: Id, G: Id> {
+pub struct CommitHit<C, G> {
     pub commit: C,
     pub change: G,
     pub description: String,
     pub author: String,
     pub timestamp_ms: i64,
 }
+/// Every location is in an immutable commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SearchHit<C, G> {
+    File(FileHit<C>),
+    Commit(CommitHit<C, G>),
+}
+
+impl<C, G> SearchHit<C, G> {
+    pub fn commit(&self) -> &C {
+        match self {
+            Self::File(hit) => &hit.commit,
+            Self::Commit(hit) => &hit.commit,
+        }
+    }
+    pub fn try_map<D, H, E>(
+        self,
+        commit: impl FnOnce(C) -> std::result::Result<D, E>,
+        change: impl FnOnce(G) -> std::result::Result<H, E>,
+    ) -> std::result::Result<SearchHit<D, H>, E> {
+        Ok(match self {
+            Self::File(hit) => SearchHit::File(FileHit {
+                commit: commit(hit.commit)?,
+                path: hit.path,
+                line: hit.line,
+                snippet: hit.snippet,
+            }),
+            Self::Commit(hit) => SearchHit::Commit(CommitHit {
+                commit: commit(hit.commit)?,
+                change: change(hit.change)?,
+                description: hit.description,
+                author: hit.author,
+                timestamp_ms: hit.timestamp_ms,
+            }),
+        })
+    }
+}
+
+/// `operation` is the one the revset was resolved at, for the whole stream.
 #[derive(Clone, Debug)]
-pub enum Event<T, C: Id> {
-    Snapshot { root: C },
-    Indexing { root: C },
+pub enum Event<T, O> {
+    Snapshot {
+        operation: O,
+    },
+    /// Results are pending, not absent: await the next event.
+    Indexing {
+        operation: O,
+    },
     Hit(T),
-    Complete { root: C },
+    Complete {
+        operation: O,
+    },
 }
 
-impl<C: Id> Default for Scope<C> {
-    fn default() -> Self {
-        Self::Workspace
-    }
-}
-impl<C: Id> Default for FileQuery<C> {
-    fn default() -> Self {
-        Self {
-            scope: Scope::Workspace,
-            pattern: String::new(),
-            regex: false,
-            subtree: None,
-            exclude_subtree: None,
-            context: false,
-            language: None,
-            include: None,
-            exclude: None,
-            offset: 0,
-            limit: 0,
-        }
-    }
-}
-impl<C: Id, G: Id> Default for CommitQuery<C, G> {
-    fn default() -> Self {
-        Self {
-            from: None,
-            description: String::new(),
-            commit_prefix: None,
-            change_prefix: None,
-            author: String::new(),
-            since_ms: None,
-            until_ms: None,
-            offset: 0,
-            limit: 0,
-        }
-    }
-}
-impl<C: Id> FileQuery<C> {
-    pub fn map_commit<D: Id>(self, f: impl FnOnce(C) -> D) -> FileQuery<D> {
-        self.try_map_commit(|id| Ok::<_, std::convert::Infallible>(f(id)))
-            .unwrap()
-    }
-    pub fn try_map_commit<D: Id, E>(
-        self,
-        f: impl FnOnce(C) -> std::result::Result<D, E>,
-    ) -> std::result::Result<FileQuery<D>, E> {
-        let Self {
-            scope,
-            pattern,
-            regex,
-            subtree,
-            exclude_subtree,
-            context,
-            language,
-            include,
-            exclude,
-            offset,
-            limit,
-        } = self;
-        let scope = match scope {
-            Scope::Workspace => Scope::Workspace,
-            Scope::Commit(c) => Scope::Commit(f(c)?),
-            Scope::History { from } => Scope::History {
-                from: from.map(f).transpose()?,
-            },
-        };
-        Ok(FileQuery {
-            scope,
-            pattern,
-            regex,
-            subtree,
-            exclude_subtree,
-            context,
-            language,
-            include,
-            exclude,
-            offset,
-            limit,
-        })
-    }
-}
-impl<C: Id, G: Id> CommitQuery<C, G> {
-    /// Convert identifiers without formatting or reparsing their prefixes.
-    pub fn try_map_ids<D: Id, H: Id>(
-        self,
-        f: impl FnOnce(C) -> Result<D>,
-    ) -> Result<CommitQuery<D, H>> {
-        let Self {
-            from,
-            description,
-            commit_prefix,
-            change_prefix,
-            author,
-            since_ms,
-            until_ms,
-            offset,
-            limit,
-        } = self;
-        Ok(CommitQuery {
-            from: from.map(f).transpose()?,
-            description,
-            commit_prefix: commit_prefix
-                .map(|p| D::Prefix::from_bytes(p.bytes(), p.digits()))
-                .transpose()?,
-            change_prefix: change_prefix
-                .map(|p| H::Prefix::from_bytes(p.bytes(), p.digits()))
-                .transpose()?,
-            author,
-            since_ms,
-            until_ms,
-            offset,
-            limit,
-        })
-    }
-}
-
-pub type Results<'a, T, C> = BoxStream<'a, Result<Event<T, C>>>;
-
-/// Repository search. Implementations pin the starting commit for the stream.
-pub trait DataIndexStore<W, C: Id, G: Id>: Send + Sync {
-    fn search_files(&self, workspace: W, query: FileQuery<C>) -> Results<'_, FileHit<C>, C>;
-    fn search_commits(
-        &self,
-        workspace: W,
-        query: CommitQuery<C, G>,
-    ) -> Results<'_, CommitHit<C, G>, C>;
-}
-
-impl<T, C: Id> Event<T, C> {
-    pub fn try_map<U, D: Id, E>(
+impl<T, O> Event<T, O> {
+    pub fn try_map<U, P, E>(
         self,
         hit: impl FnOnce(T) -> std::result::Result<U, E>,
-        root: impl FnOnce(C) -> std::result::Result<D, E>,
-    ) -> std::result::Result<Event<U, D>, E> {
+        operation: impl FnOnce(O) -> std::result::Result<P, E>,
+    ) -> std::result::Result<Event<U, P>, E> {
         Ok(match self {
-            Self::Snapshot { root: c } => Event::Snapshot { root: root(c)? },
-            Self::Indexing { root: c } => Event::Indexing { root: root(c)? },
+            Self::Snapshot { operation: o } => Event::Snapshot {
+                operation: operation(o)?,
+            },
+            Self::Indexing { operation: o } => Event::Indexing {
+                operation: operation(o)?,
+            },
             Self::Hit(entry) => Event::Hit(hit(entry)?),
-            Self::Complete { root: c } => Event::Complete { root: root(c)? },
+            Self::Complete { operation: o } => Event::Complete {
+                operation: operation(o)?,
+            },
         })
     }
+}
+
+pub type Results<'a, C, G, O> = BoxStream<'a, Result<Event<SearchHit<C, G>, O>>>;
+
+/// Repository search.
+///
+/// The revset is resolved in `workspace`'s view at `operation`, or at the
+/// workspace's head when none is given; a workspace with several heads has no
+/// one view, and the caller must choose. Every event of a stream refers to
+/// that operation, however the workspace moves meanwhile. Pass it back to
+/// search the same view again.
+pub trait DataIndexStore<W, O: Id, C: Id, G: Id>: Send + Sync {
+    fn search(
+        &self,
+        workspace: W,
+        operation: Option<O>,
+        query: SearchQuery<C>,
+    ) -> Results<'_, C, G, O>;
 }

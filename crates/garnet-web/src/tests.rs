@@ -459,13 +459,13 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let parent = repo.store().root_commit();
     let mut tree = MergedTreeBuilder::new(parent.tree());
     for (name, mut contents) in [
-        ("README.md", &b"# Welcome\n\n- [x] done\n\n```rs,no_run\nfn main() {}\n```\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
+        ("README.md", &b"# Welcome\n\n- [x] done\n\n```rs,no_run\nfn main() {}\n```\n\n```unrecognized\n<unknown>\n```\n\n<script>alert(1)</script>\n\n![img](https://elsewhere.test/)\n\n[unsafe](javascript:alert(1))\n"[..]),
         ("src/README.md", &b"# Source layout\n"[..]),
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("src/demo.rs", &b"/* multiline\r\n<continued> */\r\nfn main() {}"[..]),
         ("image.bin", &b"\0not text\n"[..]),
         (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/info.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**."[..]),
-        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment\n\n```python\ndef example(): pass\n```\n"[..]),
         (".issues/issue_01h5fskfskefp8qwnsyz5hj55s.md", &b"# Legacy issue\n"[..]),
         (".issues/issue_01h5fskfskefp8qwnsyz5hj55s/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"Comment without info.md\n"[..]),
     ] {
@@ -703,6 +703,51 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         assert!(!page.contains("<a-k>") && !page.contains("<a-c>"));
     }
     assert!(patch.contains("\\ No newline at end of file"));
+
+    // A cold parse may legitimately miss the response budget. Check the raw
+    // HTTP response once each input is warm, without relying on browser JS.
+    let native = super::router_with_highlighting(
+        HOST.to_owned(),
+        super::Sources::Single(loader.clone(), crate::repository::WorkspaceId::test("test")),
+        true,
+    );
+    let highlighted = async |url: &str| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let html = request(&native, url, StatusCode::OK).await;
+                if html.contains("data-prehighlighted=\"true\"") {
+                    break html;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no native highlighting for {url}"))
+    };
+    for url in ["/".to_owned(), format!("/tree/{id}/README.md")] {
+        let rendered = highlighted(&url).await;
+        assert!(rendered.contains("<a-k>fn</a-k>"), "{rendered}");
+        assert!(rendered.contains("data-fence-language=\"unrecognized\">&lt;unknown&gt;\n"));
+        assert!(rendered.contains("\n</code></pre>\n"));
+    }
+    let fence = highlighted("/issues?id=issue_01h5fskfskefp8qwnsyz5hj55t").await;
+    assert!(fence.contains("<code data-prehighlighted=\"true\"><a-k>def</a-k>"));
+    let code = highlighted(&format!("/tree/{id}/src/demo.rs")).await;
+    assert!(code.contains(&format!("<code><a-c>{continued}</a-c></code>")));
+    let diff = highlighted(&format!("/commit/{id}?path=src/demo.rs")).await;
+    assert!(diff.contains(&format!("data-new=\"1\"><a-c>{continued}</a-c></span>")));
+    let rust_diff = diff
+        .split_once("data-source-path=\"src/demo.rs\"")
+        .unwrap()
+        .1;
+    assert!(
+        !rust_diff
+            .split_once("</section>")
+            .unwrap()
+            .0
+            .contains("data-version=")
+    );
+
     assert!(home.contains("&lt;script&gt;"), "{home}");
     assert!(
         !home.split_once("<main>").unwrap().1.contains("<script")

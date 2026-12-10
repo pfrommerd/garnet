@@ -1,15 +1,95 @@
 //! The changed paths of a comparison as a tree, in the file browser's style.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
 use jj_lib::repo_path::RepoPath;
+use similar::DiffableStr as _;
 use topcoat::Result;
-use topcoat::context::Cx;
+use topcoat::context::{Cx, app_context};
 use topcoat::view::view;
 
 use super::file_icons;
-use crate::repository::Change;
+use crate::highlight::{Html, Service, line_range};
+use crate::repository::{Change, PatchRow};
+
+pub(super) async fn prehighlight(
+    cx: &Cx,
+    changes: &[Change],
+    order: &[usize],
+    selected: Option<&RepoPath>,
+) -> HashMap<usize, Vec<Option<Html>>> {
+    let mut batch = app_context::<Service>(cx).batch();
+    if !batch.has_room() {
+        return HashMap::new();
+    }
+    let selected = selected.and_then(|path| {
+        changes
+            .iter()
+            .position(|change| change.path.as_ref() == path)
+    });
+    let mut patches = Vec::new();
+    for i in selected
+        .into_iter()
+        .chain(order.iter().copied().filter(|i| Some(*i) != selected))
+    {
+        if !batch.has_room() {
+            break;
+        }
+        let change = &changes[i];
+        if let Some(Ok(patch)) = &change.patch {
+            let path = change.path.as_internal_file_string();
+            // Parse only the sides used by the visible rows.
+            let old = patch
+                .rows
+                .iter()
+                .any(|row| matches!(row, PatchRow::Deletion(_)));
+            let new = patch
+                .rows
+                .iter()
+                .any(|row| matches!(row, PatchRow::Addition(_) | PatchRow::Context(_)));
+            let old_key = old.then(|| batch.file(path, &patch.before)).flatten();
+            let new_key = new.then(|| batch.file(path, &patch.after)).flatten();
+            if (!old || old_key.is_some()) && (!new || new_key.is_some()) && (old || new) {
+                patches.push((i, patch, old_key, new_key));
+            }
+        }
+    }
+    let mut markup = batch.resolve().await;
+    patches
+        .into_iter()
+        .filter_map(|(i, patch, old_key, new_key)| {
+            let lines = markup.attempt(selected == Some(i), |paint| {
+                let old = if let Some(key) = old_key {
+                    Some((paint.tokens(key)?, patch.before.tokenize_lines()))
+                } else {
+                    None
+                };
+                let new = if let Some(key) = new_key {
+                    Some((paint.tokens(key)?, patch.after.tokenize_lines()))
+                } else {
+                    None
+                };
+                patch
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (source, index, side) = match row {
+                            PatchRow::Deletion(i) => (&patch.before, *i, old.as_ref()?),
+                            PatchRow::Addition(i) | PatchRow::Context(i) => {
+                                (&patch.after, *i, new.as_ref()?)
+                            }
+                            _ => return Some(None),
+                        };
+                        paint.paint(source, line_range(source, side.1[index]), &side.0)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })?;
+            Some((i, lines))
+        })
+        .collect()
+}
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Node<'a> {

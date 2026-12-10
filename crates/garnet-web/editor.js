@@ -49,7 +49,7 @@ async function paintLines(path,text,cells,lineNumber) {
     });
 }
 function highlightPreviews(root) {
-    for (const block of root.querySelectorAll('[data-source-path], code[data-fence-language]')) {
+    for (const block of root.querySelectorAll('[data-source-path]:not([data-prehighlighted]), code[data-fence-language]')) {
         nearViewport(block, () => {
             const path = block.dataset.sourcePath;
             if (block.matches('code')) {

@@ -20,6 +20,15 @@ and open `http://garnet.example.org:3000/` (the name must resolve to the server)
 the browser server. It defaults to the bind address, or loopback for wildcard binds. The browser has no authentication:
 anyone who can reach that port can read the repository and submit workspace issue edits.
 
+`gn web` pre-highlights eligible source views, commit diffs, and saved Markdown
+fences (including README previews and issues). Warm results are reused by content
+and language. The server gives new highlighting work a 5 ms wait budget per
+response and adds at most 16 KiB of syntax tags. Busy workers, inputs over
+128 KiB, and content that doesn't fit the budget use the existing browser worker.
+Draft previews and search results still highlight in the browser. Without
+JavaScript, fallback content remains readable as plain code. Start with
+`GARNET_WEB_PREHIGHLIGHT=0 gn web` to use only the browser worker.
+
 Use the switcher to the left of the tabs to choose a workspace and a revision
 without changing the mount. Hover a workspace or use its right arrow to browse that workspace’s bookmarks in the adjacent pane. The **+** below the workspace list creates an empty workspace from the repository root.
 Each pane shows up to nine entries and preloads the next nine as you scroll. Filtering searches the full list, including entries you haven’t scrolled to yet.
@@ -161,3 +170,23 @@ gn -S "$BENCH_STORE" -W "$BENCH_WORKSPACE" git fetch --remote "$PWD"
 ```
 
 Re-run the browser command with `SNAPSHOT=bench-root PLAIN=bench-plain`. Comparing `master` and `bench-root` holds the directory contents and README constant while removing ancestry; comparing `defs.rs` and `defs.txt` on `bench-plain` holds source bytes, line count, and workspace constant while changing syntax detection.
+
+### Server-side highlighting comparison
+
+For an A/B comparison, start one server normally and a second with
+`GARNET_WEB_PREHIGHLIGHT=0` against the same store. A local debug-build run on the
+same ripgrep revision used a synthetic commit adding 128 short Rust files and a
+Markdown page with 24 Rust fences. The values below are **worker only → server
+with worker fallback**, in milliseconds except for the HTML column. Time to
+first byte is p95 over 48 warm requests sent in batches of eight, and browser
+values are medians over six warm Chromium navigations per mode.
+
+| View | First byte (p95) | First paint | First frame with visible code color | HTML (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `logger.rs` | 3.1 → 2.8 | 28 → 28 | 152 → 21 | 33 → 35 |
+| `defs.rs` (worker fallback) | 15.4 → 15.9 | 132 → 132 | 611 → 610 | 891 → 891 |
+| Wide commit diff | 19.1 → 21.5 | 164 → 156 | 286 → 186 | 730 → 737 |
+| Markdown with 24 fences | 3.7 → 9.4 | 36 → 40 | 172 → 26 | 100 → 114 |
+
+The Markdown tail was slower despite earlier color. Cold requests can return
+plain HTML while parsing warms the cache; large inputs need not warm it at all.

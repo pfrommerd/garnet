@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arborium = { version = "=2.18.2", default-features = false, features = ["lang-markdown", "lang-rust", "lang-toml", "lang-javascript", "lang-css", "lang-json", "lang-bash", "lang-sql", "lang-python", "lang-html", "lang-yaml", "lang-typescript"] }
+arborium-highlight = "=2.18.2"
+blake3.workspace = true
 serde.workspace = true
 garnet-markdown = { path = "../garnet-markdown" }
 garnet-issues.workspace = true
@@ -16,6 +19,7 @@ garnet-core.workspace = true
 garnet-helpers.workspace = true
 jj-lib.workspace = true
 similar = "2.7"
+pulldown-cmark-escape = "0.11"
 regex = "1"
 tokio = { workspace = true, features = ["net"] }
 # Topcoat 0.7+ requires a newer compiler than Garnet's workspace MSRV.

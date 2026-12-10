@@ -2,6 +2,7 @@
 //! the browser is independent of how the repository is backed.
 
 mod components;
+mod highlight;
 mod pages;
 mod repository;
 use garnet_issues::query as search_input;
@@ -32,19 +33,27 @@ pub async fn serve<H: Host>(
 ) -> io::Result<()> {
     topcoat::serve(
         listener,
-        router(
+        router_with_highlighting(
             authority,
             Sources::Catalog {
                 repository,
                 settings,
             },
+            std::env::var("GARNET_WEB_PREHIGHLIGHT").as_deref() != Ok("0"),
         ),
     )
     .await
 }
+
+#[cfg(test)]
 fn router(authority: String, sources: Sources) -> Router {
+    router_with_highlighting(authority, sources, false)
+}
+
+fn router_with_highlighting(authority: String, sources: Sources, enabled: bool) -> Router {
     Router::builder()
         .app_context(sources)
+        .app_context(highlight::Service::new(enabled))
         .layer(LocalBrowser { authority })
         .page(pages::home)
         .page(pages::workspace_revisions)

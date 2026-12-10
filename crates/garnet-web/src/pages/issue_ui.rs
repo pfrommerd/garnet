@@ -68,11 +68,23 @@ pub(super) async fn page(
             <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class=(if new {"issue-positive"} else {"primary"}) name="action" value=(if new{"create"}else{"edit"}) data-rebase-label=(if new { "Create issue" } else { "Save" }) disabled="disabled" }, (if new{"Create Issue"}else{"Save changes"}))</div></form>};
         }
         let doc = std::sync::Arc::new(doc);
+        let mut batch = app_context::<Service>(cx).batch();
+        let description = PreparedMarkdown::new(&doc.description, &mut batch);
+        let comments: Vec<_> = doc
+            .comments
+            .iter()
+            .map(|comment| PreparedMarkdown::new(&comment.body, &mut batch))
+            .collect();
+        let mut markup = batch.resolve().await;
+        let description = description.finish(&mut markup);
+        let comments = comments
+            .into_iter()
+            .map(|comment| comment.finish(&mut markup));
         let Some(repo) = repo else {
             return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(&doc.title)).await?)</div>
                 <article class="panel"><div class="panel-heading"><span class="issue-state">(if doc.closed {"Closed"} else {"Open"})</span> " " (&doc.author) " " (&doc.created)
-                for tag in &doc.tags { " " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a> }</div><div class="prose">(markdown(&doc.description))</div></article>
-                for (i,comment) in doc.comments.iter().enumerate() { <article class="panel" id=(format!("comment-{}",i+1))><div class="panel-heading">(&comment.author) " · " (&comment.created)</div><div class="prose">(markdown(&comment.body))</div></article> }
+                for tag in &doc.tags { " " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a> }</div><div class="prose">(description)</div></article>
+                for (i,(comment, body)) in doc.comments.iter().zip(comments).enumerate() { <article class="panel" id=(format!("comment-{}",i+1))><div class="panel-heading">(&comment.author) " · " (&comment.created)</div><div class="prose">(body)</div></article> }
             };
         };
         let attribution = repository::local_query({
@@ -95,11 +107,11 @@ pub(super) async fn page(
             <form id="issue-state-form" method="post" action="/issues" data-rebase-form="true">(hidden(cx,links,&id).await?)button(attrs: attributes! { name="action" value=(state_action) data-rebase-label=(state_label) disabled="disabled" }, (state_label))</form>
         </div></div>
         <article class="panel"><div class="panel-heading"><span class=(if doc.closed{"issue-state closed"}else{"issue-state"})>(if doc.closed{"Closed"}else{"Open"})</span> " " (&doc.author) " " (&doc.created) <small class="muted">(attribution[0].label())</small>
-        for tag in &doc.tags {" " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a>}</div><div class="prose">(markdown(&doc.description))</div></article>
-        for (i,comment) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
+        for tag in &doc.tags {" " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a>}</div><div class="prose">(description)</div></article>
+        for (i,(comment, body)) in doc.comments.iter().zip(comments).enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
             <details class="comment-edit"><summary class="panel-heading"><span>(&comment.author) " · " (&comment.created) <small class="muted">(attribution[i+1].label())</small></span><span class="button flat-tab">"Edit comment"</span></summary>
                 <form method="post" action="/issues" data-rebase-form="true" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)>(editor::composer(cx,&comment.body,"Edit comment",4,true).await?)<div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" data-rebase-label="Save comment" disabled="disabled" }, "Save comment")</div></form>
-            </details><div class="prose">(markdown(&comment.body))</div></article>}
+            </details><div class="prose">(body)</div></article>}
         <form class="issue-editor issue-compose" method="post" action="/issues" data-rebase-form="true">(hidden(cx,links,&id).await?)(editor::composer(cx,"","Add a comment",4,true).await?)
             <div class="issue-actions">
                 button(attrs: attributes! { class=(if doc.closed {""} else {"issue-positive"}) form="issue-state-form" name="action" value=(state_action) data-rebase-label=(state_label) disabled="disabled" }, (state_label))

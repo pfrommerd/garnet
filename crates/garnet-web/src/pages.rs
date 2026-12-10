@@ -22,6 +22,7 @@ use topcoat::view::{NodeViewParts, PartsWriter, View, view};
 use url::form_urlencoded;
 
 use crate::components::{badge, button, text_input, toggle, toggle_form};
+use crate::highlight::{self, Batch, Key, Markup, Service};
 use crate::repository::{
     self, Content, HISTORY_LENGTH, Revision, Selection, Sources, date, parse_path, short,
 };
@@ -1407,7 +1408,7 @@ async fn browse(
                 readme = Some((
                     &entry.name,
                     if entry.name.eq_ignore_ascii_case("readme.md") {
-                        let safe_html = markdown(&text);
+                        let safe_html = markdown(cx, &text).await;
                         view! { cx => (safe_html) }?
                     } else {
                         view! { cx => <pre>(text)</pre> }?
@@ -1467,6 +1468,28 @@ async fn browse(
             let is_md = editor::is_markdown(path);
             let render = is_md && query(cx, "view").as_deref() != Some("code");
             let line_count = text.lines().count();
+            let (preview, lines, colored) = if render {
+                (Some(markdown(cx, &text).await), Vec::new(), None)
+            } else {
+                let lines = text.tokenize_lines();
+                let mut batch = app_context::<Service>(cx).batch();
+                let key = batch.file(path.as_internal_file_string(), &text);
+                let colored = if let Some(key) = key {
+                    batch.resolve().await.attempt(true, |paint| {
+                        let tokens = paint.tokens(key)?;
+                        lines
+                            .iter()
+                            .take(LINE_LIMIT)
+                            .map(|line| {
+                                paint.paint(&text, highlight::line_range(&text, line), &tokens)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                } else {
+                    None
+                };
+                (None, lines, colored)
+            };
             view! { cx =>
                 <section class="panel">
                     <div class="panel-heading blob-toolbar">
@@ -1475,12 +1498,13 @@ async fn browse(
                         (identity)
                         if scope.is_some() { <a class="button edit-pencil" aria-label="Edit file" title="Edit file" href=(links.file_view(path,"edit"))><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 5 4 4 M3 21l5-1L21 7a2.8 2.8 0 0 0-4-4L4 16z"></path></svg></a> }
                     </div>
-                    if render { <div class="prose">(markdown(&text))</div> } else {
-                    <div class="source" data-source-path=(path.as_internal_file_string()) tabindex="0" aria-label="Source code">
+                    if let Some(preview) = preview { <div class="prose">(preview)</div> } else {
+                    <div class="source" data-source-path=(path.as_internal_file_string()) data-prehighlighted=(colored.is_some().then_some("true")) tabindex="0" aria-label="Source code">
                         <ol>
-                            for (index, line) in text.tokenize_lines().into_iter().take(LINE_LIMIT).enumerate() {
+                            for (index, line) in lines.into_iter().take(LINE_LIMIT).enumerate() {
                                 let anchor = format!("L{}", index + 1);
-                                <li id=(&anchor)><a class="line-number" href=(format!("#{anchor}"))>(index + 1)</a><code>(line.trim_end_matches(['\r','\n']))</code></li>
+                                let code = highlight::code(line.trim_end_matches(['\r','\n']), colored.as_ref().and_then(|lines| lines[index].as_ref()));
+                                <li id=(&anchor)><a class="line-number" href=(format!("#{anchor}"))>(index + 1)</a><code>(code)</code></li>
                             }
                         </ol>
                     </div>
@@ -1857,6 +1881,9 @@ async fn commit_detail(cx: &Cx, hex: &str, draft: Option<&commit_description::Dr
         .map(|change| change.path.as_internal_file_string())
         .collect();
     let changed_tree = diff_tree::build(&paths);
+    let order = diff_tree::order(&changed_tree);
+    let highlighted =
+        diff_tree::prehighlight(cx, &changes.files, &order, selected.as_deref()).await;
     let file_url = |index: usize| format!("#diff-{index}");
     let body = view! {cx =>
         <div class="commit-evolution-row">
@@ -1917,7 +1944,7 @@ async fn commit_detail(cx: &Cx, hex: &str, draft: Option<&commit_description::Dr
             <div class="tree-divider" role="separator" tabindex="0" aria-label="File tree width" aria-controls="file-tree" aria-orientation="vertical" aria-valuenow="21"></div>
         </nav>
         <div class="diff-files">
-        for index in diff_tree::order(&changed_tree) {
+        for index in order {
             let change = &changes.files[index];
             let path = &change.path;
             <section class="panel patch" id=(format!("diff-{index}")) data-path=(path.as_internal_file_string())>
@@ -1928,14 +1955,16 @@ async fn commit_detail(cx: &Cx, hex: &str, draft: Option<&commit_description::Dr
                     Ok(patch) => {
                         let old = patch.before.tokenize_lines();
                         let new = patch.after.tokenize_lines();
-                        <div class="patch-lines mono" data-source-path=(path.as_internal_file_string()) tabindex="0" aria-label="Unified diff">
-                            <template data-version="old">(&patch.before)</template><template data-version="new">(&patch.after)</template>
-                            for row in &patch.rows {
+                        let colored = highlighted.get(&index);
+                        <div class="patch-lines mono" data-source-path=(path.as_internal_file_string()) data-prehighlighted=(colored.is_some().then_some("true")) tabindex="0" aria-label="Unified diff">
+                            if colored.is_none() { <template data-version="old">(&patch.before)</template><template data-version="new">(&patch.after)</template> }
+                            for (index, row) in patch.rows.iter().enumerate() {
+                                let colored = colored.and_then(|lines| lines[index].as_ref());
                                 match row {
                                     PatchRow::Hunk(header) => { <div class="hunk">(header)</div> }
-                                    PatchRow::Addition(i) => { <div class="addition">"+"<span data-new=(i)>(new[*i].trim_end_matches(['\r','\n']))</span></div> }
-                                    PatchRow::Deletion(i) => { <div class="deletion">"-"<span data-old=(i)>(old[*i].trim_end_matches(['\r','\n']))</span></div> }
-                                    PatchRow::Context(i) => { <div class="context">" "<span data-new=(i)>(new[*i].trim_end_matches(['\r','\n']))</span></div> }
+                                    PatchRow::Addition(i) => { <div class="addition">"+"<span data-new=(i)>(highlight::code(new[*i].trim_end_matches(['\r','\n']), colored))</span></div> }
+                                    PatchRow::Deletion(i) => { <div class="deletion">"-"<span data-old=(i)>(highlight::code(old[*i].trim_end_matches(['\r','\n']), colored))</span></div> }
+                                    PatchRow::Context(i) => { <div class="context">" "<span data-new=(i)>(highlight::code(new[*i].trim_end_matches(['\r','\n']), colored))</span></div> }
                                     PatchRow::MissingNewline => { <div class="context">"\\ No newline at end of file"</div> }
                                 }
                             }
@@ -2465,6 +2494,56 @@ impl NodeViewParts for SafeMarkdown {
     }
 }
 
-fn markdown(text: &str) -> SafeMarkdown {
-    SafeMarkdown(garnet_markdown::render(text, garnet_markdown::plain_fence))
+async fn markdown(cx: &Cx, text: &str) -> SafeMarkdown {
+    let mut batch = app_context::<Service>(cx).batch();
+    let document = PreparedMarkdown::new(text, &mut batch);
+    document.finish(&mut batch.resolve().await)
+}
+
+// The Markdown renderer always escapes user HTML (including frontmatter), so
+// only this fence callback can place this literal comment in its output.
+const NATIVE_FENCE: &str = "<!--garnet-native-fence-->";
+
+struct PreparedMarkdown {
+    html: String,
+    fences: Vec<(Key, String, String)>,
+}
+
+impl PreparedMarkdown {
+    fn new(text: &str, batch: &mut Batch<'_>) -> Self {
+        let mut fences = Vec::new();
+        let html = garnet_markdown::render(text, |info, source| {
+            let plain = garnet_markdown::plain_fence(info, source);
+            let Some(key) = batch.fence(info, source) else {
+                return plain;
+            };
+            fences.push((key, source.to_owned(), plain));
+            NATIVE_FENCE.to_owned()
+        });
+        Self { html, fences }
+    }
+
+    fn finish(self, markup: &mut Markup) -> SafeMarkdown {
+        if self.fences.is_empty() {
+            return SafeMarkdown(self.html);
+        }
+        let mut html = String::with_capacity(self.html.len());
+        let mut pieces = self.html.split(NATIVE_FENCE);
+        html.push_str(pieces.next().unwrap());
+        for (key, source, plain) in self.fences {
+            let highlighted = markup.attempt(false, |paint| {
+                let tokens = paint.tokens(key)?;
+                paint.paint(&source, 0..source.len(), &tokens)?
+            });
+            if let Some(code) = highlighted {
+                html.push_str("<pre><code data-prehighlighted=\"true\">");
+                html.push_str(code.as_str());
+                html.push_str("</code></pre>\n");
+            } else {
+                html.push_str(&plain);
+            }
+            html.push_str(pieces.next().unwrap());
+        }
+        SafeMarkdown(html)
+    }
 }

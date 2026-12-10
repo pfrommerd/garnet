@@ -11,9 +11,10 @@ mod repository;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use garnet_core::{HeadLog, JjCheckout, JjId, RepositoryExt, WorkspaceId, WorkspaceManager};
-use garnet_core::{WorkspaceFilter, WorkspaceInfo};
+use garnet_core::{AliasStore, HeadLog, JjCheckout, JjId, RepositoryExt, WorkspaceManager};
+use garnet_store::WorkspaceId;
 use garnet_store::index::{IndexAction, IndexStats};
+use garnet_store::{WorkspaceFilter, WorkspaceInfo};
 use jj_lib::op_store::OperationId;
 use tarpc::server::{BaseChannel, Channel as _};
 use tokio::net::UnixStream;
@@ -25,11 +26,13 @@ use crate::wire::{ApiError, ApiResult};
 pub trait Served:
     RepositoryExt
     + WorkspaceManager<WorkspaceId = WorkspaceId, Heads: HeadLog<OperationId: JjId<OperationId>>>
+    + AliasStore<RecordId: AsRef<[u8]> + for<'a> TryFrom<&'a [u8]>>
 {
 }
 impl<R> Served for R where
     R: RepositoryExt
         + WorkspaceManager<WorkspaceId = WorkspaceId, Heads: HeadLog<OperationId: JjId<OperationId>>>
+        + AliasStore<RecordId: AsRef<[u8]> + for<'a> TryFrom<&'a [u8]>>
 {
 }
 

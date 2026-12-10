@@ -9,7 +9,7 @@ use jj_lib::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
 
-use garnet_core::RecordId;
+use crate::ids::RecordId;
 
 type Oid = [u8; 32];
 const VERSION: u8 = 4;
@@ -22,7 +22,7 @@ macro_rules! typed_id {
         #[serde(transparent)]
         pub struct $name(pub [u8; 32]);
         impl garnet_core::Id for $name {
-            type Prefix = garnet_core::IdPrefix<Self>;
+            type Prefix = crate::ids::IdPrefix<Self>;
             const LENGTH: usize = 32;
         }
         impl fmt::Debug for $name {

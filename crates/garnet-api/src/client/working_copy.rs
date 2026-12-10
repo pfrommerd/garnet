@@ -1,12 +1,11 @@
 //! A working copy behind a socket.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use garnet_core::{
     CheckoutStats, CheckoutTree, LockedWorkingCopy, Result, WorkingCopy, WorkingCopyState,
-    WorkspaceId,
 };
+use garnet_store::WorkspaceId;
 use garnet_store::ids;
 
 use crate::STORE_NAME;
@@ -30,45 +29,22 @@ fn state(state: wire::WorkingCopyState) -> Result<State> {
 /// what they correspond to are both on its side.
 #[derive(Debug)]
 pub struct SocketWorkingCopy {
-    source: Source,
-    /// The server gives the lock to the connection. Callers sharing a
+    conn: Arc<CheckoutConnection>,
+    /// The server gives the lock to the connection. Callers sharing this
     /// connection take turns here.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
-#[derive(Debug)]
-enum Source {
-    Shared(Arc<CheckoutConnection>),
-    PerLock(PathBuf),
-}
-
 impl SocketWorkingCopy {
-    /// A working copy on one connection for as long as it lives. A mount
-    /// takes a connection that has held the lock for a command under way
-    /// until the connection closes, and leaves the files alone meanwhile:
-    /// this is for a process that is one command.
     pub fn new(conn: Arc<CheckoutConnection>) -> Self {
         Self {
-            source: Source::Shared(conn),
+            conn,
             turn: Default::default(),
         }
     }
 
-    /// A working copy that connects to `socket` anew for every lock, so that
-    /// each is a command of its own to the mount. This is for a process that
-    /// outlives what it does to the files.
-    pub fn per_lock(socket: &Path) -> Self {
-        Self {
-            source: Source::PerLock(socket.to_owned()),
-            turn: Default::default(),
-        }
-    }
-
-    fn connect(&self) -> Result<Arc<CheckoutConnection>> {
-        Ok(match &self.source {
-            Source::Shared(conn) => conn.clone(),
-            Source::PerLock(socket) => CheckoutConnection::connect(socket)?,
-        })
+    pub fn connection(&self) -> &Arc<CheckoutConnection> {
+        &self.conn
     }
 }
 
@@ -81,7 +57,7 @@ impl WorkingCopy for SocketWorkingCopy {
     type Locked = LockedSocketWorkingCopy;
 
     async fn state(&self) -> Result<State> {
-        let conn = self.connect()?;
+        let conn = self.conn.clone();
         state(
             conn.call(|rpc, ctx| async move { rpc.state(ctx).await })
                 .await?,
@@ -90,7 +66,7 @@ impl WorkingCopy for SocketWorkingCopy {
 
     async fn lock(&self) -> Result<LockedSocketWorkingCopy> {
         let turn = self.turn.clone().lock_owned().await;
-        let conn = self.connect()?;
+        let conn = self.conn.clone();
         let locked = conn
             .call(|rpc, ctx| async move { rpc.lock(ctx).await })
             .await?;

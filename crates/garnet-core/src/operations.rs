@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::time::SystemTime;
 
-use jj_lib::object_id::{HexPrefix, PrefixResolution};
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::{OpStoreResult, View};
 
 use crate::ids::Id;
@@ -30,7 +30,7 @@ pub trait OperationStore: Sized + Send + Sync + Debug + 'static {
     ) -> impl Future<Output = OpStoreResult<Self::OperationId>> + Send;
     fn resolve_operation_id_prefix(
         &self,
-        prefix: &HexPrefix,
+        prefix: &<Self::OperationId as Id>::Prefix,
     ) -> impl Future<Output = OpStoreResult<PrefixResolution<Self::OperationId>>> + Send;
     fn gc_operations(
         &self,

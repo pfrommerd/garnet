@@ -10,5 +10,4 @@ type-safe-id = "0.3.4"
 jj-lib.workspace = true
 futures.workspace = true
 garnet-core.workspace = true
-garnet-search.workspace = true
-garnet-store.workspace = true
+garnet-helpers.workspace = true

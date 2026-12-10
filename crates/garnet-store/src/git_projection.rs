@@ -165,7 +165,9 @@ pub struct Projector<'a, A> {
     trees: HashMap<TreeId, Id>,
     commits: HashMap<Oid, Id>,
 }
-impl<'a, A: garnet_core::JjBackend + garnet_core::AliasStore> Projector<'a, A> {
+impl<'a, A: garnet_core::JjBackend + garnet_core::AliasStore<RecordId = crate::RecordId>>
+    Projector<'a, A>
+{
     pub fn new(
         backend: &'a dyn Backend,
         aliases: &'a A,

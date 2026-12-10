@@ -1,8 +1,7 @@
 //! The two RPC services: a repository, and the checkout of one workspace.
 
-use garnet_core::RecordId;
-use garnet_core::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use garnet_store::native::Metadata;
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use serde_bytes::ByteBuf;
 
 use crate::wire::ApiResult;
@@ -12,6 +11,7 @@ use crate::wire::PrefixMatch;
 use crate::wire::RepositoryInfo;
 use crate::wire::TreeState;
 use crate::wire::WireCommit;
+use crate::wire::WirePrefix;
 use crate::wire::WorkingCopyState;
 use crate::wire::revset::WireExpression;
 use crate::wire::{Handle, IndexAnswer, IndexQuery, IndexRef};
@@ -61,17 +61,13 @@ pub trait RepositoryApi {
     async fn write_view(view: WireView) -> ApiResult<Id>;
     async fn read_operation(id: Id) -> ApiResult<WireOperation>;
     async fn write_operation(operation: WireOperation) -> ApiResult<Id>;
-    async fn resolve_operation_id_prefix(hex_prefix: String) -> ApiResult<PrefixMatch>;
+    async fn resolve_operation_id_prefix(prefix: WirePrefix) -> ApiResult<PrefixMatch>;
     async fn op_store_gc(head_ids: Vec<Id>, keep_newer_millis: u64) -> ApiResult<()>;
 
     // The head log of one workspace.
     async fn get_op_heads(workspace: WorkspaceId) -> ApiResult<Vec<Id>>;
     async fn update_op_heads(workspace: WorkspaceId, old_ids: Vec<Id>, new_id: Id)
     -> ApiResult<()>;
-    /// Waits for the log's lock and returns a token for [`Self::unlock_op_heads`].
-    /// The lock is released when the connection closes.
-    async fn lock_op_heads(workspace: WorkspaceId) -> ApiResult<u64>;
-    async fn unlock_op_heads(token: u64) -> ApiResult<()>;
 
     // Workspace catalog. Entries are in presentation order for `filter`.
     async fn list_workspaces(filter: WorkspaceFilter) -> ApiResult<Vec<WorkspaceInfo>>;
@@ -84,14 +80,14 @@ pub trait RepositoryApi {
     async fn fork_workspace(name: String, source: WorkspaceId) -> ApiResult<WorkspaceInfo>;
     async fn abandon_workspace(target: WorkspaceId) -> ApiResult<()>;
 
-    // Aliases.
-    async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<RecordId>>;
-    async fn reverse_alias(ns: String, fmt: String, id: RecordId) -> ApiResult<Option<String>>;
+    // Aliases. A record id travels as its bytes.
+    async fn resolve_alias(ns: String, fmt: String, key: String) -> ApiResult<Option<ByteBuf>>;
+    async fn reverse_alias(ns: String, fmt: String, id: ByteBuf) -> ApiResult<Option<String>>;
     async fn register_alias(
         ns: String,
         fmt: String,
         key: String,
-        id: RecordId,
+        id: ByteBuf,
         reverse: bool,
     ) -> ApiResult<()>;
 

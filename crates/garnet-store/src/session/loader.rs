@@ -1,7 +1,7 @@
 //! Adapt direct store access to commands without a filesystem checkout.
 use std::path::{Path, PathBuf};
 
-use super::Direct;
+use super::{Direct, DirectIndex};
 use async_trait::async_trait;
 use garnet_core::Result;
 use jj_lib::{
@@ -32,12 +32,12 @@ pub fn store_state_dir(store: &str) -> Result<PathBuf> {
         .join(crate::gitfmt::hex(&Sha256::digest(url.as_str()))))
 }
 
-impl WorkspaceLoader for Direct {
+impl<D: DirectIndex> WorkspaceLoader for Direct<D> {
     fn workspace_root(&self) -> &Path {
         &self.root
     }
     fn repo_path(&self) -> &Path {
-        self.repo.state_dir()
+        &self.state
     }
     fn get_working_copy_type(&self) -> std::result::Result<String, StoreLoadError> {
         Ok("garnet-direct".into())

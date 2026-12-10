@@ -1,7 +1,8 @@
 //! Amend the selected change with a single file edit.
+use futures::future::LocalBoxFuture;
 use garnet_core::Result;
 use jj_lib::{
-    backend::{CommitId, CopyId, TreeValue},
+    backend::{CommitId, CopyId, FileId, TreeValue},
     merged_tree_builder::MergedTreeBuilder,
     object_id::ObjectId as _,
     ref_name::WorkspaceName,
@@ -9,6 +10,8 @@ use jj_lib::{
     repo_path::RepoPathBuf,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::working_copy_commit;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RelatedPath {
@@ -44,12 +47,41 @@ pub struct Saved {
     pub checkout: Option<String>,
     pub operation: String,
 }
-pub async fn save<B: garnet_core::JjBackend>(
-    loader: &RepoLoader,
-    workspace: garnet_core::WorkspaceId,
-    edit: FileEdit,
-    writer: Option<&B>,
-) -> Result<Saved> {
+impl FileEdit {
+    /// Apply to the workspace `loader` reads, publishing one operation. New
+    /// file content is stored through jj's object store.
+    pub async fn apply(self, loader: &RepoLoader) -> Result<Saved> {
+        save(loader, self, None).await
+    }
+
+    /// [`Self::apply`], storing new file content through `backend`, which
+    /// may reuse the storage of the version it replaces.
+    pub async fn apply_through<B: garnet_core::JjBackend>(
+        self,
+        loader: &RepoLoader,
+        backend: &B,
+    ) -> Result<Saved> {
+        let write = |path: RepoPathBuf, like: Option<FileId>, content: Vec<u8>| {
+            let stored: LocalBoxFuture<'_, Result<FileId>> = Box::pin(async move {
+                use futures::AsyncWriteExt as _;
+                use garnet_core::{FileWriter as _, JjId};
+                let like = like.map(JjId::from_jj);
+                let size = Some(content.len() as u64);
+                let mut file = backend.write_file(&path, like.as_ref(), size).await?;
+                file.write_all(&content).await?;
+                Ok(file.finish().await?.into_jj())
+            });
+            stored
+        };
+        save(loader, self, Some(&write)).await
+    }
+}
+
+/// Stores a file's new content at a path, given the version it replaces.
+type Write<'a> =
+    dyn Fn(RepoPathBuf, Option<FileId>, Vec<u8>) -> LocalBoxFuture<'a, Result<FileId>> + 'a;
+
+async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -> Result<Saved> {
     if edit.content.len() > 256 * 1024
         || (edit.delete && edit.create)
         || (edit.rename.is_some() && (edit.create || edit.delete))
@@ -57,12 +89,8 @@ pub async fn save<B: garnet_core::JjBackend>(
         return Err("invalid file edit".into());
     }
     let name = WorkspaceName::DEFAULT;
-    let _guard = loader.op_heads_store().lock().await?;
-    let heads = loader.op_heads_store().get_op_heads().await?;
-    let [head] = heads.as_slice() else {
-        return Err("resolve divergent workspace heads before editing".into());
-    };
-    let repo = loader.load_at(&loader.load_operation(head).await?).await?;
+    // A workspace left with several heads is merged first, as jj does on any load.
+    let repo = loader.load_at_head(Some(name)).await?;
     let store = repo.store();
     let creating = edit.create;
     let path = RepoPathBuf::from_internal_string(&edit.path)?;
@@ -72,7 +100,7 @@ pub async fn save<B: garnet_core::JjBackend>(
     let working = matches!(edit.reference.as_str(), "" | "@");
     let bookmark = edit.reference.strip_prefix("local:");
     let current_id = if working {
-        workspace.default_commit(repo.view().store_view())?
+        working_copy_commit(repo.view().store_view())?
     } else if let Some(name) = bookmark {
         let id = repo
             .view()
@@ -152,18 +180,13 @@ pub async fn save<B: garnet_core::JjBackend>(
         old.as_resolved().unwrap().clone()
     } else {
         Some(TreeValue::File {
-            id: if let Some(writer) = writer {
-                use futures::AsyncWriteExt as _;
-                use garnet_core::{FileWriter as _, JjId};
+            id: if let Some(write) = writer {
                 let like = match old.as_resolved() {
-                    Some(Some(TreeValue::File { id, .. })) => Some(JjId::from_jj(id.clone())),
+                    Some(Some(TreeValue::File { id, .. })) => Some(id.clone()),
                     _ => None,
                 };
-                let size = edit.content.len() as u64;
-                let target = destination.as_ref().unwrap_or(&path);
-                let mut file = writer.write_file(target, like.as_ref(), Some(size)).await?;
-                file.write_all(edit.content.as_bytes()).await?;
-                file.finish().await?.into_jj()
+                let target = destination.as_ref().unwrap_or(&path).clone();
+                write(target, like, edit.content.clone().into_bytes()).await?
             } else {
                 store
                     .write_file(
@@ -251,7 +274,7 @@ pub async fn save<B: garnet_core::JjBackend>(
         .get_wc_commit_id(name)
         .filter(|id| Some(*id) != repo.view().get_wc_commit_id(name))
         .map(|id| id.hex());
-    // Publish under the lock already held since reading the head; publish() would acquire it again.
+    // Replace exactly the head this edit was built on.
     let repo = tx.write(message).await?.leave_unpublished();
     loader
         .op_heads_store()

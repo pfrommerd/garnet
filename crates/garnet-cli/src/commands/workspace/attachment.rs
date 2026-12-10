@@ -1,6 +1,6 @@
 use std::io::Write as _;
 
-use garnet_core::WorkspaceInfo;
+use garnet_store::WorkspaceInfo;
 
 use crate::cli_util::CommandHelper;
 use crate::command_error::{CommandError, user_error};
@@ -53,12 +53,12 @@ pub(crate) struct ListArgs {
 async fn resolve(
     selector: &str,
     entries: impl Future<Output = garnet_core::Result<Vec<WorkspaceInfo>>>,
-) -> Result<garnet_core::WorkspaceId, CommandError> {
+) -> Result<garnet_store::WorkspaceId, CommandError> {
     if let Ok(id) = selector.parse() {
         return Ok(id);
     }
     let entries = entries.await.map_err(user_error)?;
-    garnet_core::WorkspaceInfo::resolve(&entries, selector)
+    garnet_store::WorkspaceInfo::resolve(&entries, selector)
         .map_err(user_error)?
         .ok_or_else(|| user_error(format!("No workspace matching '{selector}'")))
 }
@@ -70,7 +70,7 @@ pub(crate) async fn list(
 ) -> Result<(), CommandError> {
     let session = command.workspace_loader()?;
     let entries = session
-        .list(garnet_core::WorkspaceFilter::All)
+        .list(garnet_store::WorkspaceFilter::All)
         .await
         .map_err(user_error)?;
     let ids: Vec<_> = entries.iter().map(|e| e.id.to_string()).collect();
@@ -149,7 +149,7 @@ pub(crate) async fn abandon(
     let session = command.workspace_loader()?;
     let target = match &args.target {
         Some(selector) => {
-            resolve(selector, session.list(garnet_core::WorkspaceFilter::All)).await?
+            resolve(selector, session.list(garnet_store::WorkspaceFilter::All)).await?
         }
         None => session
             .selected()
@@ -172,7 +172,7 @@ pub(crate) async fn switch(
         .ok_or_else(|| user_error("workspace switch requires a mount"))?;
     let id = match &args.target_store {
         Some(url) => resolve(&args.id, mount.list_in_store(url.clone())).await?,
-        None => resolve(&args.id, session.list(garnet_core::WorkspaceFilter::All)).await?,
+        None => resolve(&args.id, session.list(garnet_store::WorkspaceFilter::All)).await?,
     };
     let selected = mount
         .switch(id, args.target_store, args.revision)
@@ -199,16 +199,13 @@ pub(crate) async fn fork(
     let session = command.workspace_loader()?;
     let from = match &args.from {
         Some(selector) => {
-            resolve(selector, session.list(garnet_core::WorkspaceFilter::All)).await?
+            resolve(selector, session.list(garnet_store::WorkspaceFilter::All)).await?
         }
         None => session
             .selected()
             .ok_or_else(|| user_error("No workspace selected; specify the source with --from"))?,
     };
-    let fork = session
-        .fork(command.settings(), name, from)
-        .await
-        .map_err(user_error)?;
+    let fork = session.fork(name, from).await.map_err(user_error)?;
     writeln!(
         ui.status(),
         "Created fork {}; switch to it with `gn workspace switch {}`",

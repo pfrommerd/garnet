@@ -8,12 +8,16 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
 
+use crate::Result;
 use crate::heads::HeadLog;
-use crate::{Result, WorkspaceId};
 
 #[derive(Debug, thiserror::Error)]
 #[error("Workspace '{0}' already exists")]
 pub struct WorkspaceAlreadyExists(pub String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("No workspace with ID {0}")]
+pub struct WorkspaceNotFound<Id: Debug + Display>(pub Id);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CreateMode {
@@ -32,7 +36,7 @@ impl<T> WorkspaceKey for T where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorkspaceInfo<Id = WorkspaceId> {
+pub struct WorkspaceInfo<Id> {
     pub id: Id,
     pub name: String,
     pub reachable: bool,
@@ -66,7 +70,7 @@ impl<Id: WorkspaceKey> WorkspaceInfo<Id> {
 /// Selects catalog entries. Managers may answer `Id` and `Name` without
 /// listing the whole catalog.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum WorkspaceFilter<Id = WorkspaceId> {
+pub enum WorkspaceFilter<Id> {
     All,
     Id(Id),
     Name(String),
@@ -135,7 +139,7 @@ fn fuzzy_score(pattern: &str, name: &str) -> Option<i32> {
 }
 
 /// Entries arrive in no particular order; see [`WorkspaceFilter::apply`].
-pub type WorkspaceStream<'a, Id = WorkspaceId> = BoxStream<'a, Result<WorkspaceInfo<Id>>>;
+pub type WorkspaceStream<'a, Id> = BoxStream<'a, Result<WorkspaceInfo<Id>>>;
 
 /// The catalog of workspaces and their head logs.
 pub trait WorkspaceManager: Send + Sync + 'static {
@@ -146,6 +150,17 @@ pub trait WorkspaceManager: Send + Sync + 'static {
         &self,
         filter: WorkspaceFilter<Self::WorkspaceId>,
     ) -> WorkspaceStream<'_, Self::WorkspaceId>;
+    /// The catalog entry of `id`, if it has one.
+    fn workspace(
+        &self,
+        id: Self::WorkspaceId,
+    ) -> impl Future<Output = Result<Option<WorkspaceInfo<Self::WorkspaceId>>>> + Send {
+        async move {
+            self.list_workspaces(WorkspaceFilter::Id(id))
+                .try_next()
+                .await
+        }
+    }
     fn open_workspace(
         &self,
         id: Self::WorkspaceId,
@@ -171,41 +186,6 @@ pub trait WorkspaceManager: Send + Sync + 'static {
         }
     }
 }
-
-/// Conveniences over any manager.
-pub trait WorkspaceManagerExt: WorkspaceManager {
-    /// Collect a listing in presentation order.
-    fn workspaces(
-        &self,
-        filter: WorkspaceFilter<Self::WorkspaceId>,
-    ) -> impl Future<Output = Result<Vec<WorkspaceInfo<Self::WorkspaceId>>>> + Send {
-        async move {
-            let entries = self.list_workspaces(filter.clone()).try_collect().await?;
-            Ok(filter.apply(entries))
-        }
-    }
-    fn workspace_info(
-        &self,
-        id: Self::WorkspaceId,
-    ) -> impl Future<Output = Result<Option<WorkspaceInfo<Self::WorkspaceId>>>> + Send {
-        async move {
-            self.list_workspaces(WorkspaceFilter::Id(id))
-                .try_next()
-                .await
-        }
-    }
-    fn require_workspace(
-        &self,
-        id: Self::WorkspaceId,
-    ) -> impl Future<Output = Result<WorkspaceInfo<Self::WorkspaceId>>> + Send {
-        async move {
-            self.workspace_info(id)
-                .await?
-                .ok_or_else(|| format!("No workspace with ID {id}").into())
-        }
-    }
-}
-impl<T: WorkspaceManager + ?Sized> WorkspaceManagerExt for T {}
 
 impl<T: WorkspaceManager> WorkspaceManager for Arc<T> {
     type WorkspaceId = T::WorkspaceId;
@@ -294,7 +274,7 @@ where
     }
 
     async fn open_workspace(&self, id: Self::WorkspaceId) -> Result<Arc<Self::Heads>> {
-        if self.secondary.workspace_info(id).await?.is_some() {
+        if self.secondary.workspace(id).await?.is_some() {
             self.secondary.open_workspace(id).await
         } else {
             self.primary.open_workspace(id).await
@@ -302,7 +282,7 @@ where
     }
 
     async fn abandon_workspace(&self, id: Self::WorkspaceId) -> Result<()> {
-        if self.secondary.workspace_info(id).await?.is_some() {
+        if self.secondary.workspace(id).await?.is_some() {
             self.secondary.abandon_workspace(id).await
         } else {
             self.primary.abandon_workspace(id).await
@@ -337,9 +317,9 @@ where
 mod tests {
     use super::*;
 
-    fn entry(name: &str, id: u8) -> WorkspaceInfo {
+    fn entry(name: &str, id: u8) -> WorkspaceInfo<u32> {
         WorkspaceInfo {
-            id: [id; 16].into(),
+            id: 1_000_000 + u32::from(id),
             name: name.into(),
             reachable: true,
         }

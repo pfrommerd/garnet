@@ -22,7 +22,7 @@ pub struct SearchQuery<C> {
     /// Report file hits.
     pub search_files: bool,
     /// Report commits whose description matches.
-    pub search_text: bool,
+    pub search_commits: bool,
     /// Which files are searched within the selected revisions.
     pub files: FileFilter,
     /// Give file snippets a line of context on either side.
@@ -51,7 +51,7 @@ impl<C> Default for SearchQuery<C> {
             text: String::new(),
             regex: false,
             search_files: true,
-            search_text: true,
+            search_commits: true,
             files: FileFilter::default(),
             context: false,
             offset: 0,
@@ -70,7 +70,7 @@ impl<C> SearchQuery<C> {
             text: self.text,
             regex: self.regex,
             search_files: self.search_files,
-            search_text: self.search_text,
+            search_commits: self.search_commits,
             files: self.files,
             context: self.context,
             offset: self.offset,
@@ -184,4 +184,16 @@ pub trait DataIndexStore<W, O: Id, C: Id, G: Id>: Send + Sync {
         operation: Option<O>,
         query: SearchQuery<C>,
     ) -> Results<'_, C, G, O>;
+}
+
+/// The data index of a repository assembled without one. Every search fails.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoDataIndex;
+
+impl<W, O: Id, C: Id, G: Id> DataIndexStore<W, O, C, G> for NoDataIndex {
+    fn search(&self, _: W, _: Option<O>, _: SearchQuery<C>) -> Results<'_, C, G, O> {
+        Box::pin(futures::stream::once(std::future::ready(Err(
+            "Search is not available for this repository".into(),
+        ))))
+    }
 }

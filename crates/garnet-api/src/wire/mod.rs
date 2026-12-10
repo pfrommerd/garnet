@@ -370,6 +370,45 @@ impl TryFrom<WireTree> for backend::Tree {
     }
 }
 
+/// The start of an id: packed bytes, a half byte in the high nibble of the
+/// last, and how many hex digits of them count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePrefix {
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+    pub digits: u32,
+}
+
+impl WirePrefix {
+    pub fn of(prefix: &impl garnet_core::Prefix) -> Self {
+        Self {
+            bytes: prefix.bytes().to_vec(),
+            digits: prefix.digits() as u32,
+        }
+    }
+
+    pub fn from_jj(prefix: &jj_lib::object_id::HexPrefix) -> Self {
+        Self {
+            bytes: prefix.min_prefix_bytes().to_vec(),
+            digits: prefix.hex().len() as u32,
+        }
+    }
+
+    /// The prefix in a store's own type, which checks it.
+    pub fn to<P: garnet_core::Prefix>(&self) -> ApiResult<P> {
+        P::from_bytes(&self.bytes, self.digits as usize).map_err(ApiError::malformed)
+    }
+
+    pub fn to_jj(&self) -> ApiResult<jj_lib::object_id::HexPrefix> {
+        let digits = self.digits as usize;
+        let hex = jj_lib::object_id::HexPrefix::from_bytes(&self.bytes).hex();
+        (self.bytes.len() == digits.div_ceil(2))
+            .then(|| jj_lib::object_id::HexPrefix::try_from_hex(&hex[..digits]))
+            .flatten()
+            .ok_or_else(|| ApiError::Malformed("invalid id prefix".into()))
+    }
+}
+
 /// Result of resolving an operation id prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefixMatch {
@@ -434,7 +473,7 @@ impl TreeState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingCopyState {
     /// Absent while the checkout serves no workspace.
-    pub workspace: Option<garnet_core::WorkspaceId>,
+    pub workspace: Option<garnet_store::WorkspaceId>,
     pub workspace_name: String,
     pub operation_id: Id,
     pub tree: TreeState,
@@ -461,7 +500,7 @@ pub enum Handle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IndexQuery {
     ShortestCommitPrefix(Id),
-    ResolveCommitPrefix(String),
+    ResolveCommitPrefix(WirePrefix),
     Has(Id),
     IsAncestor(Id, Id),
     CommonAncestors(Vec<Id>, Vec<Id>),
@@ -485,7 +524,7 @@ pub enum IndexQuery {
     /// Change ids are resolved among the ancestors of `heads`.
     ResolveChangePrefix {
         heads: Vec<Id>,
-        prefix: String,
+        prefix: WirePrefix,
     },
     ShortestChangePrefix {
         heads: Vec<Id>,

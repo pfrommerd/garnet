@@ -4,8 +4,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::{WorkspaceId, WorkspaceInfo};
 use futures::{StreamExt as _, TryStreamExt as _};
-use garnet_core::{Result, WorkspaceId, WorkspaceInfo};
+use garnet_core::Result;
 use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
 use sha2::Digest as _;
 

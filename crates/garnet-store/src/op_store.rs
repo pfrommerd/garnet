@@ -12,7 +12,6 @@ use crate::op_archive::{OPERATION_ID_LENGTH, StoredOperation, StoredView, VIEW_I
 use crate::remote::Remote;
 use bytes::Bytes;
 use jj_lib::content_hash::blake2b_hash;
-use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::ObjectId;
 use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::OpStoreError;
@@ -165,8 +164,9 @@ impl garnet_core::OperationStore for S3OpStore {
 
     async fn resolve_operation_id_prefix(
         &self,
-        prefix: &HexPrefix,
+        prefix: &ids::IdPrefix<ids::OperationId>,
     ) -> OpStoreResult<PrefixResolution<ids::OperationId>> {
+        let prefix = &garnet_core::prefix_to_jj(prefix);
         let other = |err: crate::remote::RemoteError| OpStoreError::Other(err.into());
         let matches_root = prefix.matches(&self.root_operation_id.0);
         let hex_prefix = prefix.hex();

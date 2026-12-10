@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
-use garnet_core::WorkspaceId;
+use garnet_store::WorkspaceId;
 use jj_lib::config::ConfigGetResultExt as _;
 use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
 use jj_lib::operation::Operation;
@@ -199,7 +199,6 @@ pub async fn push(
         .map_err(user_error)?;
     let mut workspace = command.workspace_helper(ui).await?;
     let mut local = workspace.start_transaction();
-    let _guard = loader.op_heads_store().lock().await.map_err(user_error)?;
     let base = head_operation(&loader).await?;
     let dest = loader.load_at(&base).await?;
     let mut tx = dest.start_transaction();
@@ -272,7 +271,6 @@ pub async fn push(
             .await
             .map_err(user_error)?;
     }
-    drop(_guard);
     if local.repo().has_changes() {
         local.finish(ui, "push workspace bookmarks").await?;
     } else {

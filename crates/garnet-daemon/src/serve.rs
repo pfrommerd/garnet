@@ -6,12 +6,13 @@ use std::sync::Arc;
 use garnet_api::server::{Gate, Identity, IndexAdmin, Mount, Options};
 use garnet_api::wire::{ApiError, ApiResult};
 use garnet_core::{
-    CheckoutStats, CheckoutTree, CreateMode, LockedWorkingCopy, StateOf, WorkingCopy,
-    WorkingCopyState, WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager,
-    WorkspaceStream,
+    CheckoutStats, CheckoutTree, CreateMode, HeadLog, LockedWorkingCopy, StateOf, WorkingCopy,
+    WorkingCopyState, WorkspaceManager,
 };
 use garnet_store::ids;
 use garnet_store::index::{IndexAction, IndexStats};
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceStream};
+use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_store::OperationId;
 
 use crate::attachment::{MountState, RoutedRepository, Shared, Workspaces};
@@ -24,7 +25,7 @@ pub(crate) type ServedRepository = garnet_core::CompositeRepository<
     MountCatalog,
     garnet_store::S3Aliases,
     garnet_store::index::LocalGraphIndexStore,
-    garnet_store::data_index::LocalDataIndexStore<crate::attachment::Catalog>,
+    crate::attachment::Search,
 >;
 
 /// The catalog of the store a connection was opened on. Abandoning the
@@ -57,15 +58,64 @@ impl MountCatalog {
     }
 }
 
+/// A workspace's head log as the mount serves it. Reading the heads of the
+/// workspace the mount shows first commits what was written to its files, so
+/// that whoever reads them builds on everything that is there.
+pub(crate) struct MountHeads {
+    log: Arc<garnet_store::S3OpHeadsStore>,
+    workspace: WorkspaceId,
+    catalog: MountCatalog,
+}
+
+impl std::fmt::Debug for MountHeads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountHeads")
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeadLog for MountHeads {
+    const NAME: &'static str = <garnet_store::S3OpHeadsStore as HeadLog>::NAME;
+    type OperationId = ids::OperationId;
+
+    async fn heads(&self) -> Result<Vec<ids::OperationId>, OpHeadsStoreError> {
+        let mounted = (self.catalog.attachment().ok())
+            .is_some_and(|attachment| attachment.workspace_id() == Some(self.workspace));
+        if mounted {
+            // The heads are still worth reading if the files cannot be
+            // committed right now; the daemon's own snapshots will retry.
+            if let Err(err) = self.catalog.mount.snapshot_if_free().await {
+                tracing::warn!(%err, "could not snapshot the mount before reading its heads");
+            }
+        }
+        self.log.heads().await
+    }
+    async fn update_heads(
+        &self,
+        old: &[ids::OperationId],
+        new: &ids::OperationId,
+    ) -> Result<(), OpHeadsStoreError> {
+        self.log.update_heads(old, new).await
+    }
+    async fn subscribe(&self) -> garnet_core::Result<Option<garnet_core::HeadSubscription>> {
+        self.log.subscribe().await
+    }
+}
+
 impl WorkspaceManager for MountCatalog {
     type WorkspaceId = WorkspaceId;
-    type Heads = garnet_store::S3OpHeadsStore;
+    type Heads = MountHeads;
 
     fn list_workspaces(&self, filter: WorkspaceFilter) -> WorkspaceStream<'_> {
         self.repository().list_workspaces(filter)
     }
     async fn open_workspace(&self, id: WorkspaceId) -> garnet_core::Result<Arc<Self::Heads>> {
-        self.repository().open_workspace(id).await
+        Ok(Arc::new(MountHeads {
+            log: self.repository().open_workspace(id).await?,
+            workspace: id,
+            catalog: self.clone(),
+        }))
     }
     async fn abandon_workspace(&self, id: WorkspaceId) -> garnet_core::Result<()> {
         let attachment = self.attachment()?;
@@ -79,12 +129,14 @@ impl WorkspaceManager for MountCatalog {
     ) -> garnet_core::Result<WorkspaceInfo> {
         self.repository().create_workspace(name, bases, mode).await
     }
+    /// A fork of the mounted workspace includes what was written to its files.
     async fn fork_workspace(
         &self,
         name: &str,
         source: WorkspaceId,
     ) -> garnet_core::Result<WorkspaceInfo> {
-        self.repository().fork_workspace(name, source).await
+        let heads = self.open_workspace(source).await?.heads().await?;
+        self.create_workspace(name, &heads, CreateMode::New).await
     }
 }
 
@@ -102,8 +154,8 @@ impl IndexAdmin for Admin {
             tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async {
                     let op = shared.loader.load_operation(&operation).await?;
-                    let repository = &shared.workspaces.repository;
-                    repository.index_admin(&op, &shared.store, action).await
+                    let index = &shared.workspaces.repo.graph_index;
+                    index.admin(&op, &shared.store, action).await
                 })
             })
             .await?
@@ -192,7 +244,7 @@ impl Attached {
 /// Dropped when the connection closes.
 impl Drop for MountCheckout {
     fn drop(&mut self) {
-        self.0.shared.working_copy.disconnected(self.0.session);
+        self.0.shared.working_copy.unlock(self.0.session);
     }
 }
 

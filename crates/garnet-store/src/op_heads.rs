@@ -12,7 +12,6 @@ use std::sync::Arc;
 use garnet_core::HeadSubscription;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStoreError;
-use jj_lib::op_heads_store::OpHeadsStoreLock;
 use jj_lib::op_store::OperationId;
 
 use crate::ids;
@@ -32,14 +31,9 @@ pub struct S3OpHeadsStore {
     log: String,
 }
 
-struct NoLock;
-
-impl OpHeadsStoreLock for NoLock {}
-
 struct LocalLock {
     _file: std::fs::File,
 }
-impl OpHeadsStoreLock for LocalLock {}
 
 impl S3OpHeadsStore {
     pub const NAME: &str = "garnet_op_heads";
@@ -165,14 +159,6 @@ impl garnet_core::HeadLog for S3OpHeadsStore {
             return Ok(vec![S3OpStore::root_operation_id_value()]);
         }
         Ok(heads.into_iter().map(Into::into).collect())
-    }
-
-    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        // Distinct from the publication lock: jj may publish while holding this.
-        match self.local_lock("reconcile").await? {
-            Some(lock) => Ok(Box::new(lock)),
-            None => Ok(Box::new(NoLock)),
-        }
     }
 
     async fn subscribe(&self) -> garnet_core::Result<Option<HeadSubscription>> {

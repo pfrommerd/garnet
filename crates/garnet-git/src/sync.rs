@@ -144,7 +144,10 @@ fn migrate_tracking_refs(repo: &mut MutableRepo, key: &str) {
 }
 
 /// Imports Git branches as local bookmarks. The caller commits the transaction.
-pub async fn fetch<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+pub async fn fetch<
+    R: garnet_store::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = garnet_store::RecordId>,
+>(
     bridge: &GitBridge<R>,
     repo: &mut MutableRepo,
     url: &str,
@@ -275,7 +278,10 @@ fn resolve_push_targets(
 /// A bookmark is only moved if the remote still has it where the last fetch
 /// or push left it, the same rule as `jj git push`. The new remote bookmark
 /// positions are recorded in `repo`; the caller commits the transaction.
-pub fn push<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+pub fn push<
+    R: garnet_store::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = garnet_store::RecordId>,
+>(
     bridge: &GitBridge<R>,
     repo: &mut MutableRepo,
     url: &str,

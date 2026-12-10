@@ -8,13 +8,14 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
 use garnet_core::graph_index::{
-    Evolution, GraphIndex, GraphIndexStore, MutableGraphIndex, Origin, ReadonlyGraphIndex,
+    ChangeTargets, Evolution, GraphIndex, GraphIndexStore, MutableGraphIndex, Origin,
+    ReadonlyGraphIndex,
 };
 use garnet_store::ids;
 use jj_lib::backend::{BackendError, BackendResult, ChangeId, CommitId};
 use jj_lib::graph::{GraphEdge, GraphEdgeType, GraphNode};
 use jj_lib::index::{
-    ChangeIdIndex, Index, IndexError, IndexResult, ResolvedChangeState, ResolvedChangeTargets,
+    ChangeIdIndex, IndexError, IndexResult, ResolvedChangeState, ResolvedChangeTargets,
 };
 use jj_lib::index_store::{IndexStoreError, IndexStoreResult};
 use jj_lib::object_id::{HexPrefix, PrefixResolution};
@@ -27,7 +28,7 @@ use super::RepoConnection;
 use crate::wire::revset::WireExpression;
 use crate::wire::{
     ApiError, ApiResult, ChangeMatch, Handle, Id, IndexAnswer, IndexQuery, IndexRef, PrefixMatch,
-    RevsetAnswer, RevsetItems, RevsetQuestion, RevsetStream, WireEdge, path_from_wire,
+    RevsetAnswer, RevsetItems, RevsetQuestion, RevsetStream, WireEdge, WirePrefix, path_from_wire,
     path_to_wire,
 };
 
@@ -114,9 +115,9 @@ impl RemoteGraph {
         }
     }
 
-    async fn commits(&self, query: IndexQuery) -> IndexResult<Vec<CommitId>> {
+    async fn commits(&self, query: IndexQuery) -> IndexResult<Vec<ids::CommitId>> {
         match self.query(query).await {
-            Ok(IndexAnswer::Commits(ids)) => Ok(ids.iter().map(Id::commit).collect()),
+            Ok(IndexAnswer::Commits(ids)) => Ok(ids.iter().map(|id| id.commit().into()).collect()),
             Ok(_) => Err(index_error(unexpected())),
             Err(err) => Err(index_error(err)),
         }
@@ -130,24 +131,16 @@ impl RemoteGraph {
     }
 }
 
-#[async_trait]
-impl Index for RemoteGraph {
-    async fn shortest_unique_commit_id_prefix_len(&self, id: &CommitId) -> IndexResult<usize> {
-        self.length(IndexQuery::ShortestCommitPrefix(Id::of(id)))
-            .await
-    }
-
-    async fn resolve_commit_id_prefix(
+/// The graph queries, which any index answers.
+impl RemoteGraph {
+    async fn resolve_commit_prefix(
         &self,
-        prefix: &HexPrefix,
-    ) -> IndexResult<PrefixResolution<CommitId>> {
-        match self
-            .query(IndexQuery::ResolveCommitPrefix(prefix.hex()))
-            .await
-        {
+        prefix: WirePrefix,
+    ) -> IndexResult<PrefixResolution<ids::CommitId>> {
+        match self.query(IndexQuery::ResolveCommitPrefix(prefix)).await {
             Ok(IndexAnswer::Prefix(found)) => Ok(match found {
                 PrefixMatch::None => PrefixResolution::NoMatch,
-                PrefixMatch::Single(id) => PrefixResolution::SingleMatch(id.commit()),
+                PrefixMatch::Single(id) => PrefixResolution::SingleMatch(id.commit().into()),
                 PrefixMatch::Ambiguous => PrefixResolution::AmbiguousMatch,
             }),
             Ok(_) => Err(index_error(unexpected())),
@@ -155,62 +148,31 @@ impl Index for RemoteGraph {
         }
     }
 
-    async fn has_id(&self, id: &CommitId) -> IndexResult<bool> {
-        self.flag(IndexQuery::Has(Id::of(id))).await
-    }
-
-    async fn is_ancestor(&self, ancestor: &CommitId, descendant: &CommitId) -> IndexResult<bool> {
-        self.flag(IndexQuery::IsAncestor(Id::of(ancestor), Id::of(descendant)))
-            .await
-    }
-
-    async fn common_ancestors(
-        &self,
-        first: &[CommitId],
-        second: &[CommitId],
-    ) -> IndexResult<Vec<CommitId>> {
-        let wire = |ids: &[CommitId]| ids.iter().map(Id::of).collect();
-        self.commits(IndexQuery::CommonAncestors(wire(first), wire(second)))
-            .await
-    }
-
-    fn all_heads_for_gc(&self) -> IndexResult<Box<dyn Iterator<Item = CommitId> + '_>> {
+    fn all_heads_for_gc(&self) -> IndexResult<Vec<ids::CommitId>> {
         match self.query_blocking(IndexQuery::AllHeadsForGc) {
-            Ok(IndexAnswer::Commits(ids)) => Ok(Box::new(ids.into_iter().map(|id| id.commit()))),
+            Ok(IndexAnswer::Commits(ids)) => Ok(ids.iter().map(|id| id.commit().into()).collect()),
             Ok(_) => Err(index_error(unexpected())),
             Err(err) => Err(index_error(err)),
         }
     }
 
-    async fn heads(
-        &self,
-        candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
-    ) -> IndexResult<Vec<CommitId>> {
-        let candidates = candidates.map(Id::of).collect();
-        self.commits(IndexQuery::Heads(candidates)).await
-    }
-
-    async fn changed_paths_in_commit(
-        &self,
-        id: &CommitId,
-    ) -> IndexResult<Option<Box<dyn Iterator<Item = RepoPathBuf> + '_>>> {
+    async fn changed_paths(&self, id: &ids::CommitId) -> IndexResult<Option<Vec<RepoPathBuf>>> {
         let paths = match self.query(IndexQuery::ChangedPaths(Id::of(id))).await {
             Ok(IndexAnswer::Paths(paths)) => paths,
             Ok(_) => return Err(index_error(unexpected())),
             Err(err) => return Err(index_error(err)),
         };
         let Some(paths) = paths else { return Ok(None) };
-        let paths: Vec<_> = (paths.iter())
+        let paths = (paths.iter())
             .map(|path| path_from_wire(path))
             .collect::<ApiResult<_>>()
             .map_err(index_error)?;
-        Ok(Some(Box::new(paths.into_iter())))
+        Ok(Some(paths))
     }
 
     fn evaluate_revset(
         &self,
         expression: &ResolvedExpression,
-        _: &Arc<Store>,
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
         let expression = WireExpression::try_from(expression).map_err(revset_error)?;
         let index = self.index().map_err(revset_error)?;
@@ -239,31 +201,27 @@ impl ChangeIdIndex for RemoteChangeIds {
         &self,
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<ResolvedChangeTargets>> {
-        let query = IndexQuery::ResolveChangePrefix {
-            heads: self.heads.clone(),
-            prefix: prefix.hex(),
-        };
-        match self.graph.query(query).await {
-            Ok(IndexAnswer::Change(found)) => Ok(match found {
-                ChangeMatch::None => PrefixResolution::NoMatch,
-                ChangeMatch::Ambiguous => PrefixResolution::AmbiguousMatch,
-                ChangeMatch::Single(targets) => {
-                    let targets = (targets.iter())
-                        .map(|(id, visible)| {
-                            let state = if *visible {
-                                ResolvedChangeState::Visible
-                            } else {
-                                ResolvedChangeState::Hidden
-                            };
-                            (id.commit(), state)
-                        })
-                        .collect();
-                    PrefixResolution::SingleMatch(ResolvedChangeTargets { targets })
-                }
-            }),
-            Ok(_) => Err(index_error(unexpected())),
-            Err(err) => Err(index_error(err)),
-        }
+        let found = self
+            .graph
+            .change_targets(self.heads.clone(), WirePrefix::from_jj(prefix))
+            .await?;
+        Ok(match found {
+            PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+            PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+            PrefixResolution::SingleMatch(targets) => {
+                let targets = (targets.into_iter())
+                    .map(|(id, visible)| {
+                        let state = if visible {
+                            ResolvedChangeState::Visible
+                        } else {
+                            ResolvedChangeState::Hidden
+                        };
+                        (id.0, state)
+                    })
+                    .collect();
+                PrefixResolution::SingleMatch(ResolvedChangeTargets { targets })
+            }
+        })
     }
 
     async fn shortest_unique_prefix_len(&self, change: &ChangeId) -> IndexResult<usize> {
@@ -528,6 +486,33 @@ pub struct SocketMutableIndex {
     graph: RemoteGraph,
 }
 
+/// The queries of Garnet's contract that any index answers.
+impl RemoteGraph {
+    /// The commits of the change `prefix` names among the ancestors of `heads`.
+    async fn change_targets(
+        &self,
+        heads: Vec<Id>,
+        prefix: WirePrefix,
+    ) -> IndexResult<PrefixResolution<ChangeTargets<ids::CommitId>>> {
+        match self
+            .query(IndexQuery::ResolveChangePrefix { heads, prefix })
+            .await
+        {
+            Ok(IndexAnswer::Change(found)) => Ok(match found {
+                ChangeMatch::None => PrefixResolution::NoMatch,
+                ChangeMatch::Ambiguous => PrefixResolution::AmbiguousMatch,
+                ChangeMatch::Single(targets) => PrefixResolution::SingleMatch(
+                    (targets.iter())
+                        .map(|(id, visible)| (id.commit().into(), *visible))
+                        .collect(),
+                ),
+            }),
+            Ok(_) => Err(index_error(unexpected())),
+            Err(err) => Err(index_error(err)),
+        }
+    }
+}
+
 /// The queries of Garnet's contract, asked of a readonly index.
 impl RemoteGraph {
     async fn predecessors(
@@ -616,20 +601,60 @@ macro_rules! graph_index {
             type OperationId = ids::OperationId;
 
             async fn contains(&self, commit: &ids::CommitId) -> IndexResult<bool> {
-                self.$graph.has_id(&commit.0).await
+                self.$graph.flag(IndexQuery::Has(Id::of(commit))).await
             }
             async fn is_ancestor(
                 &self,
                 ancestor: &ids::CommitId,
                 commit: &ids::CommitId,
             ) -> IndexResult<bool> {
-                Index::is_ancestor(&self.$graph, &ancestor.0, &commit.0).await
+                (self.$graph)
+                    .flag(IndexQuery::IsAncestor(Id::of(ancestor), Id::of(commit)))
+                    .await
             }
             async fn predecessors(
                 &self,
                 commit: &ids::CommitId,
             ) -> IndexResult<Option<Evolution<ids::CommitId, ids::OperationId>>> {
                 self.$recorded.predecessors(commit).await
+            }
+            async fn resolve_commit_prefix(
+                &self,
+                prefix: &ids::IdPrefix<ids::CommitId>,
+            ) -> IndexResult<PrefixResolution<ids::CommitId>> {
+                (self.$graph)
+                    .resolve_commit_prefix(WirePrefix::of(prefix))
+                    .await
+            }
+            async fn shortest_commit_prefix_len(
+                &self,
+                commit: &ids::CommitId,
+            ) -> IndexResult<usize> {
+                (self.$graph)
+                    .length(IndexQuery::ShortestCommitPrefix(Id::of(commit)))
+                    .await
+            }
+            async fn resolve_change_prefix(
+                &self,
+                heads: &[ids::CommitId],
+                prefix: &ids::IdPrefix<ids::ChangeId, true>,
+            ) -> IndexResult<PrefixResolution<ChangeTargets<ids::CommitId>>> {
+                let heads = heads.iter().map(Id::of).collect();
+                (self.$graph)
+                    .change_targets(heads, WirePrefix::of(prefix))
+                    .await
+            }
+            async fn shortest_change_prefix_len(
+                &self,
+                heads: &[ids::CommitId],
+                change: &ids::ChangeId,
+            ) -> IndexResult<usize> {
+                (self.$graph)
+                    .length(IndexQuery::ShortestChangePrefix {
+                        heads: heads.iter().map(Id::of).collect(),
+                        change: Id::of(change),
+                    })
+                    .await
             }
             async fn last_change(
                 &self,
@@ -650,8 +675,35 @@ macro_rules! graph_index {
             + 'a {
                 self.$recorded.last_changes_in(at, dir, kind, after)
             }
-            fn graph(&self) -> &dyn Index {
-                &self.$graph
+            async fn common_ancestors(
+                &self,
+                first: &[ids::CommitId],
+                second: &[ids::CommitId],
+            ) -> IndexResult<Vec<ids::CommitId>> {
+                let wire = |ids: &[ids::CommitId]| ids.iter().map(Id::of).collect();
+                (self.$graph)
+                    .commits(IndexQuery::CommonAncestors(wire(first), wire(second)))
+                    .await
+            }
+            async fn heads(&self, candidates: &[ids::CommitId]) -> IndexResult<Vec<ids::CommitId>> {
+                let candidates = candidates.iter().map(Id::of).collect();
+                self.$graph.commits(IndexQuery::Heads(candidates)).await
+            }
+            fn all_heads_for_gc(&self) -> IndexResult<impl Iterator<Item = ids::CommitId> + '_> {
+                Ok(self.$graph.all_heads_for_gc()?.into_iter())
+            }
+            async fn changed_paths(
+                &self,
+                commit: &ids::CommitId,
+            ) -> IndexResult<Option<Vec<RepoPathBuf>>> {
+                self.$graph.changed_paths(commit).await
+            }
+            fn evaluate_revset(
+                &self,
+                expression: &ResolvedExpression,
+                _: &Arc<Store>,
+            ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
+                self.$graph.evaluate_revset(expression)
             }
         }
     };

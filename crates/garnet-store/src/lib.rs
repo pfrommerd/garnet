@@ -4,9 +4,6 @@
 pub mod aliases;
 pub mod backend;
 mod catalog;
-pub mod checkout_edit;
-pub mod data_index;
-pub mod file_edit;
 pub mod files;
 pub mod history;
 pub mod ids;
@@ -35,7 +32,16 @@ pub mod op_archive;
 
 pub use aliases::S3Aliases;
 pub use backend::S3Backend;
+pub use ids::{InvalidWorkspaceId, RecordId, WorkspaceId};
 pub use mmap_store::MappableObjectStore;
 pub use op_heads::S3OpHeadsStore;
 pub use op_store::S3OpStore;
 pub use remote::Remote;
+pub use repository::{StoreRepository, open};
+
+/// An entry of a store's workspace catalog.
+pub type WorkspaceInfo = garnet_core::WorkspaceInfo<WorkspaceId>;
+/// Selects entries of a store's workspace catalog.
+pub type WorkspaceFilter = garnet_core::WorkspaceFilter<WorkspaceId>;
+/// A listing of a store's workspace catalog.
+pub type WorkspaceStream<'a> = garnet_core::WorkspaceStream<'a, WorkspaceId>;

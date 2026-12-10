@@ -20,10 +20,10 @@ pub use backend::{Backend, FileReader, FileWriter, MappedFile};
 pub use heads::{
     HeadEvent, HeadLog, HeadSubscription, HeadsHandle, RootHeads, WatchableOpHeadsStore,
 };
-pub use ids::{Id, IdPrefix, InvalidWorkspaceId, Prefix, RecordId, WorkspaceId};
+pub use ids::{Id, Prefix};
 pub use jj::{
-    Jj, JjBackend, JjCheckout, JjId, JjOperationStore, JjWorkingCopy, RepositoryExt,
-    loader as jj_loader,
+    Jj, JjBackend, JjCheckout, JjGraphIndexStore, JjId, JjOperationStore, JjReadonlyIndex,
+    JjWorkingCopy, RepositoryExt, evolution, loader as jj_loader, prefix_from_jj, prefix_to_jj,
 };
 pub use objects::{Commit, Operation, Tree, TreeValue};
 pub use operations::OperationStore;
@@ -34,7 +34,7 @@ pub use working_copy::{
 };
 pub use workspaces::{
     CreateMode, RoutedWorkspaces, WorkspaceAlreadyExists, WorkspaceFilter, WorkspaceInfo,
-    WorkspaceKey, WorkspaceManager, WorkspaceManagerExt, WorkspaceStream,
+    WorkspaceKey, WorkspaceManager, WorkspaceNotFound, WorkspaceStream,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

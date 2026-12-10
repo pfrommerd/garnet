@@ -12,6 +12,7 @@ rust-version = "1.97.1"
 garnet-search = { path = "crates/garnet-search" }
 garnet-store = { path = "crates/garnet-store" }
 garnet-core = { path = "crates/garnet-core" }
+garnet-helpers = { path = "crates/garnet-helpers" }
 garnet-acl = { path = "crates/garnet-acl" }
 garnet-git = { path = "crates/garnet-git" }
 garnet-fuse = { path = "crates/garnet-fuse" }
@@ -27,7 +28,6 @@ object_store = { version = "0.14", default-features = false, features = ["fs", "
 async-trait = "0.1.89"
 blake3 = "1"
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
 futures = "0.3.32"
 itertools = "0.15"
 kdl = { version = "6.7", default-features = false }
@@ -47,7 +47,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 url = "2"
-zstd = "0.13"
 
 [profile.dev]
 debug = "line-tables-only"

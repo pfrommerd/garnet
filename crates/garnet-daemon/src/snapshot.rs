@@ -9,8 +9,8 @@ use crate::attachment::Shared;
 
 /// The working-copy lock session of the daemon's own snapshots.
 pub(crate) const SESSION: u64 = u64::MAX - 2;
-/// The session of the snapshot taken before switching workspaces.
-pub(crate) const SWITCH_SESSION: u64 = u64::MAX - 3;
+/// The session of a snapshot taken because the workspace's heads were read.
+pub(crate) const READ_SESSION: u64 = u64::MAX - 3;
 
 /// Writes what changed in the mount to the store and returns the tree.
 pub(crate) async fn tree(

@@ -6,12 +6,12 @@ use super::{
 use crate::{STORE_NAME, checkout_socket_path, repository_socket_path};
 use async_trait::async_trait;
 use garnet_core::{
-    CompositeRepository, Jj, JjWorkingCopy, RepositoryExt as _, Result, RootHeads,
-    WorkingCopy as _, WorkspaceFilter, WorkspaceId, WorkspaceInfo,
+    CompositeRepository, Jj, JjWorkingCopy, RepositoryExt as _, Result, RootHeads, WorkingCopy as _,
 };
 use garnet_store::ids;
 use garnet_store::index::{IndexAction, IndexStats};
-use garnet_store::session::{BoundWorkspace, Heads, Session};
+use garnet_store::session::Session;
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use jj_lib::op_store::OperationId;
 use jj_lib::{
     backend::BackendLoadError,
@@ -66,13 +66,8 @@ pub struct Client {
     repo_path: PathBuf,
     repo: Arc<DaemonRepository>,
     conn: Arc<RepoConnection>,
-    checkout_conn: Arc<CheckoutConnection>,
-    /// jj's working copy, on `checkout_conn`: to the mount, this process is
-    /// one command for as long as it is connected.
+    /// The mount's files, as jj's working copy.
     checkout: Arc<SocketWorkingCopy>,
-    /// The working copy edits go through, each as a command of its own, so
-    /// that a process that stays connected does not hold the mount still.
-    edits: Arc<SocketWorkingCopy>,
     mounted: Arc<Mounted>,
     /// A workspace chosen over the mounted one.
     selected: Option<WorkspaceId>,
@@ -93,7 +88,6 @@ impl Client {
         };
         let conn = RepoConnection::connect(&repository).map_err(failed(&repository))?;
         let checkout_conn = CheckoutConnection::connect(&checkout).map_err(failed(&checkout))?;
-        let edits = Arc::new(SocketWorkingCopy::per_lock(&checkout));
         let checkout = Arc::new(SocketWorkingCopy::new(checkout_conn.clone()));
         let mounted = pollster::block_on(checkout.state()).map_err(|e| PathError {
             path: checkout_conn.socket_path().to_owned(),
@@ -132,9 +126,7 @@ impl Client {
                 Arc::new(data_index),
             )),
             conn,
-            checkout_conn,
             checkout,
-            edits,
             mounted: Arc::new(mounted),
             selected: None,
         })
@@ -161,7 +153,7 @@ impl Client {
         &self.conn
     }
     pub fn checkout_connection(&self) -> &Arc<CheckoutConnection> {
-        &self.checkout_conn
+        self.checkout.connection()
     }
     /// Workspaces of another store the mount can reach.
     pub async fn list_in_store(&self, store: String) -> Result<Vec<WorkspaceInfo>> {
@@ -212,7 +204,7 @@ impl WorkspaceLoader for Client {
         let id = self
             .mounted()
             .ok_or_else(|| err(Box::new(NoWorkspaceSelected)))?;
-        let loader = self.loader(settings, Heads::Workspace(id)).map_err(err)?;
+        let loader = self.loader(settings, id).map_err(err)?;
         let wc = pollster::block_on(JjWorkingCopy::load(
             self.checkout.clone(),
             loader.store().clone(),
@@ -228,27 +220,12 @@ impl WorkspaceLoader for Client {
 }
 impl Session for Client {
     type Repository = DaemonRepository;
-    type WorkingCopy = SocketWorkingCopy;
 
     fn repository(&self) -> &Arc<DaemonRepository> {
         &self.repo
     }
-    fn working_copy(&self) -> Option<&Arc<SocketWorkingCopy>> {
-        Some(&self.edits)
-    }
     fn current_workspace(&self) -> Option<WorkspaceId> {
         self.selected.or(self.mounted())
-    }
-    async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
-        let heads = Arc::new(Jj(Arc::new(DaemonOpHeadsStore::new(
-            self.conn.clone(),
-            scope.id(),
-        ))));
-        let search = Arc::new(SearchClient {
-            conn: self.conn.clone(),
-            workspace: scope.id(),
-        });
-        Ok(BoundWorkspace::new(scope, heads, search))
     }
     async fn index_admin(&self, op: OperationId, action: IndexAction) -> Result<IndexStats> {
         let op = crate::wire::Id::of(&op);
@@ -257,8 +234,8 @@ impl Session for Client {
             .call(move |c, x| async move { c.index_admin(x, op, action).await })
             .await?)
     }
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        let mounted = Some(heads.id()) == self.mounted();
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader> {
+        let mounted = Some(workspace) == self.mounted();
         let checkout = mounted.then_some((WorkspaceName::DEFAULT, self.root.as_path()));
         if mounted && self.detached() {
             // A detached mount shows an operation its workspace may have left
@@ -266,7 +243,7 @@ impl Session for Client {
             let pinned = Arc::new(RootHeads(self.mounted.operation.clone()));
             return self.repo.loader(settings, pinned, checkout);
         }
-        let heads = Arc::new(DaemonOpHeadsStore::new(self.conn.clone(), heads.id()));
+        let heads = Arc::new(DaemonOpHeadsStore::new(self.conn.clone(), workspace));
         self.repo.loader(settings, heads, checkout)
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
@@ -297,7 +274,6 @@ impl
         query: garnet_core::data_index::SearchQuery<ids::CommitId>,
     ) -> garnet_core::data_index::Results<'_, ids::CommitId, ids::ChangeId, ids::OperationId> {
         use futures::StreamExt as _;
-        use garnet_search::Search as _;
         // A detached mount is searched as it shows, not at its workspace's head.
         let pinned = (self.mounted.as_ref())
             .filter(|(mounted, _)| *mounted == workspace)
@@ -305,8 +281,8 @@ impl
         let operation = operation.or(pinned);
         Box::pin(async_stream::try_stream! {
             let search = SearchClient { conn: self.conn.clone(), workspace };
-            let (operation, query) = garnet_store::data_index::untyped(operation, query)?;
-            let mut entries = garnet_store::data_index::typed(search.search(operation, query));
+            let (operation, query) = garnet_search::untyped(operation, query)?;
+            let mut entries = garnet_search::typed(garnet_search::stream(&search, operation, query));
             while let Some(entry) = entries.next().await { yield entry?; }
         })
     }

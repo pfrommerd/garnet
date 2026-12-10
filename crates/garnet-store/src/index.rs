@@ -64,7 +64,7 @@ use std::sync::Arc;
 mod evolution;
 use evolution::{Head, Table};
 use garnet_core::graph_index::{
-    GraphIndex, GraphIndexStore, MutableGraphIndex, ReadonlyGraphIndex,
+    ChangeTargets, GraphIndex, GraphIndexStore, MutableGraphIndex, ReadonlyGraphIndex,
 };
 
 /// One step of a commit's history, in a Garnet store's ids.
@@ -73,8 +73,9 @@ use jj_lib::backend::CommitId;
 
 use crate::ids;
 use jj_lib::default_index::{DefaultIndexStore, DefaultMutableIndex, DefaultReadonlyIndex};
-use jj_lib::index::{ChangeIdIndex, IndexResult};
+use jj_lib::index::{ChangeIdIndex, IndexResult, ResolvedChangeState};
 use jj_lib::index_store::{IndexStoreError, IndexStoreResult};
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::operation::Operation;
 use jj_lib::store::Store;
 
@@ -200,12 +201,9 @@ impl LocalIndex {
         })
     }
 
-    /// The Garnet index a repository was loaded with, if it has one.
-    pub fn of(repo: &jj_lib::repo::ReadonlyRepo) -> Option<&Self> {
-        let index = repo
-            .readonly_index()
-            .downcast_ref::<garnet_core::Jj<Self>>()?;
-        Some(&index.0)
+    /// jj's default index, which answers the graph queries.
+    fn graph(&self) -> &dyn jj_lib::index::Index {
+        &self.graph
     }
 }
 
@@ -213,8 +211,82 @@ impl GraphIndex for LocalIndex {
     type CommitId = ids::CommitId;
     type ChangeId = ids::ChangeId;
     type OperationId = ids::OperationId;
-    fn graph(&self) -> &dyn jj_lib::index::Index {
-        &self.graph
+    async fn resolve_commit_prefix(
+        &self,
+        prefix: &ids::IdPrefix<ids::CommitId>,
+    ) -> IndexResult<PrefixResolution<ids::CommitId>> {
+        let prefix = garnet_core::prefix_to_jj(prefix);
+        Ok(
+            match self.graph().resolve_commit_id_prefix(&prefix).await? {
+                PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+                PrefixResolution::SingleMatch(id) => PrefixResolution::SingleMatch(id.into()),
+                PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+            },
+        )
+    }
+    async fn shortest_commit_prefix_len(&self, commit: &ids::CommitId) -> IndexResult<usize> {
+        (self.graph())
+            .shortest_unique_commit_id_prefix_len(commit)
+            .await
+    }
+    async fn resolve_change_prefix(
+        &self,
+        heads: &[ids::CommitId],
+        prefix: &ids::IdPrefix<ids::ChangeId, true>,
+    ) -> IndexResult<PrefixResolution<ChangeTargets<ids::CommitId>>> {
+        let prefix = garnet_core::prefix_to_jj(prefix);
+        let changes = ReadonlyGraphIndex::change_ids(self, &mut heads.iter().map(|id| &id.0))?;
+        Ok(match changes.resolve_prefix(&prefix).await? {
+            PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+            PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+            PrefixResolution::SingleMatch(found) => PrefixResolution::SingleMatch(
+                (found.targets.into_iter())
+                    .map(|(id, state)| (id.into(), state == ResolvedChangeState::Visible))
+                    .collect(),
+            ),
+        })
+    }
+    async fn shortest_change_prefix_len(
+        &self,
+        heads: &[ids::CommitId],
+        change: &ids::ChangeId,
+    ) -> IndexResult<usize> {
+        let changes = ReadonlyGraphIndex::change_ids(self, &mut heads.iter().map(|id| &id.0))?;
+        changes.shortest_unique_prefix_len(change).await
+    }
+    async fn common_ancestors(
+        &self,
+        first: &[ids::CommitId],
+        second: &[ids::CommitId],
+    ) -> IndexResult<Vec<ids::CommitId>> {
+        let jj = |ids: &[ids::CommitId]| ids.iter().map(|id| id.0.clone()).collect::<Vec<_>>();
+        let ancestors = (self.graph())
+            .common_ancestors(&jj(first), &jj(second))
+            .await?;
+        Ok(ancestors.into_iter().map(Into::into).collect())
+    }
+    async fn heads(&self, candidates: &[ids::CommitId]) -> IndexResult<Vec<ids::CommitId>> {
+        let heads = (self.graph())
+            .heads(&mut candidates.iter().map(|id| &id.0))
+            .await?;
+        Ok(heads.into_iter().map(Into::into).collect())
+    }
+    fn all_heads_for_gc(&self) -> IndexResult<impl Iterator<Item = ids::CommitId> + '_> {
+        Ok(self.graph().all_heads_for_gc()?.map(Into::into))
+    }
+    async fn changed_paths(
+        &self,
+        commit: &ids::CommitId,
+    ) -> IndexResult<Option<Vec<jj_lib::repo_path::RepoPathBuf>>> {
+        let paths = self.graph().changed_paths_in_commit(commit).await?;
+        Ok(paths.map(Iterator::collect))
+    }
+    fn evaluate_revset(
+        &self,
+        expression: &jj_lib::revset::ResolvedExpression,
+        store: &Arc<Store>,
+    ) -> Result<Box<dyn jj_lib::revset::Revset>, jj_lib::revset::RevsetEvaluationError> {
+        self.graph().evaluate_revset(expression, store)
     }
     async fn contains(&self, commit: &ids::CommitId) -> IndexResult<bool> {
         self.graph().has_id(commit).await
@@ -288,12 +360,92 @@ pub struct LocalMutableIndex {
     origins: Arc<dyn ChangeOrigins>,
 }
 
+impl LocalMutableIndex {
+    fn graph(&self) -> &dyn jj_lib::index::Index {
+        &*self.graph
+    }
+}
+
 impl GraphIndex for LocalMutableIndex {
     type CommitId = ids::CommitId;
     type ChangeId = ids::ChangeId;
     type OperationId = ids::OperationId;
-    fn graph(&self) -> &dyn jj_lib::index::Index {
-        &*self.graph
+    async fn resolve_commit_prefix(
+        &self,
+        prefix: &ids::IdPrefix<ids::CommitId>,
+    ) -> IndexResult<PrefixResolution<ids::CommitId>> {
+        let prefix = garnet_core::prefix_to_jj(prefix);
+        Ok(
+            match self.graph().resolve_commit_id_prefix(&prefix).await? {
+                PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+                PrefixResolution::SingleMatch(id) => PrefixResolution::SingleMatch(id.into()),
+                PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+            },
+        )
+    }
+    async fn shortest_commit_prefix_len(&self, commit: &ids::CommitId) -> IndexResult<usize> {
+        (self.graph())
+            .shortest_unique_commit_id_prefix_len(commit)
+            .await
+    }
+    async fn resolve_change_prefix(
+        &self,
+        heads: &[ids::CommitId],
+        prefix: &ids::IdPrefix<ids::ChangeId, true>,
+    ) -> IndexResult<PrefixResolution<ChangeTargets<ids::CommitId>>> {
+        let prefix = garnet_core::prefix_to_jj(prefix);
+        let changes = MutableGraphIndex::change_ids(self, &mut heads.iter().map(|id| &id.0))?;
+        Ok(match changes.resolve_prefix(&prefix).await? {
+            PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+            PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+            PrefixResolution::SingleMatch(found) => PrefixResolution::SingleMatch(
+                (found.targets.into_iter())
+                    .map(|(id, state)| (id.into(), state == ResolvedChangeState::Visible))
+                    .collect(),
+            ),
+        })
+    }
+    async fn shortest_change_prefix_len(
+        &self,
+        heads: &[ids::CommitId],
+        change: &ids::ChangeId,
+    ) -> IndexResult<usize> {
+        let changes = MutableGraphIndex::change_ids(self, &mut heads.iter().map(|id| &id.0))?;
+        changes.shortest_unique_prefix_len(change).await
+    }
+    async fn common_ancestors(
+        &self,
+        first: &[ids::CommitId],
+        second: &[ids::CommitId],
+    ) -> IndexResult<Vec<ids::CommitId>> {
+        let jj = |ids: &[ids::CommitId]| ids.iter().map(|id| id.0.clone()).collect::<Vec<_>>();
+        let ancestors = (self.graph())
+            .common_ancestors(&jj(first), &jj(second))
+            .await?;
+        Ok(ancestors.into_iter().map(Into::into).collect())
+    }
+    async fn heads(&self, candidates: &[ids::CommitId]) -> IndexResult<Vec<ids::CommitId>> {
+        let heads = (self.graph())
+            .heads(&mut candidates.iter().map(|id| &id.0))
+            .await?;
+        Ok(heads.into_iter().map(Into::into).collect())
+    }
+    fn all_heads_for_gc(&self) -> IndexResult<impl Iterator<Item = ids::CommitId> + '_> {
+        Ok(self.graph().all_heads_for_gc()?.map(Into::into))
+    }
+    async fn changed_paths(
+        &self,
+        commit: &ids::CommitId,
+    ) -> IndexResult<Option<Vec<jj_lib::repo_path::RepoPathBuf>>> {
+        let paths = self.graph().changed_paths_in_commit(commit).await?;
+        Ok(paths.map(Iterator::collect))
+    }
+    fn evaluate_revset(
+        &self,
+        expression: &jj_lib::revset::ResolvedExpression,
+        store: &Arc<Store>,
+    ) -> Result<Box<dyn jj_lib::revset::Revset>, jj_lib::revset::RevsetEvaluationError> {
+        self.graph().evaluate_revset(expression, store)
     }
     async fn contains(&self, commit: &ids::CommitId) -> IndexResult<bool> {
         self.graph().has_id(commit).await
@@ -353,64 +505,6 @@ impl MutableGraphIndex for LocalMutableIndex {
     }
 }
 
-/// How `starts` evolved, with commits and operations loaded. Entries arrive
-/// as they are read; stop consuming to stop reading.
-pub fn evolution<'a>(
-    repo: &'a jj_lib::repo::ReadonlyRepo,
-    starts: &[CommitId],
-) -> EvolutionEntries<'a> {
-    evolution_in::<LocalIndex>(repo, starts).unwrap_or_else(|| {
-        // A stock jj repository has no evolution table; its operation log
-        // records predecessors instead.
-        use futures::{StreamExt as _, TryStreamExt as _};
-        jj_lib::evolution::walk_predecessors(repo, starts)
-            .map_err(garnet_core::Error::from)
-            .boxed_local()
-    })
-}
-
-pub type EvolutionEntries<'a> = futures::stream::LocalBoxStream<
-    'a,
-    garnet_core::Result<jj_lib::evolution::CommitEvolutionEntry>,
->;
-
-/// [`evolution`] as index `I` records it, if that is the index `repo` was
-/// loaded with.
-pub fn evolution_in<'a, I>(
-    repo: &'a jj_lib::repo::ReadonlyRepo,
-    starts: &[CommitId],
-) -> Option<EvolutionEntries<'a>>
-where
-    I: ReadonlyGraphIndex<CommitId = ids::CommitId, OperationId = ids::OperationId>,
-{
-    use futures::StreamExt as _;
-    use jj_lib::repo::Repo as _;
-    let index = &(repo.readonly_index())
-        .downcast_ref::<garnet_core::Jj<I>>()?
-        .0;
-    let starts: Vec<ids::CommitId> = starts.iter().map(Into::into).collect();
-    let entries = index
-        .evolution(&starts)
-        .map(move |entry| async move {
-            let entry = entry?;
-            let commit = repo.store().get_commit_async(&entry.commit);
-            let operation = async {
-                match &entry.operation {
-                    Some(id) => repo.loader().load_operation(id).await.map(Some),
-                    None => Ok(None),
-                }
-            };
-            let (commit, operation) = futures::join!(commit, operation);
-            Ok(jj_lib::evolution::CommitEvolutionEntry {
-                commit: commit?,
-                operation: operation?,
-            })
-        })
-        .buffered(repo.store().concurrency().max(1))
-        .boxed_local();
-    Some(entries)
-}
-
 fn typed(
     entry: garnet_core::graph_index::Evolution<CommitId, jj_lib::op_store::OperationId>,
 ) -> Evolution {
@@ -426,6 +520,8 @@ fn typed(
 #[derive(Debug)]
 pub struct LocalGraphIndexStore<B = crate::S3Backend> {
     pub(crate) cache: GraphCache,
+    /// Rebuilds take turns.
+    admin: tokio::sync::Mutex<()>,
     _backend: std::marker::PhantomData<fn() -> B>,
 }
 
@@ -437,8 +533,22 @@ impl<B: garnet_core::JjBackend<CommitId = ids::CommitId>> LocalGraphIndexStore<B
         });
         Ok(Self {
             cache: GraphCache::open(dir, garnet_core::Jj(objects).into_read_store(), origins)?,
+            admin: Default::default(),
             _backend: std::marker::PhantomData,
         })
+    }
+}
+
+impl<B> LocalGraphIndexStore<B> {
+    /// Inspect or rebuild the index at `op`, one request at a time.
+    pub async fn admin(
+        &self,
+        op: &Operation,
+        store: &Arc<Store>,
+        action: IndexAction,
+    ) -> garnet_core::Result<IndexStats> {
+        let _turn = self.admin.lock().await;
+        self.cache.admin(op, store, action).await
     }
 }
 

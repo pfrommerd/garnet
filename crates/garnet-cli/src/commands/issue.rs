@@ -163,13 +163,11 @@ pub(crate) async fn run(
         {
             garnet_issues::ids(&commit).await.map_err(user_error)?
         } else {
-            let engine = catalog.search(ws.into()).await.map_err(user_error)?;
-            let revision = commit.id().hex();
             // The CLI executor doesn't provide Tokio's timer for index readiness.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(garnet_issues::matching_ids(&engine, &revision, &query))
+            rt.block_on(catalog.issue_ids(ws, commit.id(), &query))
                 .map_err(user_error)?
         };
         let tags = query.tags();

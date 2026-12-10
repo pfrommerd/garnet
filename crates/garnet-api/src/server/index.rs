@@ -10,11 +10,11 @@ use std::sync::Arc;
 use futures::stream::LocalBoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
 use garnet_core::JjId;
-use garnet_core::graph_index::{GraphIndex as _, MutableGraphIndex as _, ReadonlyGraphIndex};
+use garnet_core::graph_index::{GraphIndex, MutableGraphIndex as _, ReadonlyGraphIndex};
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::graph::{GraphEdgeType, GraphNode};
-use jj_lib::index::{ChangeIdIndex, Index, ResolvedChangeState};
-use jj_lib::object_id::{HexPrefix, PrefixResolution};
+use jj_lib::index::{ChangeIdIndex, ResolvedChangeState};
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::{OpStore, OperationId};
 use jj_lib::operation::Operation;
 use jj_lib::revset::{ResolvedExpression, Revset, RevsetContainingFn, RevsetEvaluationError};
@@ -122,17 +122,78 @@ fn revset_error(err: RevsetEvaluationError) -> ApiError {
     }
 }
 
-fn prefix(hex: &str) -> ApiResult<HexPrefix> {
-    HexPrefix::try_from_hex(hex)
-        .ok_or_else(|| ApiError::Malformed(format!("invalid hex prefix '{hex}'")))
-}
-
 fn commits(ids: &[Id]) -> Vec<CommitId> {
     ids.iter().map(Id::commit).collect()
 }
 
-fn ids(commits: impl IntoIterator<Item = CommitId>) -> Vec<Id> {
-    commits.into_iter().map(|id| Id::of(&id)).collect()
+/// A commit a client named, as the index names it.
+fn typed<C: JjId<CommitId>>(id: &Id) -> C {
+    C::from_jj(id.commit())
+}
+
+fn ids<C: JjId<CommitId>>(commits: impl IntoIterator<Item = C>) -> Vec<Id> {
+    (commits.into_iter()).map(|id| Id::of(id.as_jj())).collect()
+}
+
+/// The graph queries, which readonly and mutable indexes both answer.
+async fn graph_query<I: GraphIndex<CommitId: JjId<CommitId>>>(
+    index: &I,
+    query: IndexQuery,
+) -> ApiResult<IndexAnswer> {
+    use IndexAnswer as A;
+    use IndexQuery as Q;
+    let typed = typed::<I::CommitId>;
+    let all = |ids: &[Id]| ids.iter().map(typed).collect::<Vec<_>>();
+    let answer = match query {
+        Q::ShortestCommitPrefix(id) => A::Len(
+            index
+                .shortest_commit_prefix_len(&typed(&id))
+                .await
+                .map_err(index_error)?,
+        ),
+        Q::ResolveCommitPrefix(prefix) => A::Prefix(
+            match index
+                .resolve_commit_prefix(&prefix.to()?)
+                .await
+                .map_err(index_error)?
+            {
+                PrefixResolution::NoMatch => PrefixMatch::None,
+                PrefixResolution::SingleMatch(id) => PrefixMatch::Single(Id::of(id.as_jj())),
+                PrefixResolution::AmbiguousMatch => PrefixMatch::Ambiguous,
+            },
+        ),
+        Q::Has(id) => A::Bool(index.contains(&typed(&id)).await.map_err(index_error)?),
+        Q::IsAncestor(ancestor, descendant) => A::Bool(
+            index
+                .is_ancestor(&typed(&ancestor), &typed(&descendant))
+                .await
+                .map_err(index_error)?,
+        ),
+        Q::CommonAncestors(first, second) => A::Commits(ids(index
+            .common_ancestors(&all(&first), &all(&second))
+            .await
+            .map_err(index_error)?)),
+        Q::AllHeadsForGc => A::Commits(ids(index.all_heads_for_gc().map_err(index_error)?)),
+        Q::Heads(candidates) => A::Commits(ids(index
+            .heads(&all(&candidates))
+            .await
+            .map_err(index_error)?)),
+        Q::ChangedPaths(id) => {
+            let paths = index
+                .changed_paths(&typed(&id))
+                .await
+                .map_err(index_error)?;
+            A::Paths(paths.map(|paths| paths.iter().map(|path| path_to_wire(path)).collect()))
+        }
+        Q::Predecessors(_)
+        | Q::LastChange { .. }
+        | Q::LastChangesIn { .. }
+        | Q::ResolveChangePrefix { .. }
+        | Q::ShortestChangePrefix { .. } => {
+            return Err(ApiError::Malformed("not a query of the graph".into()));
+        }
+    };
+    Ok(answer)
 }
 
 impl<R: Served> State<R> {
@@ -257,14 +318,6 @@ impl<R: Served> State<R> {
         Ok(handle)
     }
 
-    fn graph(&self, index: IndexRef) -> ApiResult<&dyn Index> {
-        match index {
-            IndexRef::Readonly(index) => self.readonly.get(&index).map(|index| index.graph()),
-            IndexRef::Mutable(index) => self.mutable.get(&index).map(|index| index.graph()),
-        }
-        .ok_or_else(|| unknown("index"))
-    }
-
     /// Queries of Garnet's own contract are answered by readonly indexes.
     fn recorded(&self, index: IndexRef) -> ApiResult<&R::Readonly> {
         let IndexRef::Readonly(index) = index else {
@@ -305,56 +358,6 @@ impl<R: Served> State<R> {
         use IndexAnswer as A;
         use IndexQuery as Q;
         Ok(match query {
-            Q::ShortestCommitPrefix(id) => A::Len(
-                (self.graph(index)?)
-                    .shortest_unique_commit_id_prefix_len(&id.commit())
-                    .await
-                    .map_err(index_error)?,
-            ),
-            Q::ResolveCommitPrefix(hex) => {
-                let found = (self
-                    .graph(index)?
-                    .resolve_commit_id_prefix(&prefix(&hex)?)
-                    .await)
-                    .map_err(index_error)?;
-                A::Prefix(match found {
-                    PrefixResolution::NoMatch => PrefixMatch::None,
-                    PrefixResolution::SingleMatch(id) => PrefixMatch::Single(Id::of(&id)),
-                    PrefixResolution::AmbiguousMatch => PrefixMatch::Ambiguous,
-                })
-            }
-            Q::Has(id) => {
-                A::Bool((self.graph(index)?.has_id(&id.commit()).await).map_err(index_error)?)
-            }
-            Q::IsAncestor(ancestor, descendant) => A::Bool(
-                (self.graph(index)?)
-                    .is_ancestor(&ancestor.commit(), &descendant.commit())
-                    .await
-                    .map_err(index_error)?,
-            ),
-            Q::CommonAncestors(first, second) => A::Commits(ids((self.graph(index)?)
-                .common_ancestors(&commits(&first), &commits(&second))
-                .await
-                .map_err(index_error)?)),
-            Q::AllHeadsForGc => A::Commits(ids(
-                (self.graph(index)?.all_heads_for_gc()).map_err(index_error)?
-            )),
-            Q::Heads(candidates) => {
-                let candidates = commits(&candidates);
-                A::Commits(ids((self
-                    .graph(index)?
-                    .heads(&mut candidates.iter())
-                    .await)
-                    .map_err(index_error)?))
-            }
-            Q::ChangedPaths(id) => A::Paths(
-                (self
-                    .graph(index)?
-                    .changed_paths_in_commit(&id.commit())
-                    .await)
-                    .map_err(index_error)?
-                    .map(|paths| paths.map(|path| path_to_wire(&path)).collect()),
-            ),
             Q::Predecessors(id) => {
                 let entry = (self.recorded(index)?)
                     .predecessors(&JjId::from_jj(id.commit()))
@@ -398,7 +401,7 @@ impl<R: Served> State<R> {
                 A::Entries(std::pin::pin!(page).try_collect().await?)
             }
             Q::ResolveChangePrefix { heads, prefix: hex } => {
-                let prefix = prefix(&hex)?;
+                let prefix = hex.to_jj()?;
                 self.change_query(index, heads, async |changes| {
                     let found = changes.resolve_prefix(&prefix).await.map_err(index_error)?;
                     Ok(A::Change(match found {
@@ -424,13 +427,29 @@ impl<R: Served> State<R> {
                 })
                 .await?
             }
+            query => match index {
+                IndexRef::Readonly(index) => {
+                    let index = self.readonly.get(&index).ok_or_else(|| unknown("index"))?;
+                    graph_query(index, query).await?
+                }
+                IndexRef::Mutable(index) => {
+                    let index = self.mutable.get(&index).ok_or_else(|| unknown("index"))?;
+                    graph_query(index, query).await?
+                }
+            },
         })
     }
 
     fn evaluate(&mut self, index: IndexRef, expression: WireExpression) -> ApiResult<u64> {
         let expression = ResolvedExpression::try_from(expression)?;
-        let revset =
-            (self.graph(index)?.evaluate_revset(&expression, &self.store)).map_err(revset_error)?;
+        let revset = match index {
+            IndexRef::Readonly(index) => (self.readonly.get(&index))
+                .map(|index| index.evaluate_revset(&expression, &self.store)),
+            IndexRef::Mutable(index) => (self.mutable.get(&index))
+                .map(|index| index.evaluate_revset(&expression, &self.store)),
+        }
+        .ok_or_else(|| unknown("index"))?
+        .map_err(revset_error)?;
         let handle = self.allocate();
         self.revsets.insert(
             handle,

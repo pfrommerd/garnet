@@ -1,6 +1,5 @@
 //! The daemon's record of what the mount corresponds to, and its lock.
 
-use std::collections::HashSet;
 use std::sync::Mutex;
 
 use garnet_api::ApiError;
@@ -13,24 +12,19 @@ struct State {
     operation_id: OperationId,
     /// The session that holds the lock.
     locked_by: Option<u64>,
-    /// Connections that have taken the lock and are still open: commands
-    /// that may be between their snapshot and their checkout.
-    commands: HashSet<u64>,
 }
-
-/// Sessions from here up are the daemon's own, not connections.
-const FIRST_INTERNAL_SESSION: u64 = u64::MAX - 15;
 
 /// Working-copy state shared by every connection.
 ///
-/// The lock belongs to a session (a connection). jj takes it around each
-/// command's snapshot and checkout, so two commands running in one mount
-/// take turns, as they do with jj's on-disk working copy.
+/// The lock belongs to a session (a connection, or one of the daemon's own
+/// tasks). It is held around one snapshot or one checkout of the files, so
+/// that those take turns, as they do with jj's on-disk working copy.
 ///
 /// A command releases the lock between its snapshot and its checkout, and
-/// expects the working copy not to move in between. Other commands moving
-/// it is jj's ordinary concurrency; the daemon's own snapshots must not, so
-/// they wait until every connection that has taken the lock is closed.
+/// the working copy may move in between: another command, or the daemon's
+/// own snapshot, can publish an operation meanwhile. The workspace then has
+/// two heads, which is what operation heads are for; the next load merges
+/// them.
 pub struct WorkingCopy {
     state: Mutex<State>,
     unlocked: Notify,
@@ -50,7 +44,6 @@ impl WorkingCopy {
                 workspace_name,
                 operation_id,
                 locked_by: None,
-                commands: HashSet::new(),
             }),
             unlocked: Notify::new(),
         }
@@ -72,9 +65,6 @@ impl WorkingCopy {
                 let mut state = self.state.lock().unwrap();
                 if state.locked_by.is_none() || state.locked_by == Some(session) {
                     state.locked_by = Some(session);
-                    if session < FIRST_INTERNAL_SESSION {
-                        state.commands.insert(session);
-                    }
                     return;
                 }
             }
@@ -82,34 +72,17 @@ impl WorkingCopy {
         }
     }
 
-    /// Takes the lock for one of the daemon's own sessions once no command
-    /// is under way.
-    pub async fn guard_when_idle(&self, session: u64) -> WorkingCopyGuard<'_> {
-        loop {
-            let unlocked = self.unlocked.notified();
-            {
-                let mut state = self.state.lock().unwrap();
-                if state.locked_by.is_none() && state.commands.is_empty() {
-                    state.locked_by = Some(session);
-                    return WorkingCopyGuard {
-                        copy: self,
-                        session,
-                    };
-                }
-            }
-            unlocked.await;
-        }
-    }
-
-    /// Called when a connection closes: releases its lock and stops
-    /// counting it as a command under way.
-    pub fn disconnected(&self, session: u64) {
+    /// Takes the lock for `session` if nobody holds it, without waiting.
+    pub fn try_guard(&self, session: u64) -> Option<WorkingCopyGuard<'_>> {
         let mut state = self.state.lock().unwrap();
-        if state.locked_by == Some(session) {
-            state.locked_by = None;
+        if state.locked_by.is_some() {
+            return None;
         }
-        state.commands.remove(&session);
-        self.unlocked.notify_waiters();
+        state.locked_by = Some(session);
+        Some(WorkingCopyGuard {
+            copy: self,
+            session,
+        })
     }
 
     /// Releases the lock if `session` holds it.

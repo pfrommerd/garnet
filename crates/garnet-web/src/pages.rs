@@ -147,7 +147,9 @@ pub(crate) async fn issues(cx: &Cx) -> Result {
     let revisions = source.revisions(&repo).await?;
     let reference = query(cx, "ref").unwrap_or_else(|| source.default_ref().into());
     let id = if reference == source.default_ref() {
-        match source.workspace.default_commit(repo.view().store_view()) {
+        match repository::working_copy_commit(repo.view().store_view())
+            .ok_or("Workspace has no working-copy commit (@)")
+        {
             Ok(id) => id.hex(),
             Err(error) => return shell(cx, &selected, &revisions, "Issues", None, None, view! {
                 <section class="panel message">(error.to_string()) ". Choose a bookmark to browse issues."</section>
@@ -233,7 +235,7 @@ pub(crate) async fn save_selector(cx: &Cx, Form(form): Form<SelectorForm>) -> Re
     let (workspace, reference) = match form.action.as_str() {
         "create" | "fork" => {
             let from = if form.action == "fork" {
-                Some(repository::workspace_id(&form.workspace)?)
+                Some(sources.workspace_id(&form.workspace)?)
             } else {
                 None
             };
@@ -366,7 +368,7 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
     let delete = prepared.edit.delete;
     let id = prepared.id;
     let saved = sources
-        .edit_file(repository::workspace_id(&form.workspace)?, prepared.edit)
+        .edit_file(sources.workspace_id(&form.workspace)?, prepared.edit)
         .await?;
     let target = if reference == "@" || reference.starts_with("local:") {
         reference
@@ -478,7 +480,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             regex,
             search_files: mode != "commits",
             // A revision alone is not a result for itself; a chosen set of them is.
-            search_text: mode == "commits" || (mode == "all" && revset.is_some()),
+            search_commits: mode == "commits" || (mode == "all" && revset.is_some()),
             files: FileFilter {
                 include: (!path.is_empty()).then(|| path.clone()),
                 ..Default::default()
@@ -928,8 +930,8 @@ impl Target {
 async fn resolve_target(cx: &Cx, files: bool) -> Result<Target> {
     let mut segments = path_param::<Entries>(cx);
     let target = segments.next().ok_or_else(not_found)?;
-    let moving = repository::workspace_id(target).is_ok();
     let sources = app_context::<Sources>(cx);
+    let moving = sources.workspace_id(target).is_ok();
     let requested = query(cx, "workspace");
     let mut reference = String::new();
     let scope = if moving {
@@ -967,10 +969,7 @@ async fn resolve_target(cx: &Cx, files: bool) -> Result<Target> {
                 view.get_local_bookmark(jj_lib::ref_name::RefName::new(name))
                     .as_normal()
             } else {
-                scope
-                    .source
-                    .workspace
-                    .working_copy_commit(view.store_view())
+                repository::working_copy_commit(view.store_view())
             }
             .ok_or_else(not_found)?;
             (scope.source.commit(&id.hex()).await?, Vec::new())
@@ -1204,7 +1203,9 @@ pub(crate) async fn create_agent(cx: &Cx, Form(form): Form<CreateAgentForm>) -> 
         &form.kind,
     )
     .map_err(|e| bad_request(e.to_string()))?;
-    let saved = sources.edit_file(scope.source.workspace, edit).await?;
+    let saved = sources
+        .edit_file(scope.source.workspace.clone(), edit)
+        .await?;
     Ok(Response::builder()
         .status(303)
         .header(
@@ -1298,11 +1299,10 @@ async fn browse(
 ) -> Result<(Option<View>, View)> {
     let checkout = if let Some(scope) = scope {
         match scope.source.heads().await?.as_slice() {
-            [head] => scope
-                .source
-                .workspace
-                .working_copy_commit(scope.source.load(&head.hex()).await?.view().store_view())
-                .map(|id| id.hex()),
+            [head] => repository::working_copy_commit(
+                scope.source.load(&head.hex()).await?.view().store_view(),
+            )
+            .map(|id| id.hex()),
             _ => None,
         }
     } else {
@@ -1402,7 +1402,7 @@ async fn browse(
                     <tbody>
                         if let Some(parent) = path.parent() { <tr><td class="row-link" colspan=(if writable {"4"} else {"3"})><a href=(links.tree(parent)) aria-label="Parent directory">"↰　.."</a></td></tr> }
                         for (entry, changed) in entries.iter().zip(&changes) {
-                            let timestamp = garnet_store::history::change_time(changed);
+                            let timestamp = app_context::<Sources>(cx).change_time(changed);
                             <tr>
                                 <td><a class="entry-name" href=(links.tree(&entry.path)) title=(&entry.name)><span class="entry-icon">(file_icons::icon(cx, entry).await?)</span><span>(&entry.name)</span></a></td>
                                 <td><a href=(links.commit(&changed.id().hex(),None,None)) title=(summary(changed))>(summary(changed))</a></td>
@@ -2045,7 +2045,7 @@ pub(crate) struct CheckoutForm {
     workspace: String,
     target: String,
     expected: String,
-    action: garnet_store::checkout_edit::Action,
+    action: garnet_helpers::CheckoutAction,
 }
 
 #[route(POST "/working-copy")]
@@ -2053,10 +2053,11 @@ pub(crate) async fn update_checkout(cx: &Cx, Form(form): Form<CheckoutForm>) -> 
     if !topcoat::router::request::headers(cx).contains_key("origin") {
         return Err(topcoat::router::error::forbidden().into());
     }
-    app_context::<Sources>(cx)
+    let sources = app_context::<Sources>(cx);
+    sources
         .edit_checkout(
-            repository::workspace_id(&form.workspace)?,
-            garnet_store::checkout_edit::Edit {
+            sources.workspace_id(&form.workspace)?,
+            garnet_helpers::CheckoutEdit {
                 action: form.action,
                 expected: form.expected,
                 target: form.target,

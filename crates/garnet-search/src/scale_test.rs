@@ -25,7 +25,7 @@ fn selective_literal_100k_files() {
             false,
             &SearchQuery {
                 text: format!("function_{:06}", i * 3219),
-                search_text: false,
+                search_commits: false,
                 ..Default::default()
             },
         );

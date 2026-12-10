@@ -139,22 +139,20 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
     };
     let saved = sources
         .edit_file(
-            scope.source.workspace,
-            garnet_store::file_edit::FileEdit {
+            scope.source.workspace.clone(),
+            garnet_helpers::FileEdit {
                 base: form.base,
                 path: path.as_internal_file_string().into(),
                 create,
                 delete,
                 rename: if rename {
-                    Some(garnet_store::file_edit::Rename::Move(
-                        filename.unwrap().into(),
-                    ))
+                    Some(garnet_helpers::Rename::Move(filename.unwrap().into()))
                 } else if !create
                     && !delete
                     && let Some(name) = filename
                     && path.split().map(|(_, n)| n.as_internal_str()) != Some(name)
                 {
-                    Some(garnet_store::file_edit::Rename::Edit(name.into()))
+                    Some(garnet_helpers::Rename::Edit(name.into()))
                 } else {
                     None
                 },

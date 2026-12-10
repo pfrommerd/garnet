@@ -27,11 +27,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use garnet_core::{
-    CreateMode, WorkspaceFilter, WorkspaceId, WorkspaceManager as _, WorkspaceManagerExt as _,
-};
+use garnet_core::{CreateMode, WorkspaceManager as _};
 use garnet_store::local;
 use garnet_store::workspaces::SecondaryWorkspaceStores;
+use garnet_store::{WorkspaceFilter, WorkspaceId};
 use jj_lib::settings::UserSettings;
 use sha2::Digest as _;
 use tokio::net::UnixListener;
@@ -205,11 +204,20 @@ impl RunningDaemon {
         let workspace = if let Some(selector) = config.workspace_id.as_deref() {
             let info = async {
                 if let Ok(id) = selector.parse() {
-                    return workspaces.require_workspace(id).await;
+                    return Ok(workspaces
+                        .workspace(id)
+                        .await?
+                        .ok_or(garnet_core::WorkspaceNotFound(id))?);
                 }
-                let entries = workspaces.workspaces(WorkspaceFilter::All).await?;
-                if let Some(id) = garnet_core::WorkspaceInfo::resolve(&entries, selector)? {
-                    return workspaces.require_workspace(id).await;
+                let entries: Vec<_> = futures::TryStreamExt::try_collect(
+                    workspaces.list_workspaces(WorkspaceFilter::All),
+                )
+                .await?;
+                if let Some(id) = garnet_store::WorkspaceInfo::resolve(&entries, selector)? {
+                    return Ok(workspaces
+                        .workspace(id)
+                        .await?
+                        .ok_or(garnet_core::WorkspaceNotFound(id))?);
                 }
                 let loader = workspaces.root_loader(settings)?;
                 let base = garnet_store::session::initial_operation(&loader, selector).await?;

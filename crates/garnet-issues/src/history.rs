@@ -50,8 +50,7 @@ impl History<'_> {
     async fn parents(&mut self, commit: &Commit) -> Result<Vec<Commit>> {
         // Attribute edits within a change before crossing into its parent changes.
         if !self.parents.contains_key(commit.id()) {
-            let mut entries =
-                garnet_store::index::evolution(self.repo, std::slice::from_ref(commit.id()));
+            let mut entries = garnet_core::evolution(self.repo, std::slice::from_ref(commit.id()));
             while let Some(entry) = entries.try_next().await? {
                 let prior = entry
                     .predecessors()

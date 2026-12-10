@@ -8,12 +8,14 @@ async fn create_rename_and_delete_in_the_listed_revision() {
     let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
         .await
         .unwrap();
-    let ws = garnet_core::WorkspaceId::from([1; 16]);
+    let ws = crate::repository::WorkspaceId::test("test");
     let app = super::super::router(
         HOST.into(),
-        super::super::Sources::Single(workspace.repo_loader().clone(), ws),
+        super::super::Sources::Single(workspace.repo_loader().clone(), ws.clone()),
     );
-    let initial = ws.default_commit(repo.view().store_view()).unwrap().hex();
+    let initial = crate::repository::working_copy_commit(repo.view().store_view())
+        .unwrap()
+        .hex();
     let page = request(&app, &format!("/tree/{ws}?view=new"), StatusCode::OK).await;
     assert!(
         page.contains("name=\"filename\"") && page.contains("name=\"action\" value=\"create\"")
@@ -36,7 +38,9 @@ async fn create_rename_and_delete_in_the_listed_revision() {
     };
     let head = async || {
         let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
-        ws.default_commit(repo.view().store_view()).unwrap().hex()
+        crate::repository::working_copy_commit(repo.view().store_view())
+            .unwrap()
+            .hex()
     };
     assert_eq!(
         post(
@@ -98,18 +102,14 @@ async fn create_rename_and_delete_in_the_listed_revision() {
     assert!(listing.contains("Create new file") && !listing.contains("Actions for new.rs"));
 
     // Seed a nested entry and verify that a folder rename moves its whole tree.
-    let seeded = garnet_store::file_edit::save(
-        workspace.repo_loader(),
-        ws,
-        garnet_store::file_edit::FileEdit {
-            path: "src/demo.txt".into(),
-            create: true,
-            base: head().await,
-            content: "nested".into(),
-            ..Default::default()
-        },
-        None::<&garnet_store::S3Backend>,
-    )
+    let seeded = garnet_helpers::FileEdit {
+        path: "src/demo.txt".into(),
+        create: true,
+        base: head().await,
+        content: "nested".into(),
+        ..Default::default()
+    }
+    .apply(workspace.repo_loader())
     .await
     .unwrap();
     assert_eq!(
@@ -144,4 +144,80 @@ async fn create_rename_and_delete_in_the_listed_revision() {
         StatusCode::NOT_FOUND,
     )
     .await;
+}
+
+#[tokio::test]
+async fn an_edit_merges_divergent_heads_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings =
+        UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
+        .await
+        .unwrap();
+    let loader = workspace.repo_loader();
+    // Two writers that each started from the same operation.
+    for side in ["one", "two"] {
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .new_commit(
+                vec![repo.store().root_commit_id().clone()],
+                repo.store().empty_merged_tree(),
+            )
+            .set_description(side)
+            .write()
+            .await
+            .unwrap();
+        tx.commit(side).await.unwrap();
+    }
+    let heads = async || loader.op_heads_store().get_op_heads().await.unwrap();
+    assert_eq!(heads().await.len(), 2);
+
+    let base = crate::repository::working_copy_commit(repo.view().store_view())
+        .unwrap()
+        .hex();
+    let saved = garnet_helpers::FileEdit {
+        path: "merged.txt".into(),
+        create: true,
+        base,
+        content: "saved on both sides".into(),
+        ..Default::default()
+    }
+    .apply(loader)
+    .await
+    .unwrap();
+    assert_eq!(heads().await.len(), 1);
+    let after = loader.load_at_head(None).await.unwrap();
+    assert_eq!(
+        crate::repository::working_copy_commit(after.view().store_view())
+            .unwrap()
+            .hex(),
+        saved.commit
+    );
+    // Both writers' commits are still there under the edit's operation.
+    let described: Vec<_> = futures::future::join_all(
+        (after.view().heads().iter()).map(|id| after.store().get_commit_async(id)),
+    )
+    .await
+    .into_iter()
+    .map(|commit| commit.unwrap().description().to_owned())
+    .collect();
+    assert!(described.iter().any(|d| d == "one") && described.iter().any(|d| d == "two"));
+
+    // The same holds for moving the working copy.
+    let mut tx = repo.start_transaction();
+    tx.repo_mut()
+        .set_local_bookmark_target("late".as_ref(), RefTarget::absent());
+    tx.commit("a writer that did not see the edit")
+        .await
+        .unwrap();
+    assert_eq!(heads().await.len(), 2);
+    garnet_helpers::CheckoutEdit {
+        action: garnet_helpers::CheckoutAction::New,
+        target: repo.store().root_commit_id().hex(),
+        expected: saved.commit,
+    }
+    .apply(loader)
+    .await
+    .unwrap();
+    assert_eq!(heads().await.len(), 1);
 }

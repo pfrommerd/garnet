@@ -154,13 +154,14 @@ impl TestDaemon {
 
 #[test]
 fn direct_and_mounted_command_repositories_share_the_same_contract() {
-    use garnet_core::WorkspaceManagerExt as _;
-    use garnet_store::session::{Heads, Session};
+    use garnet_core::WorkspaceManager as _;
+    use garnet_store::session::Session;
     async fn exercise<S: Session>(repo: &S)
     where
         <S::Repository as garnet_core::graph_index::GraphIndexStore>::Readonly:
             garnet_core::graph_index::ReadonlyGraphIndex<
                     CommitId = garnet_store::ids::CommitId,
+                    ChangeId = garnet_store::ids::ChangeId,
                     OperationId = garnet_store::ids::OperationId,
                 >,
     {
@@ -170,25 +171,27 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
             .unwrap();
         let id = repo
             .repository()
-            .workspaces(garnet_core::WorkspaceFilter::All)
+            .list_workspaces(garnet_store::WorkspaceFilter::All)
+            .try_collect::<Vec<_>>()
             .await
             .unwrap()
             .into_iter()
             .find(|w| w.name == "contract")
             .unwrap()
             .id;
-        let other = repo.fork(&settings, "trunk".into(), id).await.unwrap();
+        let other = repo.fork("trunk".into(), id).await.unwrap();
         let trunk = repo.loader(&settings, other.id.into()).unwrap();
-        let workspace = repo.loader(&settings, Heads::Workspace(id)).unwrap();
+        let workspace = repo.loader(&settings, id).unwrap();
         assert_eq!(
             trunk.op_heads_store().get_op_heads().await.unwrap(),
             workspace.op_heads_store().get_op_heads().await.unwrap()
         );
-        use garnet_store::file_edit::FileEdit;
+        use garnet_helpers::FileEdit;
         use jj_lib::{object_id::ObjectId as _, op_store::RefTarget, ref_name::RefName};
         let entries = repo
             .repository()
-            .workspaces(garnet_core::WorkspaceFilter::All)
+            .list_workspaces(garnet_store::WorkspaceFilter::All)
+            .try_collect::<Vec<_>>()
             .await
             .unwrap();
         assert!(entries.contains(&other));
@@ -235,13 +238,10 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         assert_eq!(file_commit.description(), original.description());
         // The index answers how the change evolved without the operation log.
         use futures::TryStreamExt as _;
-        let evolved: Vec<_> = garnet_store::index::evolution_in::<
-            <S::Repository as garnet_core::graph_index::GraphIndexStore>::Readonly,
-        >(&after, std::slice::from_ref(tip))
-        .expect("the repository's own index")
-        .try_collect()
-        .await
-        .unwrap();
+        let evolved: Vec<_> = garnet_core::evolution(&after, std::slice::from_ref(tip))
+            .try_collect()
+            .await
+            .unwrap();
         assert_eq!(evolved[0].commit.id(), tip);
         assert!(evolved[0].operation.is_some());
         assert!(!evolved[0].predecessor_ids().is_empty());
@@ -269,6 +269,29 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].0.as_internal_str(), "test.md");
         assert_eq!(children[0].1.as_jj(), tip);
+        // And it resolves id prefixes in the store's own types.
+        use jj_lib::object_id::PrefixResolution;
+        let digits = objects.shortest_commit_prefix_len(&at).await.unwrap();
+        let prefix = tip.hex()[..digits].parse().unwrap();
+        let found = objects.resolve_commit_prefix(&prefix).await.unwrap();
+        assert!(matches!(found, PrefixResolution::SingleMatch(id) if id == at));
+        let none = "0123456789abcdef".parse().unwrap();
+        let found = objects.resolve_commit_prefix(&none).await.unwrap();
+        assert!(matches!(found, PrefixResolution::NoMatch));
+        let heads = [at.clone()];
+        let change = JjId::from_jj(file_commit.change_id().clone());
+        let digits = (objects.shortest_change_prefix_len(&heads, &change).await).unwrap();
+        let prefix = file_commit.change_id().reverse_hex()[..digits]
+            .parse()
+            .unwrap();
+        let found = objects
+            .resolve_change_prefix(&heads, &prefix)
+            .await
+            .unwrap();
+        let PrefixResolution::SingleMatch(targets) = found else {
+            panic!("the change of the saved commit resolves")
+        };
+        assert!(targets.contains(&(at.clone(), true)));
         assert_eq!(
             other.id.default_commit(after.view().store_view()).unwrap(),
             tip
@@ -352,17 +375,14 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
     let id = |function: &str, prefix: &str| {
         Revset::function(function, vec![Revset::String(prefix.to_owned())])
     };
-    use garnet_search::Heads;
-    use garnet_store::file_edit::FileEdit;
+    use garnet_helpers::FileEdit;
     use jj_lib::object_id::ObjectId as _;
     let daemon = TestDaemon::start();
     let session = garnet_api::client::Client::connect(&daemon.mount()).unwrap();
     let selected = session.current_workspace().unwrap();
     let repository = &session;
     daemon.runtime.block_on(async {
-        let loader = repository
-            .loader(&settings(), Heads::Workspace(selected))
-            .unwrap();
+        let loader = repository.loader(&settings(), selected).unwrap();
         let current = loader
             .load_at_head(Some(WorkspaceName::DEFAULT))
             .await
@@ -472,10 +492,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             loader.op_heads_store().get_op_heads().await.unwrap().len(),
             1
         );
-        let fork = repository
-            .fork(&settings(), "offline".into(), selected)
-            .await
-            .unwrap();
+        let fork = repository.fork("offline".into(), selected).await.unwrap();
         repository
             .edit_file(
                 &settings(),
@@ -502,7 +519,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                     SearchQuery {
                         revisions: Revset::AtCurrentWorkspace,
                         text: "needle".into(),
-                        search_text: false,
+                        search_commits: false,
                         files: FileFilter {
                             subtree: Some("notes".into()),
                             ..Default::default()
@@ -703,7 +720,7 @@ fn switch_to_secondary(kernel: bool) {
     );
     let ids = original
         .call_blocking(|rpc, ctx| async move {
-            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::All)
+            rpc.list_workspaces(ctx, garnet_store::WorkspaceFilter::All)
                 .await
         })
         .unwrap();
@@ -722,7 +739,7 @@ fn switch_to_secondary(kernel: bool) {
     let entries = daemon
         .connect()
         .call_blocking(|rpc, ctx| async move {
-            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::All)
+            rpc.list_workspaces(ctx, garnet_store::WorkspaceFilter::All)
                 .await
         })
         .unwrap();
@@ -874,7 +891,7 @@ fn kernel_mount_shows_checkout_and_serves_the_socket() {
     let names = daemon
         .connect()
         .call_blocking(move |rpc, ctx| async move {
-            rpc.list_workspaces(ctx, garnet_core::WorkspaceFilter::Id(demo))
+            rpc.list_workspaces(ctx, garnet_store::WorkspaceFilter::Id(demo))
                 .await
         })
         .unwrap();

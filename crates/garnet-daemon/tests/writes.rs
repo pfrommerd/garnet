@@ -242,11 +242,8 @@ fn add_file_with_jj(daemon: &TestDaemon, path: &str, content: &str) {
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3, and kernel FUSE-over-io_uring support"]
 fn mount_and_web_edits_share_authorship() {
-    use garnet_store::{
-        checkout_edit::{Action, Edit},
-        file_edit::FileEdit,
-        native::Revision,
-    };
+    use garnet_helpers::{CheckoutAction, CheckoutEdit, FileEdit};
+    use garnet_store::native::Revision;
     use jj_lib::object_id::ObjectId as _;
     let root = Arc::new(tempfile::tempdir().unwrap());
     let daemon = TestDaemon::start(&root, "mount", true);
@@ -272,8 +269,8 @@ fn mount_and_web_edits_share_authorship() {
         .edit_checkout(
             &settings(root.path(), ""),
             workspace,
-            Edit {
-                action: Action::Switch,
+            CheckoutEdit {
+                action: CheckoutAction::Switch,
                 target: seed.id().hex(),
                 expected: daemon.head().id().hex(),
             },

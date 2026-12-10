@@ -4,7 +4,7 @@ use std::future::Future;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
+use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError};
 use jj_lib::op_store::OperationId;
 
 use crate::Result;
@@ -21,6 +21,9 @@ pub enum HeadEvent {
 }
 
 /// One independently advancing head log. jj sees it through [`crate::Jj`].
+///
+/// There is no lock: a log is correct without one. Writers that race leave
+/// several heads, and whoever loads the workspace next merges them.
 pub trait HeadLog: Send + Sync + Debug + 'static {
     /// The name jj reports for this head store.
     const NAME: &'static str;
@@ -34,10 +37,6 @@ pub trait HeadLog: Send + Sync + Debug + 'static {
         old: &[Self::OperationId],
         new: &Self::OperationId,
     ) -> impl Future<Output = std::result::Result<(), OpHeadsStoreError>> + Send;
-    fn lock(
-        &self,
-    ) -> impl Future<Output = std::result::Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError>>
-    + Send;
     /// Registers before returning. Callers must read the initial heads after
     /// registration. `None` means unsupported, never a polling fallback.
     fn subscribe(&self) -> impl Future<Output = Result<Option<HeadSubscription>>> + Send;
@@ -56,9 +55,6 @@ pub type HeadsHandle = std::sync::Arc<dyn WatchableOpHeadsStore>;
 #[derive(Debug, Clone)]
 pub struct RootHeads<O>(pub O);
 
-struct NoLock;
-impl OpHeadsStoreLock for NoLock {}
-
 impl<O: Id + JjId<OperationId>> HeadLog for RootHeads<O> {
     const NAME: &'static str = "root";
     type OperationId = O;
@@ -71,9 +67,6 @@ impl<O: Id + JjId<OperationId>> HeadLog for RootHeads<O> {
             new_op_id: id.as_jj().clone(),
             source: "Select a workspace before publishing an operation".into(),
         })
-    }
-    async fn lock(&self) -> std::result::Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        Ok(Box::new(NoLock))
     }
     async fn subscribe(&self) -> Result<Option<HeadSubscription>> {
         Ok(None)

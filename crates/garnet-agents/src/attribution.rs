@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use garnet_acl::Key;
 use garnet_core::Result;
+use garnet_core::objects as native;
 use garnet_core::{JjBackend, JjId};
-use garnet_store::native;
 use jj_lib::{
     backend::{SecureSig, Signature},
     commit::Commit,
@@ -52,27 +52,32 @@ impl Roster {
         }
     }
 
-    /// Resolve author credits by email and the signer by a verified SSH signature.
+    /// Resolve author credits by email and the signer by a verified SSH
+    /// signature, including the authors `records` keeps beside the commit.
     pub async fn attribute<B: JjBackend>(
         &self,
         commit: &Commit,
-        records: Option<&B>,
+        records: &B,
     ) -> Result<Attribution> {
-        let signature = commit.store_commit().secure_sig.as_ref();
-        let native_credits = match records {
-            Some(records) => {
-                let id = JjId::from_jj(commit.id().clone());
-                let metadata = records.read_metadata(&id).await?;
-                metadata.map_or_else(Vec::new, |m| m.additional_authors)
-            }
-            None => Vec::new(),
-        };
-        Ok(self.resolve(
+        let id = JjId::from_jj(commit.id().clone());
+        let metadata = records.read_metadata(&id).await?;
+        let credits = metadata.map_or_else(Vec::new, |m| m.additional_authors);
+        Ok(self.credit(commit, &credits))
+    }
+
+    /// [`Self::attribute`] from what the commit itself says, for a repository
+    /// that keeps nothing beside its commits.
+    pub fn attribute_commit(&self, commit: &Commit) -> Attribution {
+        self.credit(commit, &[])
+    }
+
+    fn credit(&self, commit: &Commit, credits: &[native::Person]) -> Attribution {
+        self.resolve(
             commit.author(),
             commit.description(),
-            &native_credits,
-            signature,
-        ))
+            credits,
+            commit.store_commit().secure_sig.as_ref(),
+        )
     }
 
     fn resolve(

@@ -10,7 +10,6 @@ mod tests;
 
 use std::io;
 
-use garnet_store::session::Session;
 use jj_lib::settings::UserSettings;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -20,13 +19,15 @@ use topcoat::router::request::{headers, uri};
 use topcoat::router::response::Response;
 use topcoat::router::{Body, HeaderValue, Layer, LayerFuture, Next, Path, Router, route};
 
+pub use crate::repository::Host;
 use crate::repository::Sources;
 
-/// Serve the repository catalog without changing the mounted workspace.
-pub async fn serve<S: Session>(
+/// Serve the repository `host` opened, without changing what it has
+/// checked out.
+pub async fn serve<H: Host>(
     listener: TcpListener,
     authority: String,
-    repository: Arc<S>,
+    repository: Arc<H>,
     settings: UserSettings,
 ) -> io::Result<()> {
     topcoat::serve(

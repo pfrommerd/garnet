@@ -9,6 +9,7 @@ futures.workspace = true
 garnet-api.workspace = true
 garnet-fuse.workspace = true
 garnet-core.workspace = true
+garnet-search.workspace = true
 garnet-store.workspace = true
 jj-lib.workspace = true
 libc = "0.2"
@@ -19,9 +20,9 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+garnet-helpers.workspace = true
 futures.workspace = true
 garnet-api.workspace = true
-garnet-search.workspace = true
 jj-lib.workspace = true
 serde_bytes.workspace = true
 pollster.workspace = true

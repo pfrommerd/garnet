@@ -22,11 +22,14 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::RepoLoader;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_lib::revset::{ResolvedExpression, Revset, RevsetEvaluationError};
 use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use jj_lib::workspace_store::{WorkspaceStore, WorkspaceStoreError};
 
-use crate::graph_index::{GraphIndexStore, MutableGraphIndex, ReadonlyGraphIndex};
+use crate::graph_index::{
+    Evolution, GraphIndex, GraphIndexStore, MutableGraphIndex, ReadonlyGraphIndex,
+};
 use crate::heads::{HeadLog, HeadSubscription, WatchableOpHeadsStore};
 use crate::ids::Id as _;
 use crate::working_copy::{
@@ -77,6 +80,32 @@ pub trait JjOperationStore:
 impl<P> JjOperationStore for P where
     P: OperationStore<OperationId: JjId<OperationId>, ViewId: JjId<ViewId>>
 {
+}
+
+/// An index store jj can address: its commit ids have jj's form.
+pub trait JjGraphIndexStore:
+    GraphIndexStore<
+    Readonly: ReadonlyGraphIndex<CommitId: JjId<CommitId>, OperationId: JjId<OperationId>>,
+>
+{
+}
+impl<G> JjGraphIndexStore for G where
+    G: GraphIndexStore<
+        Readonly: ReadonlyGraphIndex<CommitId: JjId<CommitId>, OperationId: JjId<OperationId>>,
+    >
+{
+}
+
+/// A store's form of a prefix jj parsed.
+pub fn prefix_from_jj<P: crate::Prefix>(prefix: &HexPrefix) -> crate::Result<P> {
+    P::from_bytes(prefix.min_prefix_bytes(), prefix.hex().len())
+}
+
+/// jj's form of a store's prefix.
+pub fn prefix_to_jj(prefix: &impl crate::Prefix) -> HexPrefix {
+    let hex = HexPrefix::from_bytes(prefix.bytes()).hex();
+    HexPrefix::try_from_hex(&hex[..prefix.digits().min(hex.len())])
+        .expect("hex digits are a hex prefix")
 }
 
 /// jj lends ids; a store takes its own.
@@ -244,7 +273,8 @@ impl<P: JjOperationStore> op_store::OpStore for Jj<P> {
         &self,
         prefix: &HexPrefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
-        Ok(match self.0.resolve_operation_id_prefix(prefix).await? {
+        let prefix = prefix_from_jj(prefix).map_err(op_store::OpStoreError::Other)?;
+        Ok(match self.0.resolve_operation_id_prefix(&prefix).await? {
             PrefixResolution::NoMatch => PrefixResolution::NoMatch,
             PrefixResolution::SingleMatch(id) => PrefixResolution::SingleMatch(id.into_jj()),
             PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
@@ -274,8 +304,12 @@ impl<H: HeadLog<OperationId: JjId<OperationId>>> jj_lib::op_heads_store::OpHeads
             .map(JjId::into_jj)
             .collect())
     }
+    /// jj asks for a lock around publishing and reconciling. A head log
+    /// needs none, so this excludes nobody.
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        self.0.lock().await
+        struct NoLock;
+        impl OpHeadsStoreLock for NoLock {}
+        Ok(Box::new(NoLock))
     }
 }
 
@@ -287,7 +321,7 @@ impl<H: HeadLog<OperationId: JjId<OperationId>>> WatchableOpHeadsStore for Jj<H>
 }
 
 #[async_trait(?Send)]
-impl<S: GraphIndexStore> jj_lib::index_store::IndexStore for Jj<S> {
+impl<S: JjGraphIndexStore> jj_lib::index_store::IndexStore for Jj<S> {
     fn name(&self) -> &str {
         S::NAME
     }
@@ -297,7 +331,7 @@ impl<S: GraphIndexStore> jj_lib::index_store::IndexStore for Jj<S> {
         _: &Arc<Store>,
     ) -> IndexStoreResult<Box<dyn jj_lib::index::ReadonlyIndex>> {
         let index = self.0.index_at_operation(op).await?;
-        Ok(Box::new(Jj(Arc::new(index))))
+        Ok(Box::new(JjReadonlyIndex(Box::new(Jj(Arc::new(index))))))
     }
     fn write_index(
         &self,
@@ -310,13 +344,118 @@ impl<S: GraphIndexStore> jj_lib::index_store::IndexStore for Jj<S> {
             .ok_or_else(|| IndexStoreError::Write("index belongs to another store".into()))?
             .0;
         let index = self.0.write_index(index, op)?;
-        Ok(Box::new(Jj(Arc::new(index))))
+        Ok(Box::new(JjReadonlyIndex(Box::new(Jj(Arc::new(index))))))
     }
 }
 
-impl<I: ReadonlyGraphIndex> jj_lib::index::ReadonlyIndex for Jj<I> {
+/// jj's graph queries, answered by a Garnet index in its own ids.
+macro_rules! jj_index {
+    ($wrapper:ident) => {
+        #[async_trait]
+        impl<I: GraphIndex<CommitId: JjId<CommitId>>> jj_lib::index::Index for $wrapper<I> {
+            async fn shortest_unique_commit_id_prefix_len(
+                &self,
+                commit_id: &CommitId,
+            ) -> IndexResult<usize> {
+                self.0.shortest_commit_prefix_len(&own(commit_id)).await
+            }
+            async fn resolve_commit_id_prefix(
+                &self,
+                prefix: &HexPrefix,
+            ) -> IndexResult<PrefixResolution<CommitId>> {
+                // A prefix the store cannot hold, such as one longer than
+                // its ids, names nothing in it.
+                let Ok(prefix) = prefix_from_jj(prefix) else {
+                    return Ok(PrefixResolution::NoMatch);
+                };
+                Ok(match self.0.resolve_commit_prefix(&prefix).await? {
+                    PrefixResolution::NoMatch => PrefixResolution::NoMatch,
+                    PrefixResolution::SingleMatch(id) => {
+                        PrefixResolution::SingleMatch(id.into_jj())
+                    }
+                    PrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+                })
+            }
+            async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool> {
+                self.0.contains(&own(commit_id)).await
+            }
+            async fn is_ancestor(
+                &self,
+                ancestor_id: &CommitId,
+                descendant_id: &CommitId,
+            ) -> IndexResult<bool> {
+                (self.0.is_ancestor(&own(ancestor_id), &own(descendant_id))).await
+            }
+            async fn common_ancestors(
+                &self,
+                set1: &[CommitId],
+                set2: &[CommitId],
+            ) -> IndexResult<Vec<CommitId>> {
+                let set1: Vec<_> = set1.iter().map(own).collect();
+                let set2: Vec<_> = set2.iter().map(own).collect();
+                let ancestors = self.0.common_ancestors(&set1, &set2).await?;
+                Ok(ancestors.into_iter().map(JjId::into_jj).collect())
+            }
+            fn all_heads_for_gc(&self) -> IndexResult<Box<dyn Iterator<Item = CommitId> + '_>> {
+                Ok(Box::new(self.0.all_heads_for_gc()?.map(JjId::into_jj)))
+            }
+            async fn heads(
+                &self,
+                candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
+            ) -> IndexResult<Vec<CommitId>> {
+                let candidates: Vec<_> = candidates.map(own).collect();
+                let heads = self.0.heads(&candidates).await?;
+                Ok(heads.into_iter().map(JjId::into_jj).collect())
+            }
+            async fn changed_paths_in_commit(
+                &self,
+                commit_id: &CommitId,
+            ) -> IndexResult<Option<Box<dyn Iterator<Item = RepoPathBuf> + '_>>> {
+                let paths = self.0.changed_paths(&own(commit_id)).await?;
+                Ok(paths.map(|paths| Box::new(paths.into_iter()) as _))
+            }
+            fn evaluate_revset(
+                &self,
+                expression: &ResolvedExpression,
+                store: &Arc<Store>,
+            ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
+                self.0.evaluate_revset(expression, store)
+            }
+        }
+    };
+}
+jj_index!(Jj);
+jj_index!(JjMut);
+
+/// The index jj holds for one operation, whichever Garnet index is behind it.
+/// jj only hands an index back as `dyn Any`, so this is the one type to look
+/// for; what the index records beyond jj's contract is asked through it.
+pub struct JjReadonlyIndex(Box<dyn AnyReadonlyIndex>);
+
+/// A readonly index with its type erased, in jj's ids.
+trait AnyReadonlyIndex: Send + Sync + 'static {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn as_index(&self) -> &dyn jj_lib::index::Index;
+    fn change_id_index(
+        &self,
+        heads: &mut dyn Iterator<Item = &CommitId>,
+    ) -> IndexResult<Box<dyn ChangeIdIndex>>;
+    fn start_modification(&self) -> Box<dyn jj_lib::index::MutableIndex>;
+    fn predecessors<'a>(
+        &'a self,
+        commit: &'a CommitId,
+    ) -> futures::future::BoxFuture<'a, IndexResult<Option<Evolution<CommitId, OperationId>>>>;
+}
+
+impl<I> AnyReadonlyIndex for Jj<I>
+where
+    I: ReadonlyGraphIndex<CommitId: JjId<CommitId>, OperationId: JjId<OperationId>>,
+{
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn as_index(&self) -> &dyn jj_lib::index::Index {
-        self.0.graph()
+        self
     }
     fn change_id_index(
         &self,
@@ -327,12 +466,98 @@ impl<I: ReadonlyGraphIndex> jj_lib::index::ReadonlyIndex for Jj<I> {
     fn start_modification(&self) -> Box<dyn jj_lib::index::MutableIndex> {
         Box::new(JjMut(self.0.start_modification()))
     }
+    fn predecessors<'a>(
+        &'a self,
+        commit: &'a CommitId,
+    ) -> futures::future::BoxFuture<'a, IndexResult<Option<Evolution<CommitId, OperationId>>>> {
+        Box::pin(async move {
+            let entry = self.0.predecessors(&own(commit)).await?;
+            Ok(entry.map(|entry| Evolution {
+                commit: entry.commit.into_jj(),
+                predecessors: (entry.predecessors.into_iter())
+                    .map(JjId::into_jj)
+                    .collect(),
+                operation: entry.operation.map(JjId::into_jj),
+                order: entry.order,
+            }))
+        })
+    }
+}
+
+impl JjReadonlyIndex {
+    /// The Garnet index behind this one, if it is an `I`.
+    pub fn downcast_ref<I: ReadonlyGraphIndex>(&self) -> Option<&I> {
+        Some(&self.0.as_any().downcast_ref::<Jj<I>>()?.0)
+    }
+
+    /// What `commit` replaced, if an indexed operation recorded it, whichever
+    /// Garnet index this is.
+    pub async fn predecessors(
+        &self,
+        commit: &CommitId,
+    ) -> IndexResult<Option<Evolution<CommitId, OperationId>>> {
+        self.0.predecessors(commit).await
+    }
+}
+
+/// How `starts` evolved, with commits and operations loaded: each commit
+/// before what it replaced. Entries arrive as they are read; stop consuming
+/// to stop reading.
+///
+/// A Garnet index records this itself. A repository loaded with any other
+/// index has only its operation log to walk.
+pub fn evolution<'a>(
+    repo: &'a jj_lib::repo::ReadonlyRepo,
+    starts: &[CommitId],
+) -> futures::stream::LocalBoxStream<'a, crate::Result<jj_lib::evolution::CommitEvolutionEntry>> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+    use jj_lib::repo::Repo as _;
+    let Some(index) = repo.readonly_index().downcast_ref::<JjReadonlyIndex>() else {
+        return jj_lib::evolution::walk_predecessors(repo, starts)
+            .map_err(crate::Error::from)
+            .boxed_local();
+    };
+    let lookup = async |commit: &CommitId| index.predecessors(commit).await;
+    crate::graph_index::Walk::new(lookup, starts)
+        .into_stream()
+        .map(move |entry| async move {
+            let entry = entry?;
+            let commit = repo.store().get_commit_async(&entry.commit);
+            let operation = async {
+                match &entry.operation {
+                    Some(id) => repo.loader().load_operation(id).await.map(Some),
+                    None => Ok(None),
+                }
+            };
+            let (commit, operation) = futures::join!(commit, operation);
+            Ok(jj_lib::evolution::CommitEvolutionEntry {
+                commit: commit?,
+                operation: operation?,
+            })
+        })
+        .buffered(repo.store().concurrency().max(1))
+        .boxed_local()
+}
+
+impl jj_lib::index::ReadonlyIndex for JjReadonlyIndex {
+    fn as_index(&self) -> &dyn jj_lib::index::Index {
+        self.0.as_index()
+    }
+    fn change_id_index(
+        &self,
+        heads: &mut dyn Iterator<Item = &CommitId>,
+    ) -> IndexResult<Box<dyn ChangeIdIndex>> {
+        self.0.change_id_index(heads)
+    }
+    fn start_modification(&self) -> Box<dyn jj_lib::index::MutableIndex> {
+        self.0.start_modification()
+    }
 }
 
 #[async_trait]
-impl<M: MutableGraphIndex> jj_lib::index::MutableIndex for JjMut<M> {
+impl<M: MutableGraphIndex<CommitId: JjId<CommitId>>> jj_lib::index::MutableIndex for JjMut<M> {
     fn as_index(&self) -> &dyn jj_lib::index::Index {
-        self.0.graph()
+        self
     }
     fn change_id_index(
         &self,
@@ -344,9 +569,12 @@ impl<M: MutableGraphIndex> jj_lib::index::MutableIndex for JjMut<M> {
         self.0.add_commit(commit).await
     }
     fn merge_in(&mut self, other: &dyn jj_lib::index::ReadonlyIndex) -> IndexResult<()> {
-        let other = other.downcast_ref::<Jj<M::Readonly>>().ok_or_else(|| {
-            jj_lib::index::IndexError::Other("index belongs to another store".into())
-        })?;
+        let other = other
+            .downcast_ref::<JjReadonlyIndex>()
+            .and_then(|index| index.0.as_any().downcast_ref::<Jj<M::Readonly>>())
+            .ok_or_else(|| {
+                jj_lib::index::IndexError::Other("index belongs to another store".into())
+            })?;
         self.0.merge_in(&other.0)
     }
 }
@@ -437,7 +665,7 @@ pub fn loader<B, P, G, H>(
 where
     B: JjBackend,
     P: JjOperationStore,
-    G: GraphIndexStore,
+    G: JjGraphIndexStore,
     H: HeadLog<OperationId: JjId<OperationId>>,
 {
     Ok(RepoLoader::new(

@@ -1,19 +1,15 @@
 //! A repository served to one connection.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::{AsyncReadExt as _, AsyncWriteExt as _, StreamExt as _};
 use garnet_core::data_index::Event;
-use garnet_core::{
-    CreateMode, FileWriter as _, HeadLog as _, Jj, JjId, MappedFile as _, RecordId,
-    WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManagerExt as _,
-};
+use garnet_core::{CreateMode, FileWriter as _, HeadLog as _, Jj, JjId, MappedFile as _};
 use garnet_search::{Page, SearchChangeId, SearchCommitId, SearchOperationId};
 use garnet_store::native::Metadata;
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use jj_lib::backend;
-use jj_lib::object_id::{HexPrefix, PrefixResolution};
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::OpStore;
 use jj_lib::signing::SignError;
 use jj_lib::store::Store;
@@ -29,7 +25,7 @@ use crate::wire::revset::WireExpression;
 use crate::wire::{
     self, ApiError, ApiResult, Handle, Id, IndexAnswer, IndexQuery, IndexRef, PrefixMatch,
     RepositoryInfo, RevsetAnswer, RevsetPage, RevsetQuestion, RevsetStream, WireCommit,
-    WireOperation, WireTree, WireView,
+    WireOperation, WirePrefix, WireTree, WireView,
 };
 
 /// Hits in a page when the query names no size, as the search engine has it.
@@ -43,9 +39,6 @@ struct Shared<R> {
     /// jj's view of `repository`, for the index.
     store: Arc<Store>,
     operations: Arc<dyn OpStore>,
-    next_token: AtomicU64,
-    /// Head-log locks this connection holds. Dropping a sender releases its lock.
-    locks: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     index: Mutex<Option<mpsc::UnboundedSender<Command>>>,
 }
 
@@ -65,6 +58,10 @@ struct SigningDataCaptured;
 
 fn wire<J: jj_lib::object_id::ObjectId, T: JjId<J>>(id: &T) -> Id {
     Id::of(id.as_jj())
+}
+
+fn record<R: Served>(bytes: &[u8]) -> ApiResult<R::RecordId> {
+    R::RecordId::try_from(bytes).map_err(|_| ApiError::Malformed("invalid record id".into()))
 }
 
 fn no_signature(commit: &WireCommit) -> ApiResult<()> {
@@ -95,8 +92,6 @@ impl<R: Served> Session<R> {
             repository,
             info,
             options,
-            next_token: AtomicU64::new(0),
-            locks: Mutex::default(),
             index: Mutex::default(),
         }))
     }
@@ -359,10 +354,9 @@ impl<R: Served> RepositoryApi for Session<R> {
     async fn resolve_operation_id_prefix(
         self,
         _: Context,
-        hex_prefix: String,
+        prefix: WirePrefix,
     ) -> ApiResult<PrefixMatch> {
-        let prefix = HexPrefix::try_from_hex(&hex_prefix)
-            .ok_or_else(|| ApiError::Malformed(format!("invalid hex prefix '{hex_prefix}'")))?;
+        let prefix = prefix.to::<<R::OperationId as garnet_core::Id>::Prefix>()?;
         let resolution = (self.repository())
             .resolve_operation_id_prefix(&prefix)
             .await?;
@@ -411,45 +405,14 @@ impl<R: Served> RepositoryApi for Session<R> {
             .map_err(ApiError::other)
     }
 
-    async fn lock_op_heads(self, _: Context, workspace: WorkspaceId) -> ApiResult<u64> {
-        self.gate()?;
-        let heads = self.heads(workspace).await?;
-        let (acquired, waiting) = oneshot::channel();
-        let (release, released) = oneshot::channel::<()>();
-        // jj's lock guard cannot leave its thread, so one holds it until the
-        // token comes back or the connection goes away.
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            runtime.block_on(async move {
-                match heads.lock().await {
-                    Ok(_guard) => {
-                        if acquired.send(Ok(())).is_ok() {
-                            released.await.ok();
-                        }
-                    }
-                    Err(err) => {
-                        acquired.send(Err(ApiError::other(err))).ok();
-                    }
-                }
-            });
-        });
-        waiting.await.map_err(ApiError::other)??;
-        let token = self.0.next_token.fetch_add(1, Ordering::Relaxed);
-        self.0.locks.lock().unwrap().insert(token, release);
-        Ok(token)
-    }
-
-    async fn unlock_op_heads(self, _: Context, token: u64) -> ApiResult<()> {
-        self.0.locks.lock().unwrap().remove(&token);
-        Ok(())
-    }
-
     async fn list_workspaces(
         self,
         _: Context,
         filter: WorkspaceFilter,
     ) -> ApiResult<Vec<WorkspaceInfo>> {
-        self.repository().workspaces(filter).await.map_err(other)
+        let listing = self.repository().list_workspaces(filter.clone());
+        let entries = futures::TryStreamExt::try_collect(listing).await;
+        Ok(filter.apply(entries.map_err(other)?))
     }
 
     async fn create_workspace(
@@ -496,8 +459,9 @@ impl<R: Served> RepositoryApi for Session<R> {
         ns: String,
         fmt: String,
         key: String,
-    ) -> ApiResult<Option<RecordId>> {
-        (self.repository().resolve(&ns, &fmt, &key).await).map_err(ApiError::other)
+    ) -> ApiResult<Option<ByteBuf>> {
+        let found = (self.repository().resolve(&ns, &fmt, &key).await).map_err(ApiError::other)?;
+        Ok(found.map(|id| ByteBuf::from(id.as_ref().to_vec())))
     }
 
     async fn reverse_alias(
@@ -505,8 +469,9 @@ impl<R: Served> RepositoryApi for Session<R> {
         _: Context,
         ns: String,
         fmt: String,
-        id: RecordId,
+        id: ByteBuf,
     ) -> ApiResult<Option<String>> {
+        let id = record::<R>(&id)?;
         (self.repository().reverse(&ns, &fmt, &id).await).map_err(ApiError::other)
     }
 
@@ -516,10 +481,11 @@ impl<R: Served> RepositoryApi for Session<R> {
         ns: String,
         fmt: String,
         key: String,
-        id: RecordId,
+        id: ByteBuf,
         reverse: bool,
     ) -> ApiResult<()> {
         self.gate()?;
+        let id = record::<R>(&id)?;
         let aliases = self.repository();
         if reverse {
             aliases.cache_reverse(&ns, &fmt, &key, &id).await

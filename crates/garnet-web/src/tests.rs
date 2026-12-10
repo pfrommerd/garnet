@@ -87,7 +87,10 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
     let path = format!("/revisions/{}", change.reverse_hex());
     let app = super::router(
         HOST.to_owned(),
-        super::Sources::Single(workspace.repo_loader().clone(), [1; 16].into()),
+        super::Sources::Single(
+            workspace.repo_loader().clone(),
+            crate::repository::WorkspaceId::test("test"),
+        ),
     );
     let page = request(&app, &path, StatusCode::OK).await;
     let mut remaining = page.as_str();
@@ -99,7 +102,7 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
             &app,
             &format!(
                 "{commit_path}?workspace={}",
-                garnet_core::WorkspaceId::from([1; 16])
+                crate::repository::WorkspaceId::test("test")
             ),
             StatusCode::OK,
         )
@@ -138,7 +141,7 @@ async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation
     .await;
 
     // The same URLs follow workspace refs across operations, but not commit IDs.
-    let ws = garnet_core::WorkspaceId::from([1; 16]);
+    let ws = crate::repository::WorkspaceId::test("test");
     for version in [&versions[0], &versions[2]] {
         let mut tx = repo.start_transaction();
         tx.repo_mut()
@@ -186,7 +189,10 @@ async fn selector_pages_and_filters_beyond_its_preload() {
     tx.commit("populate picker").await.unwrap();
     let app = super::router(
         HOST.into(),
-        super::Sources::Single(workspace.repo_loader().clone(), [1; 16].into()),
+        super::Sources::Single(
+            workspace.repo_loader().clone(),
+            crate::repository::WorkspaceId::test("test"),
+        ),
     );
     let first = request(&app, "/workspace-revisions", StatusCode::OK).await;
     assert_eq!(first.matches("class=\"revision-label\"").count(), 18);
@@ -255,11 +261,11 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     let tip = tx.commit("add files").await.unwrap();
     let id = commit.id().hex();
     let op = tip.op_id().hex();
-    let ws = garnet_core::WorkspaceId::from([1; 16]);
+    let ws = crate::repository::WorkspaceId::test("test");
     let loader = workspace.repo_loader().clone();
     let app = super::router(
         HOST.to_owned(),
-        super::Sources::Single(loader.clone(), [1; 16].into()),
+        super::Sources::Single(loader.clone(), crate::repository::WorkspaceId::test("test")),
     );
 
     let bookmark = request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;

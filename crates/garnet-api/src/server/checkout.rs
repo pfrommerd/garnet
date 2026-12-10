@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use garnet_core::{JjCheckout, JjId, LockedWorkingCopy as _, StateOf, WorkspaceId};
-use garnet_core::{WorkspaceFilter, WorkspaceInfo};
+use garnet_core::{JjCheckout, JjId, LockedWorkingCopy as _, StateOf};
+use garnet_store::WorkspaceId;
+use garnet_store::{WorkspaceFilter, WorkspaceInfo};
 use tarpc::context::Context;
 
 use super::{Mount, other};

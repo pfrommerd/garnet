@@ -1,8 +1,88 @@
 //! Binary IDs for the native search cache and socket protocol. SQL keys and
 //! page URLs are rendered as text only where they cross those boundaries.
-use garnet_core::{Id, Result};
+use garnet_core::{Id, Prefix, Result};
 use jj_lib::object_id::ObjectId as _;
 use serde::{Deserialize, Serialize};
+
+/// A prefix of one of these IDs. The alphabet only affects parsing and display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdPrefix<I, const REVERSE: bool = false> {
+    bytes: Vec<u8>,
+    digits: usize,
+    id: std::marker::PhantomData<fn() -> I>,
+}
+
+impl<I: Id, const REVERSE: bool> Prefix for IdPrefix<I, REVERSE> {
+    fn from_bytes(bytes: &[u8], digits: usize) -> garnet_core::Result<Self> {
+        if digits > I::LENGTH * 2
+            || bytes.len() != digits.div_ceil(2)
+            || (digits % 2 != 0 && bytes.last().is_some_and(|b| b & 15 != 0))
+        {
+            return Err("invalid binary ID prefix".into());
+        }
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            digits,
+            id: std::marker::PhantomData,
+        })
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn digits(&self) -> usize {
+        self.digits
+    }
+}
+
+impl<I: Id, const REVERSE: bool> std::str::FromStr for IdPrefix<I, REVERSE> {
+    type Err = garnet_core::Error;
+
+    fn from_str(text: &str) -> garnet_core::Result<Self> {
+        if text.is_empty() {
+            return Err("empty ID prefix".into());
+        }
+        if text.len() > I::LENGTH * 2 {
+            return Err("ID prefix is too long".into());
+        }
+        let prefix = if REVERSE {
+            jj_lib::object_id::HexPrefix::try_from_reverse_hex(text.to_ascii_lowercase())
+        } else {
+            jj_lib::object_id::HexPrefix::try_from_hex(text)
+        }
+        .ok_or("invalid ID prefix")?;
+        Self::from_bytes(prefix.min_prefix_bytes(), text.len())
+    }
+}
+
+impl<I, const REVERSE: bool> std::fmt::Display for IdPrefix<I, REVERSE> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prefix = jj_lib::object_id::HexPrefix::from_bytes(&self.bytes);
+        let text = if REVERSE {
+            prefix.reverse_hex()
+        } else {
+            prefix.hex()
+        };
+        f.write_str(&text[..self.digits])
+    }
+}
+
+impl<I, const REVERSE: bool> serde::Serialize for IdPrefix<I, REVERSE> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        (&self.bytes, self.digits).serialize(serializer)
+    }
+}
+
+impl<'de, I: Id, const REVERSE: bool> serde::Deserialize<'de> for IdPrefix<I, REVERSE> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let (bytes, digits) = <(Vec<u8>, usize) as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_bytes(&bytes, digits).map_err(serde::de::Error::custom)
+    }
+}
 
 macro_rules! search_id {
     ($name:ident, $jj:ident, $len:expr, $parse:ident, $render:ident, $reverse:literal) => {
@@ -13,7 +93,7 @@ macro_rules! search_id {
         pub struct $name([u8; $len]);
 
         impl Id for $name {
-            type Prefix = garnet_core::IdPrefix<Self, $reverse>;
+            type Prefix = IdPrefix<Self, $reverse>;
             const LENGTH: usize = $len;
         }
         impl $name {
@@ -62,7 +142,7 @@ search_id!(
 pub struct SearchOperationId([u8; 64]);
 
 impl Id for SearchOperationId {
-    type Prefix = garnet_core::IdPrefix<Self, false>;
+    type Prefix = IdPrefix<Self, false>;
     const LENGTH: usize = 64;
 }
 impl SearchOperationId {
@@ -107,7 +187,6 @@ impl<'de> Deserialize<'de> for SearchOperationId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garnet_core::Prefix as _;
 
     #[test]
     fn prefixes_hold_binary_digits_not_the_display_alphabet() {

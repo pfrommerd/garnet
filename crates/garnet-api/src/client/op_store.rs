@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use garnet_store::ids::{Operation, OperationId, ViewId};
-use jj_lib::object_id::HexPrefix;
 use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::OpStoreResult;
 use jj_lib::op_store::View;
@@ -78,9 +77,9 @@ impl garnet_core::OperationStore for DaemonOpStore {
 
     async fn resolve_operation_id_prefix(
         &self,
-        prefix: &HexPrefix,
+        prefix: &<OperationId as garnet_core::Id>::Prefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
-        let hex = prefix.hex();
+        let hex = crate::wire::WirePrefix::of(prefix);
         let found =
             self.conn
                 .call(move |client, ctx| async move {

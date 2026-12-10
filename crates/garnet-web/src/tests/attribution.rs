@@ -107,7 +107,10 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
     let id = tip.id().hex();
     let app = crate::router(
         HOST.into(),
-        crate::Sources::Single(workspace.repo_loader().clone(), [1; 16].into()),
+        crate::Sources::Single(
+            workspace.repo_loader().clone(),
+            crate::repository::WorkspaceId::test("test"),
+        ),
     );
 
     let history = request(&app, &format!("/history/{id}"), StatusCode::OK).await;

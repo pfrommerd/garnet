@@ -21,7 +21,9 @@ async fn issue_ids(
     query: &Query,
 ) -> Result<std::collections::BTreeSet<String>> {
     let engine = app_context::<Sources>(cx).workspace_search(&links.workspace)?;
-    garnet_issues::matching_ids(&engine, &links.id, query)
+    let revision: garnet_search::SearchCommitId =
+        (links.id.parse()).map_err(|e: garnet_core::Error| bad_request(e.to_string()))?;
+    garnet_issues::matching_ids(engine.host.as_ref(), engine.workspace, revision, query)
         .await
         .map_err(|e| bad_request(e.to_string()).into())
 }

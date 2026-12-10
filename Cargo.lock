@@ -1838,7 +1838,7 @@ dependencies = [
  "futures",
  "garnet-acl",
  "garnet-core",
- "garnet-store",
+ "garnet-helpers",
  "jj-lib",
  "kdl",
  "png",
@@ -1893,7 +1893,9 @@ dependencies = [
  "garnet-core",
  "garnet-daemon",
  "garnet-git",
+ "garnet-helpers",
  "garnet-issues",
+ "garnet-search",
  "garnet-store",
  "garnet-web",
  "globset",
@@ -1959,6 +1961,7 @@ dependencies = [
  "garnet-api",
  "garnet-core",
  "garnet-fuse",
+ "garnet-helpers",
  "garnet-search",
  "garnet-store",
  "jj-lib",
@@ -2008,13 +2011,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "garnet-helpers"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "garnet-core",
+ "jj-lib",
+ "serde",
+]
+
+[[package]]
 name = "garnet-issues"
 version = "0.1.0"
 dependencies = [
  "futures",
  "garnet-core",
- "garnet-search",
- "garnet-store",
+ "garnet-helpers",
  "jj-lib",
  "type-safe-id",
 ]
@@ -2058,6 +2070,7 @@ dependencies = [
  "fastcdc",
  "futures",
  "garnet-core",
+ "garnet-helpers",
  "garnet-search",
  "gix-hash 0.29.0",
  "gix-object 0.67.0",
@@ -2090,10 +2103,10 @@ dependencies = [
  "futures",
  "garnet-agents",
  "garnet-core",
+ "garnet-helpers",
  "garnet-issues",
  "garnet-markdown",
  "garnet-search",
- "garnet-store",
  "jj-lib",
  "regex",
  "serde",

@@ -4063,9 +4063,9 @@ impl<'a> CliRunner<'a> {
         };
         let maybe_workspace_loader = if let Some(selector) = &args.global_args.workspace {
             let loader = maybe_workspace_loader?;
-            let entries = pollster::block_on(loader.list(garnet_core::WorkspaceFilter::All))
+            let entries = pollster::block_on(loader.list(garnet_store::WorkspaceFilter::All))
                 .map_err(user_error)?;
-            let id = garnet_core::WorkspaceInfo::resolve(&entries, selector)
+            let id = garnet_store::WorkspaceInfo::resolve(&entries, selector)
                 .map_err(user_error)?
                 .filter(|id| {
                     entries

@@ -11,7 +11,11 @@ pub struct GitBridge<R> {
     pub(crate) objects: Arc<R>,
     path: PathBuf,
 }
-impl<R: garnet_store::native::NativeBackend + garnet_core::AliasStore> GitBridge<R> {
+impl<
+    R: garnet_store::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = garnet_store::RecordId>,
+> GitBridge<R>
+{
     pub fn from_repository(path: &Path, store: Arc<Store>, objects: Arc<R>) -> Self {
         Self {
             objects,

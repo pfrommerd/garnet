@@ -24,12 +24,8 @@ pub enum Page {
         more: bool,
     },
 }
-/// Search one workspace. Without `operation`, the revset is resolved at the
-/// workspace's head when the stream is first polled.
-pub trait Search: Send + Sync {
-    fn search(&self, operation: Option<SearchOperationId>, query: SearchQuery) -> Results<'_>;
-}
-/// Bounded transport batches. Consumers use `Search`; the RPC need not hold a connection open.
+/// A search answered in bounded pages, so that a transport need not hold a
+/// request open. [`stream`] turns the pages into events.
 #[async_trait]
 pub trait Batches: Send + Sync {
     async fn batch(
@@ -38,59 +34,45 @@ pub trait Batches: Send + Sync {
         query: SearchQuery,
     ) -> garnet_core::Result<Page>;
 }
-impl<B: Batches> Search for B {
-    fn search(&self, mut operation: Option<SearchOperationId>, mut q: SearchQuery) -> Results<'_> {
-        Box::pin(async_stream::try_stream! {
-            let mut announced = false;
-            let mut waiting = false;
-            loop {
-                // Every batch after the first is resolved where the first was.
-                match self.batch(operation, q.clone()).await? {
-                    Page::Indexing { operation: at } => {
-                        operation = Some(at);
-                        if !waiting {
-                            waiting = true;
-                            announced = true;
-                            yield Event::Indexing { operation: at };
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+/// The event stream of a search answered a page at a time. Without
+/// `operation`, the revset is resolved where the first page was, and every
+/// later page at the same place.
+pub fn stream<'a, B: Batches + ?Sized>(
+    batches: &'a B,
+    mut operation: Option<SearchOperationId>,
+    mut q: SearchQuery,
+) -> Results<'a> {
+    Box::pin(async_stream::try_stream! {
+        let mut announced = false;
+        let mut waiting = false;
+        loop {
+            // Every batch after the first is resolved where the first was.
+            match batches.batch(operation, q.clone()).await? {
+                Page::Indexing { operation: at } => {
+                    operation = Some(at);
+                    if !waiting {
+                        waiting = true;
+                        announced = true;
+                        yield Event::Indexing { operation: at };
                     }
-                    Page::Ready { operation: at, hits, more } => {
-                        operation = Some(at);
-                        waiting = false;
-                        if !announced {
-                            announced = true;
-                            yield Event::Snapshot { operation: at };
-                        }
-                        q.offset = (q.offset.checked_add(hits.len() as u32))
-                            .ok_or("search offset overflow")?;
-                        for hit in hits { yield Event::Hit(hit); }
-                        if !more {
-                            yield Event::Complete { operation: at };
-                            break;
-                        }
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+                Page::Ready { operation: at, hits, more } => {
+                    operation = Some(at);
+                    waiting = false;
+                    if !announced {
+                        announced = true;
+                        yield Event::Snapshot { operation: at };
+                    }
+                    q.offset = (q.offset.checked_add(hits.len() as u32))
+                        .ok_or("search offset overflow")?;
+                    for hit in hits { yield Event::Hit(hit); }
+                    if !more {
+                        yield Event::Complete { operation: at };
+                        break;
                     }
                 }
             }
-        })
-    }
-}
-
-use garnet_core::WorkspaceId;
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub enum Heads {
-    Workspace(WorkspaceId),
-}
-
-impl From<WorkspaceId> for Heads {
-    fn from(id: WorkspaceId) -> Self {
-        Self::Workspace(id)
-    }
-}
-impl Heads {
-    pub fn id(self) -> WorkspaceId {
-        match self {
-            Self::Workspace(id) => id,
         }
-    }
+    })
 }

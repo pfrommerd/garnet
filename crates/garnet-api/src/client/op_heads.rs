@@ -3,12 +3,9 @@
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use garnet_core::{
-    CreateMode, HeadSubscription, WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager,
-    WorkspaceStream,
-};
+use garnet_core::{CreateMode, HeadSubscription, WorkspaceManager};
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceStream};
 use jj_lib::op_heads_store::OpHeadsStoreError;
-use jj_lib::op_heads_store::OpHeadsStoreLock;
 
 use crate::STORE_NAME;
 use crate::client::RepoConnection;
@@ -20,22 +17,6 @@ use garnet_store::ids;
 pub struct DaemonOpHeadsStore {
     conn: Arc<RepoConnection>,
     workspace: WorkspaceId,
-}
-
-/// The server holds the log's lock for this connection until told otherwise.
-struct RemoteLock {
-    conn: Arc<RepoConnection>,
-    token: u64,
-}
-
-impl OpHeadsStoreLock for RemoteLock {}
-
-impl Drop for RemoteLock {
-    fn drop(&mut self) {
-        let token = self.token;
-        self.conn
-            .send(move |client, ctx| async move { client.unlock_op_heads(ctx, token).await });
-    }
 }
 
 impl DaemonOpHeadsStore {
@@ -74,19 +55,6 @@ impl garnet_core::HeadLog for DaemonOpHeadsStore {
             .await
             .map_err(|err| OpHeadsStoreError::Read(err.into()))?;
         Ok(heads.iter().map(|id| id.operation().into()).collect())
-    }
-
-    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        let workspace = self.workspace;
-        let token = self
-            .conn
-            .call(move |client, ctx| async move { client.lock_op_heads(ctx, workspace).await })
-            .await
-            .map_err(|err| OpHeadsStoreError::Lock(err.into()))?;
-        Ok(Box::new(RemoteLock {
-            conn: self.conn.clone(),
-            token,
-        }))
     }
 
     async fn subscribe(&self) -> garnet_core::Result<Option<HeadSubscription>> {

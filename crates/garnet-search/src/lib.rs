@@ -5,11 +5,12 @@ mod ingest;
 mod query;
 #[cfg(test)]
 mod scale_test;
+mod store;
 use async_trait::async_trait;
 mod types;
 use garnet_core::Result;
 use garnet_core::revset::{JjRevsets, JjSelection, ResolvedRevset as _, RevsetEvaluator as _};
-pub use ids::{SearchChangeId, SearchCommitId, SearchOperationId};
+pub use ids::{IdPrefix, SearchChangeId, SearchCommitId, SearchOperationId};
 use ingest::{Level, Source};
 use std::{
     collections::HashMap,
@@ -17,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub use store::{SearchIndex, typed, untyped};
 pub use types::*;
 type RawHeadHandle = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
 use jj_lib::revset::{GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, RevsetExpression};
@@ -59,15 +61,9 @@ impl Index {
     }
     /// Search the workspace `heads` belongs to. `loader` reads the repository
     /// those heads refer to; any of its operations can be searched.
-    pub fn bind(
-        self: &Arc<Self>,
-        scope: Heads,
-        heads: RawHeadHandle,
-        loader: RepoLoader,
-    ) -> Arc<Bound> {
+    pub fn bind(self: &Arc<Self>, heads: RawHeadHandle, loader: RepoLoader) -> Arc<Bound> {
         Arc::new(Bound {
             index: self.clone(),
-            scope,
             heads,
             loader,
         })
@@ -175,15 +171,17 @@ async fn view(loader: &RepoLoader, operation: &OperationId) -> Result<JjRevsets>
     Ok(JjRevsets::new(loader.load_at(&operation).await?))
 }
 
+/// The index on one workspace's head log.
 pub struct Bound {
     index: Arc<Index>,
-    scope: Heads,
     heads: RawHeadHandle,
     loader: RepoLoader,
 }
 impl Bound {
-    pub fn scope(&self) -> Heads {
-        self.scope
+    /// Search the workspace. Without `operation`, the revset is resolved at
+    /// the workspace's head when the stream is first polled.
+    pub fn search(&self, operation: Option<SearchOperationId>, query: SearchQuery) -> Results<'_> {
+        stream(self, operation, query)
     }
     async fn operation(&self, explicit: Option<SearchOperationId>) -> Result<OperationId> {
         if let Some(id) = explicit {
@@ -199,7 +197,7 @@ impl Bound {
 #[async_trait]
 impl Batches for Bound {
     async fn batch(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Result<Page> {
-        if !q.search_files && !q.search_text {
+        if !q.search_files && !q.search_commits {
             return Err("search files, commit descriptions, or both".into());
         }
         let operation = self.operation(operation).await?;

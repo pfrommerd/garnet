@@ -3,11 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::{WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceStream};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use garnet_core::{
-    CreateMode, Result, WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager,
-    WorkspaceManagerExt as _, WorkspaceStream,
-};
+use garnet_core::{CreateMode, Result, WorkspaceManager};
 use sha2::{Digest as _, Sha256};
 
 use crate::Remote;
@@ -129,12 +127,12 @@ impl WorkspaceManager for ObjectWorkspaceProvider {
     }
 
     async fn open_workspace(&self, id: WorkspaceId) -> Result<Arc<S3OpHeadsStore>> {
-        self.require_workspace(id).await?;
+        (self.workspace(id).await?).ok_or(garnet_core::WorkspaceNotFound(id))?;
         Ok(self.bind(workspace_log(&id.to_string())))
     }
 
     async fn abandon_workspace(&self, id: WorkspaceId) -> Result<()> {
-        let info = self.require_workspace(id).await?;
+        let info = (self.workspace(id).await?).ok_or(garnet_core::WorkspaceNotFound(id))?;
         if !self
             .io
             .put_if_absent(&format!("workspaces/{id}/abandoned"), bytes::Bytes::new())

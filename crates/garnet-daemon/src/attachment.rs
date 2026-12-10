@@ -9,11 +9,11 @@ use garnet_api::server::Identity;
 use garnet_api::wire::{ApiError, ApiResult};
 use garnet_core::{
     CompositeRepository, HeadSubscription, HeadsHandle, Jj, RepositoryExt as _, RoutedWorkspaces,
-    WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager as _, WorkspaceManagerExt as _,
+    WorkspaceManager as _,
 };
-use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::workspaces::{ObjectWorkspaceProvider, SecondaryWorkspaceStores};
 use garnet_store::{S3Aliases, S3Backend, S3OpStore};
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
@@ -61,13 +61,23 @@ pub(crate) type RoutedRepository = CompositeRepository<
     Catalog,
     S3Aliases,
     garnet_store::index::LocalGraphIndexStore,
-    garnet_store::data_index::LocalDataIndexStore<Catalog>,
+    Search,
+>;
+/// Search over a store's objects, for the workspaces of both catalogs.
+pub(crate) type Search = garnet_search::SearchIndex<
+    S3Backend,
+    S3OpStore,
+    garnet_store::index::LocalGraphIndexStore,
+    Catalog,
 >;
 
 /// One store as a mount sees it: its objects and operations, and both the
 /// store's catalog and the mount's local one.
 pub(crate) struct Workspaces {
-    pub repository: Arc<ObjectStoreRepository>,
+    /// Where the store is.
+    pub url: String,
+    /// Where its local state is kept.
+    pub state: PathBuf,
     pub(crate) repo: Arc<RoutedRepository>,
 }
 impl std::ops::Deref for Workspaces {
@@ -98,23 +108,33 @@ pub(crate) fn open_routed(
     state: &Path,
     secondary: &SecondaryWorkspaceStores,
 ) -> garnet_core::Result<Arc<Workspaces>> {
-    let repository = Arc::new(ObjectStoreRepository::from_url(url, state)?);
+    let store = garnet_store::open(url, state)?;
     let catalog = RoutedWorkspaces::new(
-        repository.repo.workspaces.clone(),
+        store.workspaces.clone(),
         secondary.for_repository(url, state)?,
     );
-    let repo = &repository.repo;
-    let data_index = Arc::new(repo.data_index.with_catalog(catalog.clone()));
-    Ok(Arc::new(Workspaces {
-        repo: Arc::new(CompositeRepository::new(
-            repo.backend.clone(),
-            repo.operations.clone(),
-            catalog,
-            repo.aliases.clone(),
-            repo.graph_index.clone(),
-            data_index,
+    // Revsets are resolved as jj's defaults configure them, whoever asks.
+    let defaults = UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )?;
+    let search = Search::new(
+        Arc::new(garnet_search::Index::new(
+            &garnet_store::repository::search_dir(url, state),
         )),
-        repository: repository.clone(),
+        catalog.clone(),
+        store.backend.clone(),
+        store.operations.clone(),
+        store.graph_index.clone(),
+        defaults,
+    );
+    let repo = store
+        .with_workspaces(catalog)
+        .with_data_index(Arc::new(search));
+    Ok(Arc::new(Workspaces {
+        url: url.to_owned(),
+        state: state.to_owned(),
+        repo: Arc::new(repo),
     }))
 }
 
@@ -142,8 +162,7 @@ pub(crate) async fn prepare(
     require_single_head: bool,
     revision: Option<String>,
 ) -> garnet_core::Result<Prepared> {
-    let repository = &workspaces.repository;
-    let state = repository.state_dir().canonicalize()?;
+    let state = workspaces.state.canonicalize()?;
     let checkout = Some((WorkspaceName::DEFAULT, mount));
     let (heads, loader): (HeadsHandle, RepoLoader) = match &info {
         Some(info) => {
@@ -242,7 +261,7 @@ pub(crate) async fn prepare(
     })
     .await??;
     let identity = Identity {
-        store_url: repository.live_url().to_owned(),
+        store_url: workspaces.url.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         cache_key: sha2::Sha256::digest(state.as_os_str().as_encoded_bytes()).into(),
     };
@@ -307,17 +326,21 @@ impl MountState {
         self.record(true).await
     }
 
-    /// Snapshots as [`Self::snapshot`] does. A command that has snapshotted
-    /// expects the working copy to stay as it is until its own checkout, so
-    /// with `wait_for_commands` this waits until none is under way.
-    async fn record(self: &Arc<Self>, wait_for_commands: bool) -> garnet_core::Result<()> {
+    /// Snapshots as [`Self::snapshot`] does, unless the working-copy lock is
+    /// held: whoever holds it is snapshotting or checking out the files
+    /// already, and may be the one asking.
+    pub async fn snapshot_if_free(self: &Arc<Self>) -> garnet_core::Result<()> {
+        self.record(false).await
+    }
+
+    async fn record(self: &Arc<Self>, wait_for_lock: bool) -> garnet_core::Result<()> {
         // A task of its own, so that a caller that goes away (a cancelled
         // request, say) does not abandon a snapshot half way.
         let mount = self.clone();
-        tokio::spawn(async move { mount.record_now(wait_for_commands).await }).await?
+        tokio::spawn(async move { mount.record_now(wait_for_lock).await }).await?
     }
 
-    async fn record_now(&self, wait_for_commands: bool) -> garnet_core::Result<()> {
+    async fn record_now(&self, wait_for_lock: bool) -> garnet_core::Result<()> {
         let shared = self.active.read().unwrap().clone();
         if shared.detached {
             return Ok(());
@@ -330,10 +353,13 @@ impl MountState {
         }
         {
             let copy = &shared.working_copy;
-            let _lock = if wait_for_commands {
-                copy.guard_when_idle(crate::snapshot::SESSION).await
+            let _lock = if wait_for_lock {
+                copy.guard(crate::snapshot::SESSION).await
             } else {
-                copy.guard(crate::snapshot::SWITCH_SESSION).await
+                match copy.try_guard(crate::snapshot::READ_SESSION) {
+                    Some(lock) => lock,
+                    None => return Ok(()),
+                }
             };
             let _turn = self.snapshots.lock().await;
             let _requests = shared.access.read().await;
@@ -355,7 +381,7 @@ impl MountState {
 
     fn selected_store(&self, old: &Shared, store: Option<String>) -> ApiResult<Arc<Workspaces>> {
         Ok(match store {
-            Some(url) if url == self.workspaces.repository.live_url() => self.workspaces.clone(),
+            Some(url) if url == self.workspaces.url => self.workspaces.clone(),
             Some(url) => {
                 open_routed(&url, &self.state_path(&url), &self.secondary).map_err(other)?
             }
@@ -376,9 +402,10 @@ impl MountState {
         }
         let workspaces = self.selected_store(old, store)?;
         let info = workspaces
-            .require_workspace(workspace)
+            .workspace(workspace)
             .await
-            .map_err(other)?;
+            .map_err(other)?
+            .ok_or_else(|| other(garnet_core::WorkspaceNotFound(workspace).into()))?;
         let prepared = prepare(
             &self.settings,
             &self.mount,
@@ -399,10 +426,8 @@ impl MountState {
         prepared: Prepared,
         abandon: Option<WorkspaceId>,
     ) -> ApiResult<()> {
-        // What was written to the old workspace stays with it. The command
-        // asking for the switch is itself under way, so do not wait for
-        // commands to finish.
-        self.record(false).await.map_err(other)?;
+        // What was written to the old workspace stays with it.
+        self.record(true).await.map_err(other)?;
         // Serialize with checkout/snapshot and briefly deny new work through
         // the old connection. No old tree reads are needed to replace it.
         let _lock = old.working_copy.guard(INTERNAL).await;
@@ -467,10 +492,10 @@ impl MountState {
         if !self.current(active) {
             return Err(ApiError::WorkspaceChanged);
         }
-        self.selected_store(active, store)?
-            .workspaces(filter)
-            .await
-            .map_err(other)
+        let store = self.selected_store(active, store)?;
+        let entries =
+            futures::TryStreamExt::try_collect(store.list_workspaces(filter.clone())).await;
+        Ok(filter.apply(entries.map_err(other)?))
     }
 
     pub fn follow(
@@ -570,8 +595,8 @@ async fn refresh(mount: &MountState, attachment: &Arc<Shared>) -> garnet_core::R
             return Ok(());
         };
         // A command publishes its op before checking out the new working
-        // copy. Following that notification in between races its checkout.
-        let _lock = attachment.working_copy.guard_when_idle(FOLLOW).await;
+        // copy. Following that in between checks out the same commit first.
+        let _lock = attachment.working_copy.guard(FOLLOW).await;
         if !mount.current(attachment) {
             return Ok(());
         }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
 use garnet_core::data_index::DataIndexStore as _;
-use garnet_core::{JjId as _, RepositoryExt as _, WorkspaceId};
+use garnet_core::{HeadLog, JjId, RepositoryExt, WorkspaceManager};
 use garnet_search::{Results, SearchChangeId, SearchCommitId, SearchOperationId, SearchQuery};
 use jj_lib::backend::{
     BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
@@ -18,12 +18,37 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OpStoreError, OperationId, RefTarget};
 use jj_lib::operation::Operation;
 
-pub(crate) fn workspace_id(key: &str) -> Result<WorkspaceId> {
-    key.parse()
-        .map_err(|_| bad_request("invalid workspace").into())
+/// A workspace as pages and URLs name it: the text of its id. What ids look
+/// like is up to the repository behind the browser.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct WorkspaceId(Arc<str>);
+
+impl WorkspaceId {
+    fn of(id: impl std::fmt::Display) -> Self {
+        Self(id.to_string().into())
+    }
+    #[cfg(test)]
+    pub(crate) fn test(key: &str) -> Self {
+        Self(key.into())
+    }
 }
-fn workspace_key(id: WorkspaceId) -> String {
+impl std::fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+/// A catalog entry, with its id as pages name it.
+pub(crate) type WorkspaceInfo = garnet_core::WorkspaceInfo<WorkspaceId>;
+
+fn workspace_key(id: &WorkspaceId) -> String {
     id.to_string()
+}
+
+/// The working-copy commit a view records. A Garnet workspace has one
+/// working copy, under jj's default name.
+pub(crate) fn working_copy_commit(view: &jj_lib::op_store::View) -> Option<&CommitId> {
+    view.wc_commit_ids
+        .get(jj_lib::ref_name::WorkspaceName::DEFAULT)
 }
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
@@ -39,10 +64,8 @@ pub(crate) type Result<T> = topcoat::Result<T>;
 use futures::future::BoxFuture;
 use garnet_agents::{Attribution, Roster};
 use garnet_core::graph_index::{GraphIndex as _, Origin};
-use garnet_core::{WorkspaceFilter, WorkspaceInfo, WorkspaceManagerExt as _};
-use garnet_store::checkout_edit::{Edit, Updated};
-use garnet_store::file_edit::{FileEdit, Saved};
-use garnet_store::session::{Heads, Session};
+use garnet_helpers::{CheckoutEdit, Updated};
+use garnet_helpers::{FileEdit, Saved};
 use jj_lib::backend::BackendResult;
 use jj_lib::settings::UserSettings;
 
@@ -58,36 +81,78 @@ async fn names(
         .await
 }
 
-/// The session behind the browser with its type erased. Pages are plain
-/// functions registered with the router, so they cannot carry a type parameter.
+/// The workspace ids of host `H`.
+type IdOf<H> = <<H as Host>::Repository as WorkspaceManager>::WorkspaceId;
+
+/// Whoever opened the repository the browser shows. The browser is generic
+/// over it: which store the repository is kept in, and how it is reached, is
+/// the host's business.
+pub trait Host: Send + Sync + 'static {
+    type Repository: RepositoryExt
+        + WorkspaceManager<Heads: HeadLog<OperationId: JjId<OperationId>>>;
+
+    fn repository(&self) -> &Arc<Self::Repository>;
+    /// The workspace shown when a page names none.
+    fn current_workspace(&self) -> Option<IdOf<Self>>;
+    /// jj's loader over the heads of `workspace`.
+    fn loader(
+        &self,
+        settings: &UserSettings,
+        workspace: IdOf<Self>,
+    ) -> garnet_core::Result<RepoLoader>;
+    /// A jj object store that belongs to no workspace.
+    fn import_store(&self, settings: &UserSettings) -> garnet_core::Result<Arc<Store>>;
+    /// Publish an empty workspace.
+    fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> impl Future<Output = garnet_core::Result<garnet_core::WorkspaceInfo<IdOf<Self>>>>;
+    /// Publish a workspace at the heads of `source`.
+    fn fork(
+        &self,
+        name: String,
+        source: IdOf<Self>,
+    ) -> impl Future<Output = garnet_core::Result<garnet_core::WorkspaceInfo<IdOf<Self>>>>;
+    /// When the change `commit` records was made. A store that takes in
+    /// commits made elsewhere may know of a time before it wrote them.
+    fn change_time(&self, commit: &Commit) -> Timestamp {
+        commit.committer().timestamp
+    }
+}
+
+/// The host with its types erased. Pages are plain functions registered with
+/// the router, so they cannot carry a type parameter.
 #[async_trait::async_trait(?Send)]
-pub(crate) trait Host: Send + Sync {
-    /// The workspace the repository was opened on, shown when a page names none.
+pub(crate) trait AnyHost: Send + Sync {
+    /// The workspace `key` names, if it is the text of an id.
+    fn workspace_id(&self, key: &str) -> Option<WorkspaceId>;
+    /// The workspace shown when a page names none.
     fn current_workspace(&self) -> Option<WorkspaceId>;
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> garnet_core::Result<RepoLoader>;
+    fn loader(
+        &self,
+        settings: &UserSettings,
+        workspace: WorkspaceId,
+    ) -> garnet_core::Result<RepoLoader>;
     fn import_store(&self, settings: &UserSettings) -> garnet_core::Result<Arc<Store>>;
     fn attribute<'a>(
         &'a self,
         roster: &'a Roster,
         commit: &'a Commit,
     ) -> BoxFuture<'a, garnet_core::Result<Attribution>>;
-    async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>>;
+    /// The whole catalog in presentation order.
+    async fn list(&self) -> garnet_core::Result<Vec<WorkspaceInfo>>;
     async fn create_workspace(
         &self,
         settings: &UserSettings,
         name: String,
     ) -> garnet_core::Result<WorkspaceInfo>;
-    async fn fork(
-        &self,
-        settings: &UserSettings,
-        name: String,
-        source: WorkspaceId,
-    ) -> garnet_core::Result<WorkspaceInfo>;
+    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo>;
     async fn edit_checkout(
         &self,
         settings: &UserSettings,
         workspace: WorkspaceId,
-        edit: Edit,
+        edit: CheckoutEdit,
     ) -> garnet_core::Result<Updated>;
     async fn edit_file(
         &self,
@@ -103,51 +168,73 @@ pub(crate) trait Host: Send + Sync {
     ) -> Results<'_>;
     /// Where each entry of `dir` last changed, as of `commit`.
     async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins>;
+    fn change_time(&self, commit: &Commit) -> Timestamp;
+}
+
+/// The host's own id for the workspace pages call `key`.
+fn id_of<H: Host>(key: &WorkspaceId) -> garnet_core::Result<IdOf<H>> {
+    key.0.parse().map_err(|_| "invalid workspace".into())
+}
+
+fn entry<Id: std::fmt::Display>(info: garnet_core::WorkspaceInfo<Id>) -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: WorkspaceId::of(info.id),
+        name: info.name,
+        reachable: info.reachable,
+    }
 }
 
 #[async_trait::async_trait(?Send)]
-impl<S: Session> Host for S {
-    fn current_workspace(&self) -> Option<WorkspaceId> {
-        Session::current_workspace(self)
+impl<H: Host> AnyHost for H {
+    fn workspace_id(&self, key: &str) -> Option<WorkspaceId> {
+        // An id is named by its own rendering, whatever else parses to it.
+        let id: IdOf<H> = key.parse().ok()?;
+        Some(WorkspaceId::of(id))
     }
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> garnet_core::Result<RepoLoader> {
-        Session::loader(self, settings, heads)
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        Host::current_workspace(self).map(WorkspaceId::of)
+    }
+    fn loader(
+        &self,
+        settings: &UserSettings,
+        workspace: WorkspaceId,
+    ) -> garnet_core::Result<RepoLoader> {
+        Host::loader(self, settings, id_of::<H>(&workspace)?)
     }
     fn import_store(&self, settings: &UserSettings) -> garnet_core::Result<Arc<Store>> {
-        Session::import_store(self, settings)
+        Host::import_store(self, settings)
     }
     fn attribute<'a>(
         &'a self,
         roster: &'a Roster,
         commit: &'a Commit,
     ) -> BoxFuture<'a, garnet_core::Result<Attribution>> {
-        Box::pin(roster.attribute(commit, Some(self.repository().as_ref())))
+        Box::pin(roster.attribute(commit, self.repository().as_ref()))
     }
-    async fn list(&self, filter: WorkspaceFilter) -> garnet_core::Result<Vec<WorkspaceInfo>> {
-        self.repository().workspaces(filter).await
+    async fn list(&self) -> garnet_core::Result<Vec<WorkspaceInfo>> {
+        let all = garnet_core::WorkspaceFilter::All;
+        let listing = self.repository().list_workspaces(all.clone());
+        let entries = all.apply(listing.try_collect().await?);
+        Ok(entries.into_iter().map(entry).collect())
     }
     async fn create_workspace(
         &self,
         settings: &UserSettings,
         name: String,
     ) -> garnet_core::Result<WorkspaceInfo> {
-        Session::create_workspace(self, settings, name).await
+        Ok(entry(Host::create_workspace(self, settings, name).await?))
     }
-    async fn fork(
-        &self,
-        settings: &UserSettings,
-        name: String,
-        source: WorkspaceId,
-    ) -> garnet_core::Result<WorkspaceInfo> {
-        Session::fork(self, settings, name, source).await
+    async fn fork(&self, name: String, source: WorkspaceId) -> garnet_core::Result<WorkspaceInfo> {
+        Ok(entry(Host::fork(self, name, id_of::<H>(&source)?).await?))
     }
     async fn edit_checkout(
         &self,
         settings: &UserSettings,
         workspace: WorkspaceId,
-        edit: Edit,
+        edit: CheckoutEdit,
     ) -> garnet_core::Result<Updated> {
-        Session::edit_checkout(self, settings, workspace, edit).await
+        let loader = Host::loader(self, settings, id_of::<H>(&workspace)?)?;
+        edit.apply(&loader).await
     }
     async fn edit_file(
         &self,
@@ -155,7 +242,9 @@ impl<S: Session> Host for S {
         workspace: WorkspaceId,
         edit: FileEdit,
     ) -> garnet_core::Result<Saved> {
-        Session::edit_file(self, settings, workspace, edit).await
+        let loader = Host::loader(self, settings, id_of::<H>(&workspace)?)?;
+        edit.apply_through(&loader, self.repository().as_ref())
+            .await
     }
     fn search(
         &self,
@@ -163,6 +252,10 @@ impl<S: Session> Host for S {
         operation: Option<SearchOperationId>,
         q: SearchQuery,
     ) -> Results<'_> {
+        let workspace = match id_of::<H>(&workspace) {
+            Ok(workspace) => workspace,
+            Err(err) => return futures::stream::once(std::future::ready(Err(err))).boxed(),
+        };
         let query = q.try_map_commit(|id| Ok::<_, std::convert::Infallible>(from_jj(id.into_jj())));
         let Ok(query) = query;
         self.repository()
@@ -181,31 +274,54 @@ impl<S: Session> Host for S {
             .boxed()
     }
     async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins> {
-        let at = garnet_core::JjId::from_jj(commit.id().clone());
+        let at = JjId::from_jj(commit.id().clone());
         let index = self.repository().root_index().await?;
         let changes = (index.last_changes_in(&at, dir, Origin::Path, None))
-            .map_ok(|(name, id)| (name, garnet_core::JjId::into_jj(id)));
+            .map_ok(|(name, id)| (name, JjId::into_jj(id)));
         Ok(names(changes).await?)
+    }
+    fn change_time(&self, commit: &Commit) -> Timestamp {
+        Host::change_time(self, commit)
     }
 }
 
+/// One workspace of the repository behind the browser, to search.
 pub(crate) struct RepositorySearch {
-    host: Arc<dyn Host>,
-    workspace: WorkspaceId,
+    pub host: Arc<dyn AnyHost>,
+    pub workspace: WorkspaceId,
 }
 fn from_jj<J, T: garnet_core::JjId<J>>(id: J) -> T {
     T::from_jj(id)
 }
 
-impl garnet_search::Search for RepositorySearch {
-    fn search(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Results<'_> {
-        self.host.search(self.workspace, operation, q)
+impl RepositorySearch {
+    pub fn search(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Results<'_> {
+        self.host.search(self.workspace.clone(), operation, q)
+    }
+}
+
+/// The erased repository is searched in the ids pages and URLs carry.
+impl
+    garnet_core::data_index::DataIndexStore<
+        WorkspaceId,
+        SearchOperationId,
+        SearchCommitId,
+        SearchChangeId,
+    > for dyn AnyHost
+{
+    fn search(
+        &self,
+        workspace: WorkspaceId,
+        operation: Option<SearchOperationId>,
+        q: SearchQuery,
+    ) -> Results<'_> {
+        AnyHost::search(self, workspace, operation, q)
     }
 }
 
 pub(crate) enum Sources {
     Catalog {
-        repository: Arc<dyn Host>,
+        repository: Arc<dyn AnyHost>,
         settings: jj_lib::settings::UserSettings,
     },
     #[cfg(test)]
@@ -231,6 +347,25 @@ pub(crate) async fn read_commit(store: &Arc<Store>, hex: &str) -> Result<Commit>
 }
 
 impl Sources {
+    /// The workspace `key` names, if it is the text of an id.
+    pub fn workspace_id(&self, key: &str) -> Result<WorkspaceId> {
+        match self {
+            Self::Catalog { repository, .. } => repository.workspace_id(key),
+            #[cfg(test)]
+            Self::Single(_, workspace) => (workspace.to_string() == key).then(|| workspace.clone()),
+        }
+        .ok_or_else(|| bad_request("invalid workspace").into())
+    }
+
+    /// When the change `commit` records was made.
+    pub fn change_time(&self, commit: &Commit) -> Timestamp {
+        match self {
+            Self::Catalog { repository, .. } => repository.change_time(commit),
+            #[cfg(test)]
+            Self::Single(..) => commit.committer().timestamp,
+        }
+    }
+
     pub async fn attribute(
         &self,
         roster: &garnet_agents::Roster,
@@ -239,7 +374,7 @@ impl Sources {
         match self {
             Self::Catalog { repository, .. } => repository.attribute(roster, commit).await,
             #[cfg(test)]
-            Self::Single(..) => (roster.attribute(commit, None::<&garnet_store::S3Backend>)).await,
+            Self::Single(..) => Ok(roster.attribute_commit(commit)),
         }
         .map_err(|e| read_error(std::io::Error::other(e)))
     }
@@ -266,12 +401,12 @@ impl Sources {
                 let repository = repository.clone();
                 local_query(move || async move {
                     Ok(repository
-                        .list(garnet_core::WorkspaceFilter::All)
+                        .list()
                         .await
                         .map_err(|e| read_error(std::io::Error::other(e)))?
                         .into_iter()
                         .filter(|e| e.reachable)
-                        .map(|e| (workspace_key(e.id), e.name))
+                        .map(|e| (workspace_key(&e.id), e.name))
                         .collect())
                 })
                 .await?
@@ -294,7 +429,7 @@ impl Sources {
                 let (repository, settings) = (repository.clone(), settings.clone());
                 local_query(move || async move {
                     let created = match from {
-                        Some(id) => repository.fork(&settings, name, id).await,
+                        Some(id) => repository.fork(name, id).await,
                         None => repository.create_workspace(&settings, name).await,
                     }
                     .map_err(|e| bad_request(e.to_string()))?;
@@ -310,8 +445,8 @@ impl Sources {
     pub async fn edit_checkout(
         &self,
         workspace: WorkspaceId,
-        edit: garnet_store::checkout_edit::Edit,
-    ) -> Result<garnet_store::checkout_edit::Updated> {
+        edit: CheckoutEdit,
+    ) -> Result<Updated> {
         match self {
             Self::Catalog {
                 repository,
@@ -332,9 +467,9 @@ impl Sources {
     }
     pub async fn edit_file(
         &self,
-        workspace: garnet_core::WorkspaceId,
-        edit: garnet_store::file_edit::FileEdit,
-    ) -> Result<garnet_store::file_edit::Saved> {
+        workspace: WorkspaceId,
+        edit: garnet_helpers::FileEdit,
+    ) -> Result<garnet_helpers::Saved> {
         match self {
             Self::Catalog {
                 repository,
@@ -353,21 +488,14 @@ impl Sources {
             Self::Single(loader, _) => {
                 let loader = loader.clone();
                 local_query(move || async move {
-                    garnet_store::file_edit::save(
-                        &loader,
-                        workspace,
-                        edit,
-                        None::<&garnet_store::S3Backend>,
-                    )
-                    .await
-                    .map_err(|e| bad_request(e.to_string()).into())
+                    (edit.apply(&loader).await).map_err(|e| bad_request(e.to_string()).into())
                 })
                 .await
             }
         }
     }
     pub fn workspace_search(&self, key: &str) -> Result<RepositorySearch> {
-        let workspace = workspace_id(key)?;
+        let workspace = self.workspace_id(key)?;
         match self {
             Self::Catalog { repository, .. } => Ok(RepositorySearch {
                 host: repository.clone(),
@@ -397,7 +525,7 @@ impl Sources {
             Self::Single(loader, workspace) => Ok(BrowserSelection::Selected(Selection {
                 source: Repository {
                     loader: loader.clone(),
-                    workspace: *workspace,
+                    workspace: workspace.clone(),
                 },
                 key: workspace.to_string(),
                 choices: vec![(workspace.to_string(), "Test".into())],
@@ -411,25 +539,28 @@ impl Sources {
                 let selected = repository.current_workspace();
                 local_query(move || async move {
                     let entries = repo
-                        .list(garnet_core::WorkspaceFilter::All)
+                        .list()
                         .await
                         .map_err(|e| read_error(std::io::Error::other(e)))?;
                     let choices = entries
                         .iter()
                         .filter(|e| e.reachable)
-                        .map(|e| (workspace_key(e.id), e.name.clone()))
+                        .map(|e| (workspace_key(&e.id), e.name.clone()))
                         .collect();
-                    let Some(workspace) =
-                        key.as_deref().map(workspace_id).transpose()?.or(selected)
-                    else {
+                    let named = (key.as_deref())
+                        .map(|key| {
+                            (repo.workspace_id(key)).ok_or_else(|| bad_request("invalid workspace"))
+                        })
+                        .transpose()?;
+                    let Some(workspace) = named.or(selected) else {
                         return Ok(BrowserSelection::Empty(choices));
                     };
                     if !entries.iter().any(|e| e.reachable && e.id == workspace) {
                         return Err(not_found().into());
                     }
-                    let key = workspace_key(workspace);
+                    let key = workspace_key(&workspace);
                     let loader = repo
-                        .loader(&settings, workspace.into())
+                        .loader(&settings, workspace.clone())
                         .map_err(|e| read_error(std::io::Error::other(e)))?;
                     Ok(BrowserSelection::Selected(Selection {
                         source: Repository { loader, workspace },
@@ -490,7 +621,6 @@ impl Repository {
         let loader = self.loader.clone();
         local_query(move || async move {
             let heads = loader.op_heads_store();
-            let _lock = heads.lock().await.map_err(read_error)?;
             let ids = heads.get_op_heads().await.map_err(read_error)?;
             let [head] = ids.as_slice() else {
                 return Err(bad_request(
@@ -527,7 +657,7 @@ impl Repository {
 
     pub async fn revisions(&self, repo: &ReadonlyRepo) -> Result<Vec<Revision>> {
         let mut revisions = Vec::new();
-        if let Some(id) = self.workspace.working_copy_commit(repo.view().store_view()) {
+        if let Some(id) = working_copy_commit(repo.view().store_view()) {
             revisions.push(Revision::new("@", "Working copy", id, 0));
         }
         for (name, targets) in repo.view().bookmarks() {
@@ -656,7 +786,6 @@ pub(crate) async fn last_changes(
     path: &RepoPath,
     entries: &[Entry],
 ) -> Result<Vec<Commit>> {
-    use garnet_store::history;
     let changes = match sources {
         Sources::Catalog { repository, .. } => {
             let repository = repository.clone();
@@ -669,13 +798,9 @@ pub(crate) async fn last_changes(
         }
         #[cfg(test)]
         // A stock jj repository records no origins; they are found by walking.
-        Sources::Single(..) => (history::walked_changes_in(commit, path, Origin::Path).await)
-            .map_err(read_error)?
-            .into_iter()
-            .map(|(name, id)| (name.as_internal_str().to_owned(), id))
-            .collect(),
+        Sources::Single(..) => walked_changes_in(commit, path).await.map_err(read_error)?,
     };
-    let commits = history::load_commits(commit.store(), changes.values().cloned())
+    let commits = load_commits(commit.store(), changes.values().cloned())
         .await
         .map_err(read_error)?;
     entries
@@ -818,7 +943,7 @@ pub(crate) async fn change_versions(
             .iter()
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let mut entries = garnet_store::index::evolution(&repo, &starts);
+        let mut entries = garnet_core::evolution(&repo, &starts);
         let mut seen = BTreeSet::new();
         let mut versions = Vec::new();
         while let Some(entry) = entries
@@ -1141,4 +1266,76 @@ pub(crate) async fn local_query<T: Send + 'static, F: Future<Output = Result<T>>
     tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(query()))
         .await
         .map_err(read_error)?
+}
+
+/// Load each distinct commit once.
+async fn load_commits(
+    store: &Arc<Store>,
+    ids: impl IntoIterator<Item = CommitId>,
+) -> BackendResult<std::collections::HashMap<CommitId, Commit>> {
+    let unique: BTreeSet<_> = ids.into_iter().collect();
+    futures::stream::iter(unique)
+        .map(|id| async move {
+            let commit = store.get_commit_async(&id).await?;
+            Ok::<_, BackendError>((id, commit))
+        })
+        .buffer_unordered(store.concurrency().max(1))
+        .try_collect()
+        .await
+}
+
+/// Where each child of `dir` last changed, found by following parents: a
+/// stock jj repository has no index that records it.
+#[cfg(test)]
+async fn walked_changes_in(at: &Commit, dir: &RepoPath) -> BackendResult<Origins> {
+    use jj_lib::repo_path::RepoPathComponent;
+    let children = |commit: &Commit| {
+        let tree = commit.tree();
+        async move { tree.trees().await?.sub_tree_recursive(dir).await }
+    };
+    let Some(sides) = children(at).await? else {
+        return Ok(Origins::new());
+    };
+    let names: BTreeSet<_> = (sides.iter())
+        .flat_map(|side| side.entries_non_recursive())
+        .map(|entry| entry.name().to_owned())
+        .collect();
+    let entries: Vec<_> = (names.into_iter())
+        .map(|name| {
+            let value = sides.value(&name).map(|side| side.cloned());
+            (name.as_internal_str().to_owned(), value)
+        })
+        .collect();
+    let mut changes = vec![at.clone(); entries.len()];
+    let mut pending = vec![(at.clone(), (0..entries.len()).collect::<Vec<_>>())];
+    while let Some((current, mut remaining)) = pending.pop() {
+        if remaining.is_empty() {
+            continue;
+        }
+        for parent in current.parents().await? {
+            let Some(dir) = children(&parent).await? else {
+                continue;
+            };
+            let (same, other): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|&i| {
+                let (name, value) = &entries[i];
+                dir.value(RepoPathComponent::new(name).expect("directory child"))
+                    .iter()
+                    .copied()
+                    .eq(value.iter().map(Option::as_ref))
+            });
+            if !same.is_empty() {
+                pending.push((parent, same));
+            }
+            remaining = other;
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        for i in remaining {
+            changes[i] = current.clone();
+        }
+    }
+    Ok((entries.into_iter().zip(changes))
+        .map(|((name, _), commit)| (name, commit.id().clone()))
+        .collect())
 }

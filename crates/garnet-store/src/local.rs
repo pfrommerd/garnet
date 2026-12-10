@@ -144,22 +144,13 @@ pub fn load_repo_loader(
         },
     );
     let catalog = ObjectWorkspaceProvider::new(remote.clone(), None);
-    let search = Arc::new(garnet_search::Index::new(&repo_dir.join("code-search")));
-    let data = Arc::new(crate::data_index::LocalDataIndexStore::new(
-        search,
-        catalog.clone(),
-        backend.clone(),
-        operations.clone(),
-        index.clone(),
-        settings.clone(),
-    ));
     let repository = Arc::new(CompositeRepository::new(
         backend,
         operations,
         catalog,
         S3Aliases::new(remote.clone()),
         index,
-        data,
+        Arc::new(garnet_core::data_index::NoDataIndex),
     ));
     repository
         .loader(settings, Arc::new(S3OpHeadsStore::new(remote, log)), None)

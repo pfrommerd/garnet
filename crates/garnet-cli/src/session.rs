@@ -13,15 +13,13 @@ use async_trait::async_trait;
 use garnet_api::client::Client;
 use garnet_core::JjId;
 use garnet_core::graph_index::{GraphIndex as _, Origin};
-use garnet_core::{
-    Result, WorkspaceFilter, WorkspaceId, WorkspaceInfo, WorkspaceManager as _,
-    WorkspaceManagerExt as _,
-};
+use garnet_core::{Result, WorkspaceManager as _};
 use garnet_git::GitBridge;
 use garnet_git::sync::{self, FetchStats, PushSelection, PushStats};
-use garnet_store::file_edit::{FileEdit, Saved};
+use garnet_helpers::{FileEdit, Saved};
 use garnet_store::index::{IndexAction, IndexStats};
-use garnet_store::session::{BoundWorkspace, Direct, Heads, Session, detached_workspace};
+use garnet_store::session::{Session, detached_workspace};
+use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
 use jj_lib::backend::BackendLoadError;
 use jj_lib::backend::{BackendResult, CommitId};
 use jj_lib::op_store::OperationId;
@@ -30,6 +28,16 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::{WorkingCopyFactories, Workspace, WorkspaceLoadError, WorkspaceLoader};
 use tokio::net::TcpListener;
+
+/// Search over a store opened directly.
+type StoreSearch = garnet_search::SearchIndex<
+    garnet_store::S3Backend,
+    garnet_store::S3OpStore,
+    garnet_store::index::LocalGraphIndexStore,
+    garnet_store::workspaces::ObjectWorkspaceProvider,
+>;
+/// A session straight against an object store, with search.
+type Direct = garnet_store::session::Direct<StoreSearch>;
 
 /// What the two transports answer differently about themselves.
 trait Transport: Session + WorkspaceLoader + Sized {
@@ -80,19 +88,14 @@ pub trait SessionLoader: WorkspaceLoader {
     /// The daemon serving this mount, when there is one.
     fn mount(&self) -> Option<&Client>;
     /// jj's loader over another workspace of the same repository.
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader>;
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader>;
     async fn list(&self, filter: WorkspaceFilter) -> Result<Vec<WorkspaceInfo>>;
     async fn create_workspace(
         &self,
         settings: &UserSettings,
         name: String,
     ) -> Result<WorkspaceInfo>;
-    async fn fork(
-        &self,
-        settings: &UserSettings,
-        name: String,
-        source: WorkspaceId,
-    ) -> Result<WorkspaceInfo>;
+    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo>;
     async fn abandon(&self, id: WorkspaceId) -> Result<()>;
     async fn index_admin(&self, op: OperationId, action: IndexAction) -> Result<IndexStats>;
     /// The commit that last changed `path` as seen from `at`.
@@ -102,7 +105,13 @@ pub trait SessionLoader: WorkspaceLoader {
         path: &RepoPath,
         kind: Origin,
     ) -> BackendResult<Option<CommitId>>;
-    async fn search(&self, scope: Heads) -> Result<BoundWorkspace>;
+    /// The issues of `revision` that `query` matches.
+    async fn issue_ids(
+        &self,
+        workspace: WorkspaceId,
+        revision: &CommitId,
+        query: &garnet_issues::query::Query,
+    ) -> Result<std::collections::BTreeSet<String>>;
     async fn edit_file(
         &self,
         settings: &UserSettings,
@@ -142,8 +151,20 @@ pub fn direct(
     cwd: &Path,
     settings: &UserSettings,
 ) -> Result<Box<dyn SessionLoader>> {
+    let repo = garnet_store::open(url, state)?;
+    let search = StoreSearch::new(
+        Arc::new(garnet_search::Index::new(
+            &garnet_store::repository::search_dir(url, state),
+        )),
+        repo.workspaces.clone(),
+        repo.backend.clone(),
+        repo.operations.clone(),
+        repo.graph_index.clone(),
+        settings.clone(),
+    );
+    let repo = Arc::new(repo.with_data_index(Arc::new(search)));
     Ok(Box::new(Open::new(
-        Direct::open(url, state, settings)?.at(cwd),
+        Direct::new(repo, url, state, settings).at(cwd),
     )))
 }
 
@@ -154,6 +175,41 @@ pub fn with_workspace(
 ) -> Box<dyn SessionLoader> {
     loader.select(id);
     loader
+}
+
+/// A session as the web UI's host: the browser asks for the repository and
+/// loaders, and the session knows how its transport provides them.
+struct WebHost<S>(Arc<S>);
+
+impl<S: Transport> garnet_web::Host for WebHost<S> {
+    type Repository = S::Repository;
+
+    fn repository(&self) -> &Arc<S::Repository> {
+        self.0.repository()
+    }
+    fn current_workspace(&self) -> Option<WorkspaceId> {
+        self.0.current_workspace()
+    }
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader> {
+        self.0.loader(settings, workspace)
+    }
+    fn import_store(&self, settings: &UserSettings) -> Result<Arc<jj_lib::store::Store>> {
+        self.0.import_store(settings)
+    }
+    async fn create_workspace(
+        &self,
+        settings: &UserSettings,
+        name: String,
+    ) -> Result<WorkspaceInfo> {
+        self.0.create_workspace(settings, name).await
+    }
+    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo> {
+        self.0.fork(name, source).await
+    }
+    /// A Git import keeps its original committer time in the signed payload.
+    fn change_time(&self, commit: &jj_lib::commit::Commit) -> jj_lib::backend::Timestamp {
+        garnet_store::history::change_time(commit)
+    }
 }
 
 struct Open<S> {
@@ -227,11 +283,12 @@ impl<S: Transport> SessionLoader for Open<S> {
     fn mount(&self) -> Option<&Client> {
         self.session.mount()
     }
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        self.session.loader(settings, heads)
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader> {
+        self.session.loader(settings, workspace)
     }
     async fn list(&self, filter: WorkspaceFilter) -> Result<Vec<WorkspaceInfo>> {
-        self.session.repository().workspaces(filter).await
+        let listing = self.session.repository().list_workspaces(filter.clone());
+        Ok(filter.apply(futures::TryStreamExt::try_collect(listing).await?))
     }
     async fn create_workspace(
         &self,
@@ -240,13 +297,8 @@ impl<S: Transport> SessionLoader for Open<S> {
     ) -> Result<WorkspaceInfo> {
         self.session.create_workspace(settings, name).await
     }
-    async fn fork(
-        &self,
-        settings: &UserSettings,
-        name: String,
-        source: WorkspaceId,
-    ) -> Result<WorkspaceInfo> {
-        self.session.fork(settings, name, source).await
+    async fn fork(&self, name: String, source: WorkspaceId) -> Result<WorkspaceInfo> {
+        self.session.fork(name, source).await
     }
     async fn abandon(&self, id: WorkspaceId) -> Result<()> {
         self.session.repository().abandon_workspace(id).await
@@ -271,8 +323,15 @@ impl<S: Transport> SessionLoader for Open<S> {
         let changed = index.last_change(&at, path, kind);
         Ok(changed.await?.map(JjId::into_jj))
     }
-    async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
-        self.session.search(scope).await
+    async fn issue_ids(
+        &self,
+        workspace: WorkspaceId,
+        revision: &CommitId,
+        query: &garnet_issues::query::Query,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let revision = JjId::from_jj(revision.clone());
+        let repository = self.session.repository().as_ref();
+        garnet_issues::matching_ids(repository, workspace, revision, query).await
     }
     async fn edit_file(
         &self,
@@ -288,7 +347,8 @@ impl<S: Transport> SessionLoader for Open<S> {
         authority: String,
         settings: UserSettings,
     ) -> io::Result<()> {
-        garnet_web::serve(listener, authority, self.session.clone(), settings).await
+        let host = Arc::new(WebHost(self.session.clone()));
+        garnet_web::serve(listener, authority, host, settings).await
     }
     async fn git_fetch(
         &self,

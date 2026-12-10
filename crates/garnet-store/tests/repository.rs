@@ -3,13 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use garnet_core::{
-    CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceFilter, WorkspaceId,
-    WorkspaceManager as _, WorkspaceManagerExt as _,
-};
+use garnet_core::{CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceManager as _};
 use garnet_store::S3OpStore;
+use garnet_store::WorkspaceId;
 use garnet_store::mmap_store::MmapStore;
-use garnet_store::repository::ObjectStoreRepository;
 use garnet_store::workspace_archive::StoredWorkspaceInfo;
 use jj_lib::op_store::OperationId;
 use object_store::ObjectStoreExt as _;
@@ -19,7 +16,7 @@ fn store_format_is_required_before_reading_existing_objects() {
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let url = url::Url::from_directory_path(dir.path()).unwrap();
-    let open = || ObjectStoreRepository::from_url(url.as_str(), state.path());
+    let open = || garnet_store::open(url.as_str(), state.path());
     let marker = dir.path().join("schema-version");
     let legacy = dir.path().join("content/blob/00/old");
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
@@ -50,7 +47,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         Arc::new(object_store::memory::InMemory::new()),
         None,
     ));
-    let repo = Arc::new(ObjectStoreRepository::new(objects.clone(), tmp.path()).unwrap());
+    let repo = Arc::new(garnet_store::repository::over(objects.clone(), tmp.path(), "").unwrap());
     let info = repo
         .create_workspace(
             "demo",
@@ -109,12 +106,9 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         objects.get(&key).await.unwrap().bytes().await.unwrap(),
         bytes
     );
-    assert_eq!(
-        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
-        [info]
-    );
+    assert_eq!(listed(&repo).await, [info]);
     assert!(objects.get(&"workspaces/demo/info".into()).await.is_err());
-    repo.repo.abandon_workspace(id).await.unwrap();
+    repo.abandon_workspace(id).await.unwrap();
     assert!(objects.get(&index).await.is_err());
     let recreated = repo
         .create_workspace(
@@ -131,8 +125,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
 #[tokio::test]
 async fn named_head_logs_are_discovered_and_watches_are_scoped() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo =
-        Arc::new(ObjectStoreRepository::from_url("memory://head-test/repo", tmp.path()).unwrap());
+    let repo = Arc::new(garnet_store::open("memory://head-test/repo", tmp.path()).unwrap());
     let live = repo
         .create_workspace(
             "live",
@@ -149,19 +142,15 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
-        [fork.clone(), live.clone()]
-    );
+    assert_eq!(listed(&repo).await, [fork.clone(), live.clone()]);
     let unknown = [0; 16].into();
-    assert!(repo.repo.open_workspace(unknown).await.is_err());
-    assert!(repo.repo.workspace_info(unknown).await.unwrap().is_none());
+    assert!(repo.open_workspace(unknown).await.is_err());
+    assert!(repo.workspace(unknown).await.unwrap().is_none());
     let live_id = live.id;
-    let live = repo.repo.open_workspace(live.id).await.unwrap();
-    let fork = repo.repo.open_workspace(fork.id).await.unwrap();
+    let live = repo.open_workspace(live.id).await.unwrap();
+    let fork = repo.open_workspace(fork.id).await.unwrap();
     let mut watch_a = live.subscribe().await.unwrap().unwrap();
     let mut watch_b = repo
-        .repo
         .open_workspace(live_id)
         .await
         .unwrap()
@@ -189,8 +178,7 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         );
     }
     assert_eq!(
-        repo.repo
-            .open_workspace(live_id)
+        repo.open_workspace(live_id)
             .await
             .unwrap()
             .heads()
@@ -205,13 +193,13 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
     use garnet_store::workspaces::SecondaryWorkspaceStores;
     let tmp = tempfile::tempdir().unwrap();
     let url = common::memory_url();
-    let repo = Arc::new(ObjectStoreRepository::from_url(&url, tmp.path()).unwrap());
+    let repo = Arc::new(garnet_store::open(&url, tmp.path()).unwrap());
     let secondary = tempfile::tempdir().unwrap();
     let backing = url::Url::from_directory_path(secondary.path()).unwrap();
     let router = || {
         let stores = SecondaryWorkspaceStores::new(Some(backing.as_str())).unwrap();
         RoutedWorkspaces::new(
-            repo.repo.workspaces.clone(),
+            repo.workspaces.clone(),
             stores.for_repository(&url, tmp.path()).unwrap(),
         )
     };
@@ -226,13 +214,13 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
         .await
         .unwrap();
     assert_ne!(local.id, shared.id);
-    assert_eq!(
-        repo.repo.workspaces(WorkspaceFilter::All).await.unwrap(),
-        [shared.clone()]
-    );
+    assert_eq!(listed(&repo).await, [shared.clone()]);
     drop(first);
     let reopened = router();
-    assert_eq!(reopened.require_workspace(local.id).await.unwrap(), local);
+    assert_eq!(
+        reopened.workspace(local.id).await.unwrap(),
+        Some(local.clone())
+    );
     let heads = reopened.open_workspace(local.id).await.unwrap();
     assert_eq!(heads.heads().await.unwrap(), [base]);
     let scope = std::fs::read_dir(secondary.path().join("repositories"))
@@ -249,8 +237,20 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
     dirs.sort();
     assert_eq!(dirs, ["workspaces"]);
     reopened.abandon_workspace(local.id).await.unwrap();
-    assert_eq!(
-        reopened.workspaces(WorkspaceFilter::All).await.unwrap(),
-        [shared]
-    );
+    assert_eq!(listed(&reopened).await, [shared]);
+}
+
+/// The whole catalog in presentation order.
+async fn listed<M: garnet_core::WorkspaceManager>(
+    catalog: &M,
+) -> Vec<garnet_core::WorkspaceInfo<M::WorkspaceId>> {
+    use futures::TryStreamExt as _;
+    let all = garnet_core::WorkspaceFilter::All;
+    all.apply(
+        catalog
+            .list_workspaces(all.clone())
+            .try_collect()
+            .await
+            .unwrap(),
+    )
 }

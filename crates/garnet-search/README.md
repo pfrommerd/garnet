@@ -8,7 +8,7 @@ SearchQuery {
     revisions: Revset::parse("main..@")?, // default: `::@`
     text: "needle".into(),
     search_files: true, // file hits
-    search_text: true,  // commit hits
+    search_commits: true,  // commit hits
     ..Default::default()
 }
 ```

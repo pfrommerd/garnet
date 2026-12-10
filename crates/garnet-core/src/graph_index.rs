@@ -3,20 +3,27 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use futures::Stream;
 use jj_lib::backend::CommitId;
 use jj_lib::index::{ChangeIdIndex, IndexResult};
 use jj_lib::index_store::IndexStoreResult;
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::operation::Operation;
+use jj_lib::revset::{ResolvedExpression, Revset, RevsetEvaluationError};
+use jj_lib::store::Store;
 
 use crate::ids::Id;
+
+/// The commits of a change, each with whether it is visible from the heads asked about.
+pub type ChangeTargets<C> = Vec<(C, bool)>;
 
 /// One step of the history of a commit in index `I`.
 pub type EvolutionOf<I> = Evolution<<I as GraphIndex>::CommitId, <I as GraphIndex>::OperationId>;
 
 /// Queries answered by both readonly and mutable indexes.
-pub trait GraphIndex: Send + 'static {
+pub trait GraphIndex: Send + Sync + 'static {
     type CommitId: Id;
     type ChangeId: Id;
     type OperationId: Id;
@@ -63,12 +70,66 @@ pub trait GraphIndex: Send + 'static {
         after: Option<RepoPathComponentBuf>,
     ) -> impl Stream<Item = BackendResult<(RepoPathComponentBuf, Self::CommitId)>> + Send + 'a;
 
-    /// Ancestry, prefix resolution and revset evaluation.
-    fn graph(&self) -> &dyn jj_lib::index::Index;
+    /// The commit whose id starts with `prefix`, if there is exactly one.
+    fn resolve_commit_prefix(
+        &self,
+        prefix: &<Self::CommitId as Id>::Prefix,
+    ) -> impl Future<Output = IndexResult<PrefixResolution<Self::CommitId>>> + Send;
+    /// How many digits of `commit`'s id tell it apart from every other.
+    fn shortest_commit_prefix_len(
+        &self,
+        commit: &Self::CommitId,
+    ) -> impl Future<Output = IndexResult<usize>> + Send;
+    /// The commits of the one change whose id starts with `prefix`, among the
+    /// changes that have a commit reachable from `heads`.
+    fn resolve_change_prefix(
+        &self,
+        heads: &[Self::CommitId],
+        prefix: &<Self::ChangeId as Id>::Prefix,
+    ) -> impl Future<Output = IndexResult<PrefixResolution<ChangeTargets<Self::CommitId>>>> + Send;
+    /// How many digits of `change` tell it apart from every other change
+    /// that has a commit reachable from `heads`.
+    fn shortest_change_prefix_len(
+        &self,
+        heads: &[Self::CommitId],
+        change: &Self::ChangeId,
+    ) -> impl Future<Output = IndexResult<usize>> + Send;
+
+    /// The commits that are ancestors of both a commit of `first` and one of
+    /// `second`, and that no other such commit descends from.
+    fn common_ancestors(
+        &self,
+        first: &[Self::CommitId],
+        second: &[Self::CommitId],
+    ) -> impl Future<Output = IndexResult<Vec<Self::CommitId>>> + Send;
+    /// The `candidates` that are not ancestors of another candidate.
+    fn heads(
+        &self,
+        candidates: &[Self::CommitId],
+    ) -> impl Future<Output = IndexResult<Vec<Self::CommitId>>> + Send;
+    /// Heads that between them reach every indexed commit, visible or not.
+    fn all_heads_for_gc(&self) -> IndexResult<impl Iterator<Item = Self::CommitId> + '_>;
+    /// The paths `commit` changed, if the index recorded them.
+    fn changed_paths(
+        &self,
+        commit: &Self::CommitId,
+    ) -> impl Future<Output = IndexResult<Option<Vec<RepoPathBuf>>>> + Send;
+    /// The commits `expression` selects. jj defines both the expression and
+    /// what can be asked of the result.
+    fn evaluate_revset(
+        &self,
+        expression: &ResolvedExpression,
+        store: &Arc<Store>,
+    ) -> Result<Box<dyn Revset>, RevsetEvaluationError>;
 }
 
-pub trait ReadonlyGraphIndex: GraphIndex + Sync + Sized {
-    type Mutable: MutableGraphIndex<Readonly = Self>;
+pub trait ReadonlyGraphIndex: GraphIndex + Sized {
+    type Mutable: MutableGraphIndex<
+            Readonly = Self,
+            CommitId = Self::CommitId,
+            ChangeId = Self::ChangeId,
+            OperationId = Self::OperationId,
+        >;
 
     fn change_ids(
         &self,
@@ -78,7 +139,12 @@ pub trait ReadonlyGraphIndex: GraphIndex + Sync + Sized {
 }
 
 pub trait MutableGraphIndex: GraphIndex + Sized {
-    type Readonly: ReadonlyGraphIndex<Mutable = Self>;
+    type Readonly: ReadonlyGraphIndex<
+            Mutable = Self,
+            CommitId = Self::CommitId,
+            ChangeId = Self::ChangeId,
+            OperationId = Self::OperationId,
+        >;
 
     fn change_ids(
         &self,
@@ -99,7 +165,7 @@ pub enum Origin {
     Content,
 }
 use jj_lib::backend::BackendResult;
-use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
+use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponentBuf};
 
 pub trait GraphIndexStore: Send + Sync + Debug + 'static {
     /// The name jj reports for this index store.

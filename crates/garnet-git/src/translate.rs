@@ -49,7 +49,11 @@ struct Import<'a, R> {
     trees: HashMap<GitId, TreeId>,
     stats: FetchStats,
 }
-impl<R: garnet_store::native::NativeBackend + garnet_core::AliasStore> Import<'_, R> {
+impl<
+    R: garnet_store::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = garnet_store::RecordId>,
+> Import<'_, R>
+{
     fn tree(
         &mut self,
         id: GitId,
@@ -319,7 +323,10 @@ impl<R: garnet_store::native::NativeBackend + garnet_core::AliasStore> Import<'_
         id32(written.id())
     }
 }
-pub(crate) fn import<R: garnet_store::native::NativeBackend + garnet_core::AliasStore>(
+pub(crate) fn import<
+    R: garnet_store::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = garnet_store::RecordId>,
+>(
     bridge: &GitBridge<R>,
     repo: &Repository,
     settings: &jj_lib::settings::UserSettings,

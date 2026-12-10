@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use jj_lib::backend::{BackendResult, SigningFn};
-use jj_lib::object_id::{HexPrefix, PrefixResolution};
+use jj_lib::object_id::PrefixResolution;
 use jj_lib::op_store::{OpStoreResult, View};
 use jj_lib::repo_path::RepoPath;
 
@@ -12,7 +12,7 @@ use crate::data_index::{DataIndexStore, Results, SearchQuery};
 use crate::graph_index::{GraphIndexStore, ReadonlyGraphIndex};
 use crate::heads::HeadLog;
 
-use crate::ids::RecordId;
+use crate::ids::Id;
 use crate::objects::{Commit, Metadata, Operation, Tree};
 use crate::workspaces::{
     CreateMode, WorkspaceFilter, WorkspaceInfo, WorkspaceManager, WorkspaceStream,
@@ -91,6 +91,26 @@ impl<B: Clone, P: Clone, W, A: Clone, G, D> CompositeRepository<B, P, W, A, G, D
             self.aliases.clone(),
             self.graph_index.clone(),
             self.data_index.clone(),
+        )
+    }
+}
+
+impl<B, P, W, A, G, D> CompositeRepository<B, P, W, A, G, D>
+where
+    B: Clone,
+    P: Clone,
+    W: Clone,
+    A: Clone,
+{
+    /// The same repository searched through another data index.
+    pub fn with_data_index<E>(&self, data_index: Arc<E>) -> CompositeRepository<B, P, W, A, G, E> {
+        CompositeRepository::new(
+            self.backend.clone(),
+            self.operations.clone(),
+            self.workspaces.clone(),
+            self.aliases.clone(),
+            self.graph_index.clone(),
+            data_index,
         )
     }
 }
@@ -248,7 +268,7 @@ where
     }
     fn resolve_operation_id_prefix(
         &self,
-        prefix: &HexPrefix,
+        prefix: &<P::OperationId as Id>::Prefix,
     ) -> impl Future<Output = OpStoreResult<PrefixResolution<P::OperationId>>> + Send {
         self.operations.resolve_operation_id_prefix(prefix)
     }
@@ -314,12 +334,14 @@ impl<
     D: Send + Sync + 'static,
 > AliasStore for CompositeRepository<B, P, W, A, G, D>
 {
+    type RecordId = A::RecordId;
+
     fn resolve(
         &self,
         ns: &str,
         fmt: &str,
         key: &str,
-    ) -> impl Future<Output = io::Result<Option<RecordId>>> + Send {
+    ) -> impl Future<Output = io::Result<Option<A::RecordId>>> + Send {
         self.aliases.resolve(ns, fmt, key)
     }
     fn register(
@@ -327,7 +349,7 @@ impl<
         ns: &str,
         fmt: &str,
         key: &str,
-        id: &RecordId,
+        id: &A::RecordId,
     ) -> impl Future<Output = io::Result<()>> + Send {
         self.aliases.register(ns, fmt, key, id)
     }
@@ -336,7 +358,7 @@ impl<
         ns: &str,
         fmt: &str,
         key: &str,
-        id: &RecordId,
+        id: &A::RecordId,
     ) -> impl Future<Output = io::Result<()>> + Send {
         self.aliases.cache_reverse(ns, fmt, key, id)
     }
@@ -344,7 +366,7 @@ impl<
         &self,
         ns: &str,
         fmt: &str,
-        id: &RecordId,
+        id: &A::RecordId,
     ) -> impl Future<Output = io::Result<Option<String>>> + Send {
         self.aliases.reverse(ns, fmt, id)
     }

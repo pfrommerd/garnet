@@ -1,67 +1,51 @@
 //! What an application does with an open repository beyond the store traits,
 //! and the session that does it directly against an object store.
-mod binding;
-pub mod checkout;
 mod loader;
-pub use binding::BoundWorkspace;
-pub use checkout::NoWorkingCopy;
-pub use garnet_search::Heads;
 pub use loader::{detached_workspace, store_state_dir};
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use garnet_core::data_index::{DataIndexStore, NoDataIndex};
 use garnet_core::{
-    CreateMode, HeadLog, Jj, JjCheckout, JjId, OperationStore as _, Repository, RepositoryExt as _,
-    Result, RootHeads, WorkspaceId, WorkspaceInfo, WorkspaceManager,
+    CreateMode, HeadLog, JjId, OperationStore as _, Repository, RepositoryExt as _, Result,
+    RootHeads, WorkspaceManager,
 };
+use garnet_helpers::{CheckoutEdit, FileEdit, Saved, Updated};
 use jj_lib::op_store::OperationId;
 use jj_lib::{repo::RepoLoader, settings::UserSettings, store::Store};
 
-use crate::checkout_edit::{Edit, Updated};
-use crate::file_edit::{FileEdit, Saved};
 use crate::index::{IndexAction, IndexStats};
-use crate::repository::{ObjectStoreRepository, StoreRepository};
+use crate::repository::StoreRepository;
+use crate::{WorkspaceId, WorkspaceInfo, ids};
 
-/// A repository opened by an application, and the checkout beside it if there
-/// is one. Edits and new workspaces are made the same way over every
-/// transport: through the repository, with the checkout following.
+/// A repository opened by an application. Edits and new workspaces are made
+/// the same way over every transport: through the repository. A mount that
+/// shows a workspace commits its files when the workspace's heads are read
+/// and follows them when they move, so nothing here knows about checkouts.
 pub trait Session: Send + Sync + 'static {
     type Repository: Repository
         + garnet_core::JjOperationStore
         + crate::native::NativeBackend
+        + garnet_core::AliasStore<RecordId = crate::RecordId>
         + WorkspaceManager<WorkspaceId = WorkspaceId, Heads: HeadLog<OperationId: JjId<OperationId>>>;
-    type WorkingCopy: JjCheckout<WorkspaceId = WorkspaceId>;
 
     fn repository(&self) -> &Arc<Self::Repository>;
-    /// The files checked out beside the repository, if any.
-    fn working_copy(&self) -> Option<&Arc<Self::WorkingCopy>> {
-        None
-    }
     /// The workspace commands act on: one the caller selected, else the one
     /// checked out.
     fn current_workspace(&self) -> Option<WorkspaceId>;
-    /// jj's loader over the heads of `heads`.
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader>;
+    /// jj's loader over the heads of `workspace`.
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader>;
     /// A jj object store that belongs to no workspace.
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>>;
-    fn search(&self, scope: Heads) -> impl Future<Output = Result<BoundWorkspace>>;
     fn edit_checkout(
         &self,
         settings: &UserSettings,
         workspace: WorkspaceId,
-        edit: Edit,
+        edit: CheckoutEdit,
     ) -> impl Future<Output = Result<Updated>> {
-        async move {
-            let loader = self.loader(settings, workspace.into())?;
-            checkout::edit(self.working_copy(), &loader, workspace, async || {
-                let updated = crate::checkout_edit::apply(&loader, workspace, edit).await?;
-                let moved = (Some(updated.checkout.clone()), updated.operation.clone());
-                Ok((updated, moved.0, moved.1))
-            })
-            .await
-        }
+        async move { edit.apply(&self.loader(settings, workspace)?).await }
     }
     fn edit_file(
         &self,
@@ -70,14 +54,9 @@ pub trait Session: Send + Sync + 'static {
         edit: FileEdit,
     ) -> impl Future<Output = Result<Saved>> {
         async move {
-            let loader = self.loader(settings, workspace.into())?;
-            let writer = Some(self.repository().as_ref());
-            checkout::edit(self.working_copy(), &loader, workspace, async || {
-                let saved = crate::file_edit::save(&loader, workspace, edit, writer).await?;
-                let moved = (saved.checkout.clone(), saved.operation.clone());
-                Ok((saved, moved.0, moved.1))
-            })
-            .await
+            let loader = self.loader(settings, workspace)?;
+            edit.apply_through(&loader, self.repository().as_ref())
+                .await
         }
     }
     /// Whether this session can publish a workspace called `name`.
@@ -100,20 +79,14 @@ pub trait Session: Send + Sync + 'static {
                 .await
         }
     }
-    /// Publish a workspace at the heads of `source`, including what was
-    /// written to its files if they are checked out here.
+    /// Publish a workspace at the heads of `source`.
     fn fork(
         &self,
-        settings: &UserSettings,
         name: String,
         source: WorkspaceId,
     ) -> impl Future<Output = Result<WorkspaceInfo>> {
         async move {
             self.check_workspace_name(&name)?;
-            if self.working_copy().is_some() {
-                let loader = self.loader(settings, source.into())?;
-                checkout::record(self.working_copy(), &loader, source).await?;
-            }
             self.repository().fork_workspace(&name, source).await
         }
     }
@@ -124,31 +97,61 @@ pub trait Session: Send + Sync + 'static {
     ) -> impl Future<Output = Result<IndexStats>>;
 }
 
+/// A data index a store's repository can be searched through.
+pub trait DirectIndex:
+    DataIndexStore<WorkspaceId, ids::OperationId, ids::CommitId, ids::ChangeId>
+    + std::fmt::Debug
+    + 'static
+{
+}
+impl<D> DirectIndex for D where
+    D: DataIndexStore<WorkspaceId, ids::OperationId, ids::CommitId, ids::ChangeId>
+        + std::fmt::Debug
+        + 'static
+{
+}
+
 /// A session straight against an object store, with no mount.
-pub struct Direct {
-    pub repo: Arc<ObjectStoreRepository>,
-    /// `repo`'s stores, searching as the user of this session.
-    user: Arc<StoreRepository>,
+pub struct Direct<D = NoDataIndex> {
+    pub repo: Arc<StoreRepository<D>>,
+    url: String,
+    /// Where the store's local state is kept.
+    state: PathBuf,
     selected: Option<WorkspaceId>,
     settings: UserSettings,
     root: PathBuf,
 }
 impl Direct {
+    /// Open the store at `url` without search.
     pub fn open(url: &str, state: &Path, settings: &UserSettings) -> Result<Self> {
-        let repo = Arc::new(ObjectStoreRepository::from_url(url, state)?);
-        Ok(Self {
-            user: Arc::new(as_user(&repo.repo, settings)),
-            selected: None,
+        let repo = Arc::new(crate::open(url, state)?);
+        Ok(Self::new(repo, url, state, settings))
+    }
+}
+impl<D> Direct<D> {
+    /// A session on `repo`, the repository of the store at `url` whose local
+    /// state is in `state`.
+    pub fn new(
+        repo: Arc<StoreRepository<D>>,
+        url: &str,
+        state: &Path,
+        settings: &UserSettings,
+    ) -> Self {
+        Self {
             repo,
+            url: url.to_owned(),
+            state: state.to_owned(),
+            selected: None,
             settings: settings.clone(),
             root: PathBuf::new(),
-        })
+        }
     }
     /// The same store, with commands acting on workspace `id`.
     pub fn select(&self, id: WorkspaceId) -> Self {
         Self {
             repo: self.repo.clone(),
-            user: self.user.clone(),
+            url: self.url.clone(),
+            state: self.state.clone(),
             selected: Some(id),
             settings: self.settings.clone(),
             root: self.root.clone(),
@@ -160,19 +163,20 @@ impl Direct {
         self
     }
     pub fn store_url(&self) -> &str {
-        self.repo.live_url()
-    }
-    fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
-        let root = RootHeads(crate::S3OpStore::root_operation_id_value());
-        (self.repo.repo).loader(settings, Arc::new(root), None)
+        &self.url
     }
 }
-impl Session for Direct {
-    type Repository = StoreRepository;
-    type WorkingCopy = NoWorkingCopy;
+impl<D: DirectIndex> Direct<D> {
+    fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
+        let root = RootHeads(crate::S3OpStore::root_operation_id_value());
+        self.repo.loader(settings, Arc::new(root), None)
+    }
+}
+impl<D: DirectIndex> Session for Direct<D> {
+    type Repository = StoreRepository<D>;
 
-    fn repository(&self) -> &Arc<StoreRepository> {
-        &self.user
+    fn repository(&self) -> &Arc<StoreRepository<D>> {
+        &self.repo
     }
     fn current_workspace(&self) -> Option<WorkspaceId> {
         self.selected
@@ -187,23 +191,19 @@ impl Session for Direct {
         }
         Ok(())
     }
-    fn loader(&self, settings: &UserSettings, heads: Heads) -> Result<RepoLoader> {
-        let handle = futures::executor::block_on(self.repo.repo.open_workspace(heads.id()))?;
-        (self.repo.repo).loader(settings, handle, None)
+    fn loader(&self, settings: &UserSettings, workspace: WorkspaceId) -> Result<RepoLoader> {
+        let handle = futures::executor::block_on(self.repo.open_workspace(workspace))?;
+        self.repo.loader(settings, handle, None)
     }
     fn import_store(&self, settings: &UserSettings) -> Result<Arc<Store>> {
         Ok(self.root_loader(settings)?.store().clone())
     }
-    async fn search(&self, scope: Heads) -> Result<BoundWorkspace> {
-        let heads = Arc::new(Jj(self.repo.repo.open_workspace(scope.id()).await?));
-        let loader = self.loader(&self.settings, scope)?;
-        let search = self.repo.search.bind(scope, heads.clone(), loader);
-        Ok(BoundWorkspace::new(scope, heads, search))
-    }
     async fn index_admin(&self, id: OperationId, action: IndexAction) -> Result<IndexStats> {
         let loader = self.root_loader(&self.settings)?;
         let op = loader.load_operation(&id).await?;
-        self.repo.index_admin(&op, loader.store(), action).await
+        (self.repo.graph_index)
+            .admin(&op, loader.store(), action)
+            .await
     }
 }
 
@@ -231,13 +231,4 @@ pub async fn initial_operation(
         .leave_unpublished()
         .op_id()
         .clone())
-}
-
-/// `repo`, searching as the user `settings` describe.
-fn as_user(repo: &StoreRepository, settings: &UserSettings) -> StoreRepository {
-    let repo = repo.with_workspaces(repo.workspaces.clone());
-    StoreRepository {
-        data_index: Arc::new(repo.data_index.with_settings(settings)),
-        ..repo
-    }
 }

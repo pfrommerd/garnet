@@ -69,7 +69,7 @@ pub(crate) fn search(
     let cap = limit(q.limit);
     let mut skip = q.offset as usize;
     let mut hits = Vec::new();
-    if q.search_text {
+    if q.search_commits {
         let (found, matched, more) = commits(db, sel, closure, &matcher, skip, cap, deadline)?;
         hits.extend(found.into_iter().map(SearchHit::Commit));
         if more {

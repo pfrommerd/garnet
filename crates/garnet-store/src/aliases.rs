@@ -48,6 +48,8 @@ async fn immutable(remote: &Remote, path: &str, value: &[u8]) -> io::Result<()> 
     Ok(())
 }
 impl AliasStore for S3Aliases {
+    type RecordId = crate::ids::RecordId;
+
     async fn resolve(&self, ns: &str, fmt: &str, key: &str) -> io::Result<Option<Oid>> {
         self.0
             .get(&format!("{}/{}", prefix(ns, fmt)?, component(key)?))

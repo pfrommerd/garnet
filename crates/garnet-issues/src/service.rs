@@ -1,8 +1,8 @@
 use crate::{IssueDocument, query::Query};
 use futures::{AsyncReadExt as _, StreamExt as _};
-use garnet_core::Result;
-use garnet_search::{Event, Revset, SearchHit, SearchQuery};
-use garnet_store::file_edit::FileEdit;
+use garnet_core::data_index::{DataIndexStore, Event, SearchHit, SearchQuery};
+use garnet_core::{Id, Result, Revset};
+use garnet_helpers::FileEdit;
 use jj_lib::tree::TreeMergeExt as _;
 use jj_lib::{
     backend::{FileId, Timestamp, TreeValue},
@@ -121,17 +121,20 @@ pub async fn resolve_id(commit: &Commit, prefix: &str) -> Result<String> {
     }
     Ok(id)
 }
-pub async fn matching_ids(
-    engine: &dyn garnet_search::Search,
-    revision: &str,
+/// The issues of `revision` that `query` matches, found through the data
+/// index of the repository `workspace` belongs to.
+pub async fn matching_ids<W, O: Id, C: Id, G: Id>(
+    index: &(impl DataIndexStore<W, O, C, G> + ?Sized),
+    workspace: W,
+    revision: C,
     query: &Query,
 ) -> Result<BTreeSet<String>> {
     let files = SearchQuery {
-        revisions: Revset::Commit(revision.parse()?),
-        search_text: false,
+        revisions: Revset::Commit(revision),
+        search_commits: false,
         ..Default::default()
     };
-    let mut stream = engine.search(None, query.search(files, true));
+    let mut stream = index.search(workspace, None, query.search(files, true));
     let mut ids = BTreeSet::new();
     while let Some(event) = stream.next().await {
         if let Event::Hit(SearchHit::File(hit)) = event?
@@ -209,7 +212,7 @@ pub async fn prepare(
             if body.trim().is_empty() {
                 return Err("Enter a comment".into());
             }
-            edit.related = Some(garnet_store::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.related = Some(garnet_helpers::RelatedPath::RequireFile(edit.path));
             edit.path = format!(".issues/{id}/{}.md", crate::CommentId::new());
             edit.create = true;
             edit.content = format!("---\nauthor: {author}\ncreated: {now}\n---\n\n{body}");
@@ -221,15 +224,15 @@ pub async fn prepare(
             }
             let comment = doc.comments.get_mut(index).ok_or("Unknown comment")?;
             comment.body = body;
-            edit.related = Some(garnet_store::file_edit::RelatedPath::RequireFile(edit.path));
+            edit.related = Some(garnet_helpers::RelatedPath::RequireFile(edit.path));
             edit.path = format!(".issues/{id}/{}.md", comment.id);
             edit.content = comment.serialize();
             return Ok(Prepared { id, edit });
         }
         Action::Delete => {
-            edit.related = Some(garnet_store::file_edit::RelatedPath::RemoveDirectory(
-                format!(".issues/{id}"),
-            ));
+            edit.related = Some(garnet_helpers::RelatedPath::RemoveDirectory(format!(
+                ".issues/{id}"
+            )));
         }
     }
     if !delete {

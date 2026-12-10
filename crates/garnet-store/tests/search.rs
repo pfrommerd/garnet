@@ -167,11 +167,7 @@ async fn one_search_covers_the_files_and_commits_a_revset_selects() {
     let repo = check_out(&repo, &b).await;
 
     let engine = Arc::new(Index::new(cache.path()));
-    let search = engine.bind(
-        Heads::Workspace([1; 16].into()),
-        loader.op_heads_store().clone(),
-        loader.clone(),
-    );
+    let search = engine.bind(loader.op_heads_store().clone(), loader.clone());
     let needle = |revisions: &str| SearchQuery {
         revisions: revset(revisions),
         text: "needle".into(),
@@ -204,7 +200,7 @@ async fn one_search_covers_the_files_and_commits_a_revset_selects() {
 
     // Each flag alone, and neither.
     let only_files = SearchQuery {
-        search_text: false,
+        search_commits: false,
         ..q.clone()
     };
     let events = run(&search, None, only_files).await.unwrap();
@@ -219,7 +215,7 @@ async fn one_search_covers_the_files_and_commits_a_revset_selects() {
     assert!(files(&events).is_empty());
     let neither = SearchQuery {
         search_files: false,
-        search_text: false,
+        search_commits: false,
         ..q.clone()
     };
     assert!(run(&search, None, neither).await.is_err());
@@ -359,11 +355,7 @@ async fn one_search_covers_the_files_and_commits_a_revset_selects() {
     assert_eq!(selected(&search, "at_operation(@-, @)").await, sorted([&b]));
 
     // Another handle on the same index finds everything already there.
-    let again = engine.bind(
-        Heads::Workspace([1; 16].into()),
-        loader.op_heads_store().clone(),
-        loader.clone(),
-    );
+    let again = engine.bind(loader.op_heads_store().clone(), loader.clone());
     let mut stream = again.search(Some(before), q);
     assert!(matches!(
         stream.try_next().await.unwrap(),

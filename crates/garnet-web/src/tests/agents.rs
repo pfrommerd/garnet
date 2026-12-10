@@ -10,11 +10,13 @@ async fn creates_an_agent_without_overwriting_existing_profiles() {
     let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
         .await
         .unwrap();
-    let ws = garnet_core::WorkspaceId::from([1; 16]);
-    let base = ws.default_commit(repo.view().store_view()).unwrap().hex();
+    let ws = crate::repository::WorkspaceId::test("test");
+    let base = crate::repository::working_copy_commit(repo.view().store_view())
+        .unwrap()
+        .hex();
     let app = crate::router(
         HOST.into(),
-        crate::Sources::Single(workspace.repo_loader().clone(), ws),
+        crate::Sources::Single(workspace.repo_loader().clone(), ws.clone()),
     );
     let roster = request(&app, &format!("/agents/{ws}"), StatusCode::OK).await;
     assert!(roster.contains("Create Agent"));
@@ -72,7 +74,7 @@ async fn creates_an_agent_without_overwriting_existing_profiles() {
         StatusCode::BAD_REQUEST
     );
     let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
-    let id = ws.default_commit(repo.view().store_view()).unwrap();
+    let id = crate::repository::working_copy_commit(repo.view().store_view()).unwrap();
     let commit = repo.store().get_commit_async(id).await.unwrap();
     let agent = garnet_agents::resolve(&commit, "builder")
         .await
@@ -133,10 +135,10 @@ async fn agents_roster_and_icons_follow_the_selected_revision() {
     tx.repo_mut()
         .set_local_bookmark_target(RefName::new("old"), RefTarget::normal(root.id().clone()));
     tx.commit("add profiles").await.unwrap();
-    let ws = garnet_core::WorkspaceId::from([1; 16]);
+    let ws = crate::repository::WorkspaceId::test("test");
     let app = crate::router(
         HOST.into(),
-        crate::Sources::Single(workspace.repo_loader().clone(), ws),
+        crate::Sources::Single(workspace.repo_loader().clone(), ws.clone()),
     );
     let commit_id = commit.id().hex();
     let icon_base = format!("/agent/{commit_id}");

@@ -50,6 +50,69 @@ async fn request(app: &Router, path: &str, status: StatusCode) -> String {
 }
 
 #[tokio::test]
+async fn revision_filter_uses_the_sidebar_and_round_trips_through_the_search_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings =
+        UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, _) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
+        .await
+        .unwrap();
+    let app = super::router(
+        HOST.to_owned(),
+        super::Sources::Single(
+            workspace.repo_loader().clone(),
+            crate::repository::WorkspaceId::test("test"),
+        ),
+    );
+    let page = request(&app, "/search", StatusCode::OK).await;
+    let sidebar = page.split_once("class=\"search-sidebar\"").unwrap().1;
+    let sidebar = sidebar.split_once("</aside>").unwrap().0;
+    assert!(sidebar.contains("class=\"text-input\""));
+    assert!(sidebar.contains("name=\"revset\""));
+    assert!(
+        !page
+            .split_once("<main>")
+            .unwrap()
+            .1
+            .contains("name=\"revset\"")
+    );
+
+    for (path, expected) in [
+        (
+            "/search?q=needle&regex=1&revset=%3A%3A%40",
+            r#":in: "::@" needle"#,
+        ),
+        (
+            "/search?q=%3Ain%3A+%22%3A%3A%40%22+needle&regex=1&revset=",
+            "needle",
+        ),
+    ] {
+        let response = app
+            .handle(
+                Request::builder()
+                    .uri(path)
+                    .header("host", HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = response.headers()["location"].to_str().unwrap();
+        let pairs: Vec<_> =
+            url::form_urlencoded::parse(location.strip_prefix("/search?").unwrap().as_bytes())
+                .collect();
+        assert_eq!(
+            pairs,
+            [("regex".into(), "1".into()), ("q".into(), expected.into())]
+        );
+    }
+
+    let invalid = request(&app, "/search?q=%3Ain%3A+%22%28%22", StatusCode::OK).await;
+    assert!(invalid.contains("value=\"(\""));
+    assert!(invalid.contains("Remove in: ("));
+}
+
+#[tokio::test]
 async fn change_history_tracks_rewrites_and_divergence_at_the_selected_operation() {
     let dir = tempfile::tempdir().unwrap();
     let settings =

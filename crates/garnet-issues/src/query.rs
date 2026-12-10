@@ -1,4 +1,6 @@
 //! One URL query for both search fields and every filter shortcut.
+use std::borrow::Cow;
+
 use garnet_core::Revset;
 use garnet_core::data_index::SearchQuery;
 #[derive(Default, Clone, Debug)]
@@ -8,6 +10,12 @@ pub struct Query {
 }
 impl Query {
     pub fn parse(raw: &str) -> Self {
+        Self::parse_with_scope(raw, false)
+    }
+    pub fn parse_repository(raw: &str) -> Self {
+        Self::parse_with_scope(raw, true)
+    }
+    fn parse_with_scope(raw: &str, repository: bool) -> Self {
         let mut q = Self::default();
         let mut plain = String::new();
         let mut rest = raw;
@@ -20,23 +28,29 @@ impl Query {
             }
             let mut consumed = false;
             if let Some((key, tail)) = rest.strip_prefix(':').unwrap_or(rest).split_once(':')
-                && [
+                && ([
                     "type", "status", "author", "tag", "path", "-path", "language", "id", "change",
                 ]
                 .contains(&key)
+                    || (repository && key == "in" && rest.starts_with(':')))
             {
                 let tail = tail.trim_start();
                 let n = token_len(tail);
-                let v = unquote(&tail[..n]);
+                let value = &tail[..n];
+                let v = if key == "in" {
+                    unquote_revset(value)
+                } else {
+                    Cow::Borrowed(unquote(value))
+                };
                 if !v.is_empty()
-                    && (key != "type" || ["file", "issue", "commit"].contains(&v))
-                    && (key != "status" || ["open", "closed"].contains(&v))
+                    && (key != "type" || ["file", "issue", "commit"].contains(&v.as_ref()))
+                    && (key != "status" || ["open", "closed"].contains(&v.as_ref()))
                 {
                     if key != "tag" {
                         q.filters.retain(|(k, _)| k != key);
                     }
-                    if !q.filters.iter().any(|(k, x)| k == key && x == v) {
-                        q.filters.push((key.into(), v.into()));
+                    if !q.filters.iter().any(|(k, x)| k == key && x == v.as_ref()) {
+                        q.filters.push((key.into(), v.into_owned()));
                     }
                     rest = &tail[n..];
                     consumed = true;
@@ -85,7 +99,9 @@ impl Query {
             .map(|(k, v)| {
                 format!(
                     ":{k}: {}",
-                    if v.contains(char::is_whitespace) {
+                    if k == "in" {
+                        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+                    } else if v.contains(char::is_whitespace) {
                         format!("\"{v}\"")
                     } else {
                         v.clone()
@@ -163,6 +179,25 @@ fn token_len(s: &str) -> usize {
     }
     s.find(char::is_whitespace).unwrap_or(s.len())
 }
+fn unquote_revset(s: &str) -> Cow<'_, str> {
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Cow::Borrowed(s);
+    };
+    if !inner.contains('\\') {
+        return Cow::Borrowed(inner);
+    }
+    let mut chars = inner.chars().peekable();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
+            value.push(chars.next().unwrap());
+        } else {
+            value.push(c);
+        }
+    }
+    Cow::Owned(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Query;
@@ -181,6 +216,24 @@ mod tests {
             assert_eq!(q.get("author"), "Ada Lovelace");
             assert_eq!(q.get("tag"), "needs review");
         }
+    }
+
+    #[test]
+    fn repository_revsets_round_trip_with_other_qualifiers() {
+        let q = Query::parse_repository(r#"timeout :in: "::@" :type: commit"#);
+        assert_eq!(q.text, "timeout");
+        assert_eq!(q.get("in"), "::@");
+        assert_eq!(q.with("in", ""), ":type: commit timeout");
+        assert_eq!(q.with("type", "file"), r#":in: "::@" :type: file timeout"#);
+        let expression = r#"::@ & description("hello\nworld")"#;
+        let updated = Query::parse_repository(&q.with("in", expression));
+        assert_eq!(updated.get("in"), expression);
+        assert_eq!(updated.text, "timeout");
+        assert_eq!(
+            Query::parse_repository(r#"sign in: "hello""#).text,
+            r#"sign in: "hello""#
+        );
+        assert_eq!(Query::parse(r#":in: "::@""#).text, r#":in: "::@""#);
     }
 }
 

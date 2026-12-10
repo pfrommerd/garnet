@@ -19,7 +19,7 @@ use topcoat::router::{page, path_param};
 use topcoat::view::{NodeViewParts, PartsWriter, View, view};
 use url::form_urlencoded;
 
-use crate::components::{badge, button};
+use crate::components::{badge, button, text_input};
 use crate::repository::{
     self, Content, HISTORY_LENGTH, Revision, Selection, Sources, date, parse_path, short,
 };
@@ -400,11 +400,21 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     use futures::StreamExt as _;
     use garnet_core::Revset;
     use garnet_core::data_index::{Event, FileFilter, SearchHit, SearchQuery};
-    let selected = selection(cx).await?;
-    let workspace = app_context::<Sources>(cx).workspace_search(&selected.key)?;
     let search_history = query(cx, "mode").as_deref() == Some("history");
     let text = query(cx, "q").unwrap_or_default();
-    let parsed = crate::search_input::Query::parse(&text);
+    let parsed = crate::search_input::Query::parse_repository(&text);
+    // The sidebar submits a raw revset; keep just one canonical filter in the query.
+    if let Some(value) = query(cx, "revset") {
+        let params = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(
+                form_urlencoded::parse(uri(cx).query().unwrap_or_default().as_bytes())
+                    .filter(|(key, _)| key != "revset" && key != "q"),
+            )
+            .append_pair("q", &parsed.with("in", value.trim()))
+            .finish();
+        return Err(topcoat::router::error::redirect(format!("/search?{params}")).into());
+    }
+    let selected = selection(cx).await?;
     let mode = match parsed.get("type") {
         "commit" => "commits",
         "issue" => "issues",
@@ -474,22 +484,30 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         })
         .transpose()?;
     // A revset of the reader's own replaces the scope the page would choose.
-    let revset = query(cx, "revset").filter(|text| !text.trim().is_empty());
-    let across_revisions = mode == "history" || revset.is_some();
-    let mut error = None;
-    if query(cx, "q").is_some() || query(cx, "offset").is_some() || mode == "issues" {
+    let revset = parsed.get("in").trim();
+    let across_revisions = mode == "history" || !revset.is_empty();
+    let revisions = if revset.is_empty() {
         let start = from_id.map_or(Revset::AtCurrentWorkspace, Revset::Commit);
-        let revisions = match &revset {
-            Some(text) => Revset::parse(text).map_err(|e| bad_request(e.to_string()))?,
-            None if matches!(mode, "commits" | "history") => start.ancestors(),
-            None => start,
-        };
+        Ok(if matches!(mode, "commits" | "history") {
+            start.ancestors()
+        } else {
+            start
+        })
+    } else {
+        Revset::parse(revset)
+    };
+    let mut error = revisions.as_ref().err().map(ToString::to_string);
+    let searched = query(cx, "q").is_some() || query(cx, "offset").is_some() || mode == "issues";
+    if let Ok(revisions) = revisions
+        && searched
+    {
+        let workspace = app_context::<Sources>(cx).workspace_search(&selected.key)?;
         let options = SearchQuery {
             revisions,
             regex,
             search_files: mode != "commits",
             // A revision alone is not a result for itself; a chosen set of them is.
-            search_commits: mode == "commits" || (mode == "all" && revset.is_some()),
+            search_commits: mode == "commits" || (mode == "all" && !revset.is_empty()),
             files: FileFilter {
                 include: (!path.is_empty()).then(|| path.clone()),
                 ..Default::default()
@@ -623,36 +641,45 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         </div> };
     }
     let op = pinned.map(|id| id.hex()).unwrap_or_default();
-    let page_link = |offset: u32| {
-        let offset = offset.to_string();
-        let mut pairs = vec![
-            ("workspace", selected.key.as_str()),
-            ("ref", reference.as_str()),
-            ("q", text.as_str()),
-            ("path", path.as_str()),
-            ("from", from.as_deref().unwrap_or("")),
-            ("op", op.as_str()),
-            ("revset", revset.as_deref().unwrap_or("")),
-            ("offset", &offset),
-        ];
-        if mode == "history" {
-            pairs.push(("mode", "history"));
-        }
-        if regex {
-            pairs.push(("regex", "1"))
-        }
+    let scope = [
+        ("workspace", selected.key.as_str()),
+        ("ref", reference.as_str()),
+        ("from", from.as_deref().unwrap_or("")),
+        ("path", path.as_str()),
+        ("mode", if search_history { "history" } else { "" }),
+        ("regex", if regex { "1" } else { "" }),
+    ];
+    let filter_link = |q: &str| {
+        let mut pairs = scope.to_vec();
+        pairs.push(("q", q));
         link("/search", &pairs)
     };
-    let searched = query(cx, "q").is_some() || mode == "issues" || offset > 0;
+    let page_link = |offset: u32| {
+        let offset = offset.to_string();
+        let mut pairs = scope.to_vec();
+        pairs.extend([
+            ("q", text.as_str()),
+            ("op", op.as_str()),
+            ("offset", &offset),
+        ]);
+        link("/search", &pairs)
+    };
     let sidebar = view! {
         <aside class="search-sidebar" aria-label="Search filters">
             <nav class="search-types" aria-label="Result type">
                 for (key,label) in [("","All"),("file","Files"),("issue","Issues"),("commit","Commits")] {
-                    <a class="button" aria-current=(if parsed.get("type")==key{"true"}else{"false"}) href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("type",key))]))>(label)</a>
+                    <a class="button" aria-current=(if parsed.get("type")==key{"true"}else{"false"}) href=(filter_link(&parsed.with("type",key)))>(label)</a>
                 }
             </nav>
+            <form action="/search" class="search-revisions">
+                for (name,value) in scope.into_iter().filter(|(_, value)| !value.is_empty()) { <input type="hidden" name=(name) value=(value)> }
+                <input type="hidden" name="q" value=(&text)>
+                <label for="search-revset">"Revisions"</label>
+                text_input(attrs: attributes! { id="search-revset" name="revset" value=(revset) placeholder=(if matches!(mode, "commits" | "history") { "::@" } else { "@" }) autocomplete="off" spellcheck="false" })
+                button(attrs: attributes! { type="submit" }, "Apply")
+            </form>
             for (index,(key,value)) in parsed.filters.iter().enumerate().filter(|(_, (key,_))| key != "type") {
-                <a class="query-pill" aria-label=(format!("Remove {key}: {value}")) href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.without(index))]))>(key) ": " (value) " ×"</a>
+                <a class="query-pill" aria-label=(format!("Remove {key}: {value}")) href=(filter_link(&parsed.without(index)))>(key) ": " (value) " ×"</a>
             }
         </aside>
     }?;
@@ -690,16 +717,11 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     }
     let body = view! {
         <section class="search-results"><h2>"Search results"</h2>
-            <form action="/search" class="search-revisions">
-                <input type="hidden" name="workspace" value=(&selected.key)><input type="hidden" name="ref" value=(&reference)><input type="hidden" name="q" value=(&text)>
-                if regex { <input type="hidden" name="regex" value="1"> }
-                <label>"Revisions " <input type="text" name="revset" class="mono" value=(revset.as_deref().unwrap_or("")) placeholder=(if mode == "all" || mode == "files" || mode == "issues" { "@" } else { "::@" }) autocomplete="off" spellcheck="false"></label>
-            </form>
             if !searched { <p>"Enter a query to search this repository."</p> }
             if pending { <p>"Indexing this revision. "<a href=(page_link(offset))>"Refresh"</a></p> }
             if searched && !pending && error.is_none() && cards.is_empty() { <p>"No matches."</p> }
             if let Some(err)=error { <p>(err)</p> }
-            <ul>for (file,url,label,text,meta) in cards { if let Some(file) = &file { (search_ui::file_card(cx, file, pattern.as_ref(), across_revisions).await?) } else { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(link("/search",&[("workspace",&selected.key),("ref",&reference),("from",from.as_deref().unwrap_or("")),("q",&parsed.with("tag",&tag))]))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> } }</ul>
+            <ul>for (file,url,label,text,meta) in cards { if let Some(file) = &file { (search_ui::file_card(cx, file, pattern.as_ref(), across_revisions).await?) } else { <li><a href=(url)>(label)</a> if let Some((closed,author,tags))=meta {<div><span class=(if closed{"issue-state closed"}else{"issue-state"})>(if closed{"Closed"}else{"Open"})</span> " " (author) for tag in tags {" " <a class="badge" href=(filter_link(&parsed.with("tag",&tag)))>(tag)</a>}</div><p>(search_excerpt(cx,&text,pattern.as_ref()).await?)</p>}else{<pre>(search_excerpt(cx,&text,pattern.as_ref()).await?)</pre>}</li> } }</ul>
             if let Some(n)=next { <a class="button" href=(page_link(n))>"Next page"</a> }
         </section>
     }?;
@@ -1896,7 +1918,7 @@ enum BrowserScope<'a> {
 }
 
 async fn empty_page(cx: &Cx, choices: &[(String, String)], page: &str) -> Result {
-    let body = view! {cx => if page == "Issues" { <div class="toolbar path-bar">(section_path(cx, "Issues", "/issues", None).await?)button(attrs: attributes! { disabled="disabled" }, "Create Issue")</div> }
+    let body = view! {cx => if page == "Issues" { <div class="toolbar path-bar">(section_path(cx, "Issues", "/issues", None).await?)button(attrs: attributes! { disabled="disabled" }, "Create Issue")</div><p class="panel message">"Select a workspace to browse issues."</p> }
         if page == "Agents" { <div class="toolbar path-bar">(section_path(cx, "Agents", "/agents", None).await?)button(attrs: attributes! { disabled="disabled" }, "Create Agent")</div><p class="panel message">"Select a workspace to browse agents."</p> }
     }?;
     shell_layout(
@@ -2100,7 +2122,6 @@ async fn breadcrumbs(
     checkout: Option<&str>,
     editing: Option<FileMode>,
 ) -> Result {
-    use crate::components::text_input;
     let mut parts = Vec::new();
     let mut current = RepoPathBuf::root();
     for component in path.components() {

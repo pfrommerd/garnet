@@ -72,8 +72,3 @@ pub async fn radio_group(#[default] mut attrs: Attributes, #[default] child: Vie
 pub async fn radio_group_item(label: &str, #[default] attrs: Attributes) -> Result {
     view! { <label><input type="radio" (attrs)>(label)</label> }
 }
-
-#[component]
-pub async fn native_select(#[default] mut attrs: Attributes, #[default] child: View) -> Result {
-    view! { <select class=(class!("native-select", attrs.remove("class"))) (attrs)>(child)</select> }
-}

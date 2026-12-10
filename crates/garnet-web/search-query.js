@@ -2,9 +2,11 @@
 // clipboard, undo, URL serialization, and live filtering.
 function searchQuery(field, repositoryWide) {
     const keys = ['status', 'tag', 'author', 'path', '-path', 'language'];
-    if (repositoryWide) keys.unshift('type', 'id', 'change');
-    const quote = value => /\s/.test(value) ? `"${value}"` : value;
-    const tokens = () => [...field.value.matchAll(/(?:^|(?<=\s))(?::?(type|id|change|status|tag|author|path|-path|language):(\s*)("(?:\\.|[^"\\])*(?:"|$)|[^\s]*)|"[^"]*(?:"|$)|\/(?:\\.|[^/\\])*\/(?=\s|$)|\S+)/g)];
+    if (repositoryWide) keys.unshift('type', 'in', 'id', 'change');
+    const quote = (key, value) => key === 'in' ? `"${value.replace(/["\\]/g, '\\$&')}"` : /\s/.test(value) ? `"${value}"` : value;
+    const tokenKeys = repositoryWide ? keys : ['type', 'id', 'change', ...keys];
+    const tokenPattern = new RegExp(String.raw`(?:^|(?<=\s))(?:(?::|(?!in:))(${tokenKeys.join('|')}):(\s*)("(?:\\.|[^"\\])*(?:"|$)|[^\s]*)|"[^"]*(?:"|$)|\/(?:\\.|[^/\\])*\/(?=\s|$)|\S+)`, 'g');
+    const tokens = () => [...field.value.matchAll(tokenPattern)];
     const box = document.createElement('div'); box.className = 'issue-query';
     const mirror = document.createElement('div'); mirror.className = 'issue-query-text';
     mirror.setAttribute('aria-hidden', 'true');
@@ -64,11 +66,11 @@ function searchQuery(field, repositoryWide) {
             if (!keys.includes(key)) return;
             start += key.length + 2 + token[2].length;
             const typed = field.value.slice(start, caret).replace(/^"|"$/g, '').toLowerCase();
-            const values = key === 'type' && repositoryWide ? ['file', 'issue', 'commit'] : key === 'status' ? ['open', 'closed'] : ['author', 'tag'].includes(key)
+            const values = key === 'type' ? ['file', 'issue', 'commit'] : key === 'in' ? ['::@'] : key === 'status' ? ['open', 'closed'] : ['author', 'tag'].includes(key)
                 ? [...document.querySelectorAll(`#issue-results [data-filter="${key}"]`)].map(a => a.dataset.value) : [];
             choices = values.filter(v => v.toLowerCase().includes(typed))
                 .sort((a,b) => Number(b.toLowerCase().startsWith(typed)) - Number(a.toLowerCase().startsWith(typed)))
-                .map(v => ({label: v, insert: quote(v) + (end === field.value.length ? ' ' : '')}));
+                .map(v => ({label: v, insert: quote(key, v) + (end === field.value.length ? ' ' : '')}));
         }
         if (!choices.length) return;
         list.replaceChildren(...choices.map(({label}, i) => {
@@ -129,10 +131,10 @@ function searchQuery(field, repositoryWide) {
     paint(); close();
     return { query: () => field.value.trim(), suggesting: () => !list.hidden, set(key, value) {
         const matches = tokens().filter(m => m[1] === key);
-        if (key === 'tag' && matches.some(m => m[3] === quote(value))) return;
+        if (key === 'tag' && matches.some(m => m[3] === quote(key, value))) return;
         let text = field.value;
         if (key !== 'tag') for (const m of matches.reverse()) text = text.slice(0,m.index) + text.slice(m.index+m[0].length);
-        field.value = [text.trim(), value && `:${key}: ${quote(value)}`].filter(Boolean).join(' ');
+        field.value = [text.trim(), value && `:${key}: ${quote(key, value)}`].filter(Boolean).join(' ');
         paint(); close();
     }};
 }

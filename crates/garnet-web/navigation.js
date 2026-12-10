@@ -187,6 +187,7 @@ for (const field of document.querySelectorAll('input[type=search][name=q], #issu
 }
 const form = document.querySelector('.quick-search');
 const input = form.elements.q;
+document.querySelector('.search-revisions')?.addEventListener('formdata', e => e.formData.set('q', input.value));
 const menu = document.querySelector('#suggestions');
 const switchers = document.querySelectorAll('.switcher');
 let timer, request;

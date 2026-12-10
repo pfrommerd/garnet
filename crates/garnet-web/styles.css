@@ -169,6 +169,8 @@ form .query-editor :is(input[type=search], #issue-tags) { flex: 1 1 5rem; width:
 .query-pill { font: inherit; font-size: .85rem; cursor: pointer; border: 1px solid var(--border); border-radius: 1rem; color: var(--foreground); background: var(--card); padding: 2px 8px; }
 .search-sidebar, .search-types { display: grid; align-content: start; justify-items: start; gap: 6px; }
 .search-types .button { border-radius: 1rem; }
+.search-revisions { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; margin-block: 8px; }
+.search-revisions label { grid-column: 1 / -1; font-weight: 600; }
 .search-sidebar .query-pill { max-width: 100%; overflow-wrap: anywhere; }
 .search-results p, .preview-results small { white-space: pre-wrap; overflow-wrap: anywhere; }
 .preview-results small { display: block; color: var(--muted-foreground); }
@@ -223,8 +225,7 @@ form .query-editor :is(input[type=search], #issue-tags) { flex: 1 1 5rem; width:
 .radio-segments label:has(:checked) { background: var(--background); color: var(--foreground); box-shadow: 0 1px 3px #0002; }
 .radio-segments label:has(:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; }
 .field-description { margin: 0; color: var(--muted-foreground); font-size: .875rem; }
-.field :is(.text-input, .native-select) { min-block-size: 2.25rem; }
-select.native-select { justify-self: start; max-width: 100%; background: var(--background); color: var(--foreground); border-color: var(--input); padding-inline: 10px; }
+.field .text-input { min-block-size: 2.25rem; }
 @media (max-width: 540px) { .agent-form-row { grid-template-columns: 1fr; } }
 .issue-state, .issue-icon { color: var(--issue-foreground); background: var(--issue-open); border-radius: 99px; }
 .issue-state { padding: 2px 10px; }

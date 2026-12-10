@@ -293,6 +293,13 @@ async fn selector_pages_and_filters_beyond_its_preload() {
             RefTarget::normal(id.clone()),
         );
     }
+    let head = tx
+        .repo_mut()
+        .new_commit(vec![id.clone()], repo.store().root_commit().tree())
+        .set_description("Unbookmarked head")
+        .write()
+        .await
+        .unwrap();
     tx.commit("populate picker").await.unwrap();
     let app = super::router(
         HOST.into(),
@@ -319,6 +326,122 @@ async fn selector_pages_and_filters_beyond_its_preload() {
     )
     .await;
     assert!(filtered.contains(">branch-29<") && filtered.contains("data-more=\"false\""));
+
+    let change = head.change_id().reverse_hex();
+    let short_change = crate::repository::short(&change);
+    let filtered = request(
+        &app,
+        &format!("/workspace-revisions?filter={short_change}"),
+        StatusCode::OK,
+    )
+    .await;
+    let label = format!("Head {}", crate::repository::short(&head.id().hex()));
+    assert!(filtered.contains(&format!(
+        "<span class=\"revision-label\">{label}</span><small class=\"revision-meta\" title=\"{change}\">{short_change}</small>"
+    )));
+}
+
+#[tokio::test]
+async fn creates_an_issue_on_the_commit_pinned_in_the_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings =
+        UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+    let (workspace, repo) = Workspace::init_simple(&settings, dir.path(), WorkspaceName::DEFAULT)
+        .await
+        .unwrap();
+    let root = repo.store().root_commit();
+    let mut tx = repo.start_transaction();
+    let historical = tx
+        .repo_mut()
+        .new_commit(vec![root.id().clone()], root.tree())
+        .set_description("Historical change")
+        .write()
+        .await
+        .unwrap();
+    let working = tx
+        .repo_mut()
+        .new_commit(vec![historical.id().clone()], historical.tree())
+        .set_description("Working change")
+        .write()
+        .await
+        .unwrap();
+    tx.repo_mut()
+        .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), working.id().clone())
+        .unwrap();
+    let before = tx.commit("create issue targets").await.unwrap();
+    let ws = crate::repository::WorkspaceId::test("test");
+    let loader = workspace.repo_loader();
+    let app = super::router(
+        HOST.into(),
+        super::Sources::Single(loader.clone(), ws.clone()),
+    );
+
+    let id = historical.id().hex();
+    let editor = request(
+        &app,
+        &format!("/issues/{id}?workspace={ws}&new=1"),
+        StatusCode::OK,
+    )
+    .await;
+    let (header, body) = editor
+        .split("<form ")
+        .skip(1)
+        .filter_map(|form| form.split_once('>'))
+        .find(|(header, _)| header.contains("class=\"issue-editor issue-compose\""))
+        .unwrap();
+    let (_, form_url) = get_form(header, body);
+    let (_, fields) = form_url.split_once('?').unwrap();
+    let preview = format!("/edit-impact?{fields}");
+    assert_eq!(request(&app, &preview, StatusCode::OK).await, "1");
+    let mut tx = before.start_transaction();
+    tx.repo_mut()
+        .new_commit(vec![historical.id().clone()], historical.tree())
+        .set_description("New dependent change")
+        .write()
+        .await
+        .unwrap();
+    let before = tx.commit("add a descendant while editing").await.unwrap();
+    let submit = async |expected| {
+        app.handle(
+            Request::builder()
+                .method("POST")
+                .uri("/issues")
+                .header("host", HOST)
+                .header("origin", format!("http://{HOST}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "{fields}&action=create&title=Pinned+issue&expected_descendants={expected}"
+                )))
+                .unwrap(),
+        )
+        .await
+    };
+    assert_eq!(submit(1).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        loader.op_heads_store().get_op_heads().await.unwrap(),
+        [before.op_id().clone()]
+    );
+    assert_eq!(request(&app, &preview, StatusCode::OK).await, "2");
+    let response = submit(2).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()["location"].to_str().unwrap();
+    assert!(
+        request(&app, location, StatusCode::OK)
+            .await
+            .contains("Pinned issue")
+    );
+
+    let updated = loader.load_at_head(None).await.unwrap();
+    let checkout = crate::repository::working_copy_commit(updated.view().store_view()).unwrap();
+    let checkout = updated.store().get_commit_async(checkout).await.unwrap();
+    assert_eq!(checkout.change_id(), working.change_id());
+    let amended = updated
+        .store()
+        .get_commit_async(&checkout.parent_ids()[0])
+        .await
+        .unwrap();
+    assert_eq!(amended.change_id(), historical.change_id());
+    assert!(location.starts_with(&format!("/issues/{}?", amended.id().hex())));
 }
 
 #[tokio::test]
@@ -379,13 +502,35 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
 
     let bookmark = request(&app, "/issues?ref=local%3Amain&new=1", StatusCode::OK).await;
     assert!(!bookmark.contains("Go to working copy"));
-    let historical = request(
+    let older_id = parent.id().hex();
+    let older_op = repo.op_id().hex();
+    for section in ["issues", "agents"] {
+        let working_copy = format!("/{section}/{ws}");
+        for url in [
+            format!("/{section}?ref={older_id}"),
+            format!("/{section}/{older_id}?workspace={ws}"),
+            format!("{working_copy}?op={older_op}"),
+        ] {
+            let historical = request(&app, &url, StatusCode::OK).await;
+            assert!(historical.contains(&format!(
+                "You’re viewing {section} from a different revision"
+            )));
+            assert!(
+                historical.contains(&format!("href=\"{working_copy}\">Go to working copy</a>"))
+            );
+        }
+        for url in [working_copy, format!("/{section}/{older_id}")] {
+            let page = request(&app, &url, StatusCode::OK).await;
+            assert!(!page.contains("Go to working copy"));
+        }
+    }
+    let fragment = request(
         &app,
-        &format!("/issues?ref={}", parent.id().hex()),
+        &format!("/issues?ref={older_id}&fragment=1"),
         StatusCode::OK,
     )
     .await;
-    assert!(historical.contains("Go to working copy"));
+    assert!(!fragment.contains("Go to working copy"));
     let editor = request(&app, "/issues?new=1", StatusCode::OK).await;
     assert!(
         editor.contains("Create Issue")

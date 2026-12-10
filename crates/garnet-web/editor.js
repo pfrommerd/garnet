@@ -135,20 +135,81 @@ for (const [i, header] of [...document.querySelectorAll('.composer-header')].ent
     field.addEventListener('invalid', () => select(0));
 }
 
-for (const form of document.querySelectorAll('form.file-editor')) {
-    import('/editor-asset?name=editor.js').then(({mount}) => mount(form, renderLocal)).catch(console.error);
-    const error = form.querySelector('.save-error'), submit = form.elements.commit;
-    form.addEventListener('submit', async e => {
-        e.preventDefault();
-        if (submit.disabled) return;
-        submit.disabled = true; error.hidden = true;
+const pendingRebaseCounts = new Map();
+async function fetchRebaseCount(form) {
+    const query = new URLSearchParams();
+    for (const field of ['workspace', 'reference', 'base']) query.set(field, form.elements[field].value);
+    const url = `/edit-impact?${query}`;
+    if (!pendingRebaseCounts.has(url)) {
+        const pending = fetch(url).then(async res => {
+            const body = await res.text();
+            if (!res.ok) throw Error(body || 'Could not check which commits will be rebased.');
+            if (!/^\d+$/.test(body)) throw Error('Could not read the rebase count.');
+            return Number(body);
+        }).finally(() => pendingRebaseCounts.delete(url));
+        pendingRebaseCounts.set(url, pending);
+    }
+    return pendingRebaseCounts.get(url);
+}
+
+function bindRebaseForm(form) {
+    const error = form.querySelector('.save-error');
+    const buttons = [...form.elements].filter(el => el.hasAttribute('data-rebase-label'));
+    const labels = buttons.map(button => button.textContent.trim());
+    let count, saving = false;
+    function showError(message) {
+        error.textContent = message;
+        error.hidden = !message;
+    }
+    function updateButtons() {
+        for (const [index, button] of buttons.entries()) {
+            button.disabled = saving || count === undefined;
+            button.textContent = count > 0
+                ? `${button.dataset.rebaseLabel} and rebase ${count} ${count === 1 ? 'commit' : 'commits'}`
+                : labels[index];
+        }
+    }
+    async function loadCount() {
+        count = undefined;
+        updateButtons();
         try {
-            // The create draft has an input named "action", which shadows form.action.
-            const res = await fetch(form.getAttribute('action'), {method:'POST', body:new URLSearchParams(new FormData(form))});
-            if (!res.ok || !res.redirected) throw Error(await res.text() || 'Could not save file.');
+            count = await fetchRebaseCount(form);
+        } catch (error) {
+            showError(error.message);
+        } finally {
+            updateButtons();
+        }
+    }
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (saving || count === undefined) return;
+        const data = new FormData(form, event.submitter ?? buttons[0]);
+        data.set('expected_descendants', count);
+        saving = true;
+        showError('');
+        updateButtons();
+        try {
+            // An input named "action" can shadow form.action.
+            const res = await fetch(form.getAttribute('action'), {method:'POST', body:new URLSearchParams(data)});
+            if (res.status === 409) {
+                showError(await res.text());
+                await loadCount();
+                return;
+            }
+            if (!res.ok || !res.redirected) throw Error(await res.text() || 'Could not save changes.');
             location.assign(res.url);
-        } catch (err) {
-            error.textContent = err.message; error.hidden = false; submit.disabled = false;
+            return;
+        } catch (error) {
+            showError(error.message);
+        } finally {
+            saving = false;
+            updateButtons();
         }
     });
+    loadCount();
 }
+
+for (const form of document.querySelectorAll('form.file-editor')) {
+    import('/editor-asset?name=editor.js').then(({mount}) => mount(form, renderLocal)).catch(console.error);
+}
+for (const form of document.querySelectorAll('form[data-rebase-form]')) bindRebaseForm(form);

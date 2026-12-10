@@ -11,9 +11,8 @@ pub(super) struct Trace {
 }
 
 pub(super) struct Band {
-    nodes: Vec<(usize, Lane)>,
+    lane: Lane,
     rails: [Vec<Trace>; 2],
-    wrap_rails: [Vec<Trace>; 2],
     bridge: Option<Bridge>,
 }
 
@@ -37,8 +36,8 @@ pub(super) fn x(lane: usize) -> usize {
 type Lane = (bool, usize); // (side branch, index within that group)
 
 /// Route the ancestry and side branches in separate groups of gutter lanes.
-/// A band can pair independent commits from opposite columns, but never an
-/// ancestor with its child. Edges leaving the window end in dotted stubs.
+/// Keep one row per commit in the graph's children-first order.
+/// Edges leaving the window end in dotted stubs.
 pub(super) fn layout(
     nodes: &[HistoryNode],
     lineage: &BTreeSet<CommitId>,
@@ -67,82 +66,58 @@ pub(super) fn layout(
         .collect();
     let mut trailing = Vec::new();
     let mut bands = Vec::new();
-    let mut first = 0;
-    while first < nodes.len() {
-        let (commit, parents) = &nodes[first];
-        let pair = nodes.get(first + 1).is_some_and(|(next, _)| {
-            side(commit.id()) != side(next.id())
-                && !parents.iter().any(|p| &p.target == next.id())
-                && !next.parent_ids().contains(commit.id())
-                && (!active.is_empty()
-                    || parents
-                        .iter()
-                        .any(|p| next.parent_ids().contains(&p.target)))
-        });
-        let end = first + if pair { 2 } else { 1 };
-        let mut band_nodes = Vec::new();
+    for (index, (commit, parents)) in nodes.iter().enumerate() {
         let mut segments = Vec::new();
-        let mut occupied: BTreeSet<_> = active.values().map(|(lane, _)| *lane).collect();
         let mut draw = |from: Lane, to: Lane, top, bottom, dotted| {
             segments.push((from, to, top, bottom, dotted))
         };
-        for (i, (commit, _)) in nodes.iter().enumerate().take(end).skip(first) {
-            let lane = if let Some((lane, dotted)) = active.remove(commit.id()) {
-                draw(lane, lane, 0, 50, dotted);
-                lane
-            } else {
-                let lane = free(&occupied, side(commit.id()));
-                occupied.insert(lane);
-                lane
-            };
-            band_nodes.push((i, lane));
-        }
+        let incoming = active.remove(commit.id());
+        let mut occupied: BTreeSet<_> = active.values().map(|(lane, _)| *lane).collect();
+        let lane = if let Some((lane, dotted)) = incoming {
+            draw(lane, lane, 0, 50, dotted);
+            lane
+        } else {
+            free(&occupied, side(commit.id()))
+        };
         for &(lane, dotted) in active.values() {
             draw(lane, lane, 0, 100, dotted);
         }
-        for &(i, lane) in &band_nodes {
-            occupied.remove(&lane);
-            let mut missing = false;
-            for edge in &nodes[i].1 {
-                if edge.is_missing() || indices.get(&edge.target).is_none_or(|&j| j < end) {
-                    missing = true;
-                    continue;
-                }
-                let dotted = !edge.is_direct();
-                let (parent_lane, continuing) = active.entry(&edge.target).or_insert_with(|| {
-                    let side = side(&edge.target);
-                    let parent_lane = if side != lane.0 || occupied.contains(&lane) {
-                        free(&occupied, side)
-                    } else {
-                        lane
-                    };
-                    occupied.insert(parent_lane);
-                    (parent_lane, dotted)
-                });
-                let parent_lane = *parent_lane;
-                *continuing &= dotted;
-                // Existing and new tracks meet at the next band's boundary.
-                draw(lane, parent_lane, 50, 100, dotted);
+        let mut missing = false;
+        for edge in parents {
+            if edge.is_missing() || indices.get(&edge.target).is_none_or(|&j| j <= index) {
+                missing = true;
+                continue;
             }
-            if missing {
-                let continues = more && end == nodes.len();
-                if continues {
-                    trailing.push(lane);
-                }
-                draw(lane, lane, 50, if continues { 100 } else { 88 }, true);
-            }
+            let dotted = !edge.is_direct();
+            let (parent_lane, continuing) = active.entry(&edge.target).or_insert_with(|| {
+                let side = side(&edge.target);
+                let parent_lane = if side != lane.0 || occupied.contains(&lane) {
+                    free(&occupied, side)
+                } else {
+                    lane
+                };
+                occupied.insert(parent_lane);
+                (parent_lane, dotted)
+            });
+            let parent_lane = *parent_lane;
+            *continuing &= dotted;
+            // Existing and new tracks meet at the next band's boundary.
+            draw(lane, parent_lane, 50, 100, dotted);
         }
-        for lane in band_nodes
-            .iter()
-            .map(|&(_, lane)| lane)
-            .chain(segments.iter().flat_map(|&(from, to, ..)| [from, to]))
+        if missing {
+            let continues = more && index + 1 == nodes.len();
+            if continues {
+                trailing.push(lane);
+            }
+            draw(lane, lane, 50, if continues { 100 } else { 88 }, true);
+        }
+        for lane in
+            std::iter::once(lane).chain(segments.iter().flat_map(|&(from, to, ..)| [from, to]))
         {
             let size = &mut sizes[usize::from(lane.0)];
             *size = (*size).max(lane.1 + 1);
         }
-        band_nodes.sort_by_key(|(_, lane)| *lane);
-        bands.push((band_nodes, segments));
-        first = end;
+        bands.push((lane, segments));
     }
     let widths = [
         sizes[0].max(1) * 16 + 2,
@@ -154,12 +129,10 @@ pub(super) fn layout(
         bands: bands
             .into_iter()
             .enumerate()
-            .map(|(band, (nodes, segments))| {
-                let paired = nodes.len() == 2;
+            .map(|(band, (lane, segments))| {
                 let mut row = Band {
-                    nodes,
+                    lane,
                     rails: Default::default(),
-                    wrap_rails: Default::default(),
                     bridge: (band < last).then(Bridge::default),
                 };
                 let crossings = segments
@@ -168,16 +141,6 @@ pub(super) fn layout(
                     .count();
                 for (from, to, top, bottom, dotted) in segments {
                     let rail = usize::from(from.0);
-                    // When stacked, the right gutter passes the main card
-                    // before reaching its own card, and the left passes the
-                    // side card before reaching the next bridge.
-                    if paired && ((from.0 && top == 0) || (!from.0 && bottom == 100)) {
-                        let lane = x(from.1);
-                        row.wrap_rails[rail].push(Trace {
-                            path: format!("M{lane} 0 V100"),
-                            dotted,
-                        });
-                    }
                     if let Some(bridge) = &mut row.bridge
                         && bottom == 100
                     {
@@ -301,12 +264,14 @@ mod tests {
         assert_eq!(graph.widths, [18, 18]);
         assert_eq!(graph.leading, [(false, 0)]);
         assert_eq!(graph.trailing, [(true, 0)]);
-        assert_eq!(graph.bands[1].nodes, [(1, (false, 0)), (2, (true, 0))]);
-        let [left_wrap, right_wrap] = &graph.bands[1].wrap_rails;
-        assert!(left_wrap.is_empty()); // The left lane terminates at its card.
-        assert_eq!(right_wrap.len(), 1);
-        assert_eq!(right_wrap[0].path, "M9 0 V100");
-        assert!(!right_wrap[0].dotted);
+        assert_eq!(graph.bands.len(), nodes.len());
+        assert_eq!(graph.bands[1].lane, (false, 0));
+        assert_eq!(graph.bands[2].lane, (true, 0));
+        // The right lane runs through the main row before meeting its own card.
+        let right = &graph.bands[1].rails[1];
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].path, "M9 0 C9 50 9 50 9 100");
+        assert!(!right[0].dotted);
         let bridge = graph.bands[0].bridge.as_ref().unwrap();
         assert_eq!(bridge.across[0].path, "M0 50 H100");
         assert!(
@@ -586,7 +551,10 @@ pub(super) async fn page(cx: &Cx) -> Result {
     let mut nodes = window.nodes;
     let more = nodes.len() > count && count < MAX_HISTORY_COUNT;
     nodes.truncate(count);
-    let lineage = if let (Some(repo), Some(commit)) = (&browsing_snapshot, &browsing_commit)
+    // Evolution follows the selected version’s lineage in its own snapshot,
+    // even while the workspace picker stays on a different revision.
+    let lineage = if !evolving
+        && let (Some(repo), Some(commit)) = (&browsing_snapshot, &browsing_commit)
         && commit.id() != anchor.id()
     {
         repository::history_lineage(
@@ -698,28 +666,20 @@ pub(super) async fn page(cx: &Cx) -> Result {
             if newer < offset {
                 (pagination(cx, &graph, true, &window_url(Some(newer), count + (offset - newer), evolving)).await?)
             }
-            for band in &graph.bands {
-                <div class="history-band" data-pair=(if band.nodes.len() == 2 { "true" } else { "false" })>
+            for (index, band) in graph.bands.iter().enumerate() {
+                let commit = &nodes[index].0;
+                let state = cards[index];
+                let version = evolution.as_ref().filter(|_| state.evolving);
+                <div class="history-band">
                     for side in [0, 1] {
-                        let markers: Vec<_> = band.nodes.iter().filter(|(_, lane)| usize::from(lane.0) == side)
-                            .map(|&(index, lane)| (x(lane.1), cards[index].current)).collect();
-                        (rail(cx, side, graph.widths[side], &band.rails[side], &markers).await?)
-                        if !band.wrap_rails[side].is_empty() {
-                            <div class="history-wrap-rail" data-wrap-rail=(if side == 0 { "left" } else { "right" }) aria-hidden="true">
-                                (rail_tracks(cx, graph.widths[side], &band.wrap_rails[side]).await?)
-                            </div>
-                        }
+                        let marker = (usize::from(band.lane.0) == side).then_some((x(band.lane.1), state.current));
+                        (rail(cx, side, graph.widths[side], &band.rails[side], marker.as_slice()).await?)
                     }
-                        for &(index,_) in &band.nodes {
-                            let commit = &nodes[index].0;
-                            let state = cards[index];
-                            let version = evolution.as_ref().filter(|_| state.evolving);
-                            <div class="history-graph-entry" id=(state.evolving.then_some("history-inline-version")) data-history-commit=(commit.id().hex()) data-history-column=(if lineage.contains(commit.id()) { "main" } else { "side" })>
-                                if let Some(version) = version { (arrow(cx, version.older.as_deref(), true).await?) }
-                                (card(cx, &card_context, commit, &credits[index], state, outdated_ids.contains(commit.id()), CardPlacement::Inline).await?)
-                                if let Some(version) = version { (arrow(cx, version.newer.as_deref(), false).await?) }
-                            </div>
-                        }
+                    <div class="history-graph-entry" id=(state.evolving.then_some("history-inline-version")) data-history-commit=(commit.id().hex()) data-history-column=(if band.lane.0 { "side" } else { "main" })>
+                        if let Some(version) = version { (arrow(cx, version.older.as_deref(), true).await?) }
+                        (card(cx, &card_context, commit, &credits[index], state, outdated_ids.contains(commit.id()), CardPlacement::Inline).await?)
+                        if let Some(version) = version { (arrow(cx, version.newer.as_deref(), false).await?) }
+                    </div>
                 </div>
                 if let Some(bridge) = &band.bridge {
                     <div class="history-bridge" data-crossing=((!bridge.across.is_empty()).then_some("true")) aria-hidden="true">
@@ -835,7 +795,7 @@ async fn card(
             <a class="summary" href=(&commit_url)>(summary(commit))</a>
             if is_outdated { (outdated(cx).await?) }
             for rev in revisions.iter().filter(|rev| rev.id == *commit.id()) { badge((&rev.label)) }
-            if let Some(authors) = authors { (attribution_ui::line(cx, authors, commit, roster_id, now, false).await?) }
+            if let Some(authors) = authors { (attribution_ui::history_line(cx, authors, commit, roster_id, now).await?) }
         </div>
         <div class="history-revision">
             <div class="history-ids mono">

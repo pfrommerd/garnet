@@ -12,7 +12,7 @@ fn tag_url(links: &Links, q: &Query, tag: &str) -> String {
     links.route("/issues", &[("q", &q.with("tag", tag))])
 }
 async fn hidden(cx: &Cx, links: &Links, id: &str) -> Result {
-    view! {cx => <input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="reference" value=(&links.reference)><input type="hidden" name="base" value=(&links.id)><input type="hidden" name="id" value=(id)>}
+    view! {cx => <input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="reference" value=(links.browsing_ref())><input type="hidden" name="base" value=(&links.id)><input type="hidden" name="id" value=(id)><p role="alert" class="save-error" hidden="hidden"></p>}
 }
 
 async fn issue_ids(
@@ -61,11 +61,11 @@ pub(super) async fn page(
         };
         if new || query(cx, "edit").is_some() {
             return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(if new {"Create Issue"} else {"Edit issue"})).await?)</div>
-            <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)
+            <form method="post" action="/issues" data-rebase-form="true" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)
             <input class="issue-title" name="title" aria-label="Issue title" placeholder="Issue title" maxlength="240" required="required" value=(&doc.title)>
             (editor::composer(cx,&doc.description,"Description",12,false).await?)
             <div><label for="issue-tags">"Tags"</label><input id="issue-tags" name="tags" placeholder="Space-separated tags" value=(garnet_issues::format_tags(&doc.tags))></div>
-            <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class=(if new {"issue-positive"} else {"primary"}) name="action" value=(if new{"create"}else{"edit"}) }, (if new{"Create Issue"}else{"Save changes"}))</div></form>};
+            <div class="issue-actions"><a href=(url(&id,""))>"Cancel"</a>button(attrs: attributes! { class=(if new {"issue-positive"} else {"primary"}) name="action" value=(if new{"create"}else{"edit"}) data-rebase-label=(if new { "Create issue" } else { "Save" }) disabled="disabled" }, (if new{"Create Issue"}else{"Save changes"}))</div></form>};
         }
         let doc = std::sync::Arc::new(doc);
         let Some(repo) = repo else {
@@ -92,18 +92,18 @@ pub(super) async fn page(
             ("close", "Close issue")
         };
         return view! {cx => <div class="toolbar path-bar">(section_path(cx,"Issues",&base,Some(&doc.title)).await?)<div class="issue-actions"><a class="button" href=(url(&id,"edit"))>"Edit issue"</a>
-            <form id="issue-state-form" method="post" action="/issues">(hidden(cx,links,&id).await?)button(attrs: attributes! { name="action" value=(state_action) }, (state_label))</form>
+            <form id="issue-state-form" method="post" action="/issues" data-rebase-form="true">(hidden(cx,links,&id).await?)button(attrs: attributes! { name="action" value=(state_action) data-rebase-label=(state_label) disabled="disabled" }, (state_label))</form>
         </div></div>
         <article class="panel"><div class="panel-heading"><span class=(if doc.closed{"issue-state closed"}else{"issue-state"})>(if doc.closed{"Closed"}else{"Open"})</span> " " (&doc.author) " " (&doc.created) <small class="muted">(attribution[0].label())</small>
         for tag in &doc.tags {" " <a class="badge" href=(tag_url(links,&Query::default(),tag))>(tag)</a>}</div><div class="prose">(markdown(&doc.description))</div></article>
         for (i,comment) in doc.comments.iter().enumerate(){<article class="panel" id=(format!("comment-{}",i+1))>
             <details class="comment-edit"><summary class="panel-heading"><span>(&comment.author) " · " (&comment.created) <small class="muted">(attribution[i+1].label())</small></span><span class="button flat-tab">"Edit comment"</span></summary>
-                <form method="post" action="/issues" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)>(editor::composer(cx,&comment.body,"Edit comment",4,true).await?)<div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" }, "Save comment")</div></form>
+                <form method="post" action="/issues" data-rebase-form="true" class="issue-editor issue-compose">(hidden(cx,links,&id).await?)<input type="hidden" name="comment_index" value=(i)>(editor::composer(cx,&comment.body,"Edit comment",4,true).await?)<div class="issue-actions">button(attrs: attributes! { class="primary" name="action" value="edit-comment" data-rebase-label="Save comment" disabled="disabled" }, "Save comment")</div></form>
             </details><div class="prose">(markdown(&comment.body))</div></article>}
-        <form class="issue-editor issue-compose" method="post" action="/issues">(hidden(cx,links,&id).await?)(editor::composer(cx,"","Add a comment",4,true).await?)
+        <form class="issue-editor issue-compose" method="post" action="/issues" data-rebase-form="true">(hidden(cx,links,&id).await?)(editor::composer(cx,"","Add a comment",4,true).await?)
             <div class="issue-actions">
-                button(attrs: attributes! { class=(if doc.closed {""} else {"issue-positive"}) form="issue-state-form" name="action" value=(state_action) }, (state_label))
-                button(attrs: attributes! { class="primary" name="action" value="comment" }, "Comment")
+                button(attrs: attributes! { class=(if doc.closed {""} else {"issue-positive"}) form="issue-state-form" name="action" value=(state_action) data-rebase-label=(state_label) disabled="disabled" }, (state_label))
+                button(attrs: attributes! { class="primary" name="action" value="comment" data-rebase-label="Comment" disabled="disabled" }, "Comment")
             </div>
         </form>};
     }

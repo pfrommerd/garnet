@@ -216,6 +216,7 @@ fn direct_and_mounted_command_repositories_share_the_same_contract() {
                     delete: false,
                     rename: None,
                     related: None,
+                    expected_descendants: None,
                     path: "notes/test.md".into(),
                     create: true,
                     base: base.hex(),
@@ -393,6 +394,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
         let mut author = settings().signature();
         author.name = "Original Author".into();
         author.email = "original@example.org".into();
+        author.timestamp.timestamp.0 -= 86_400_000;
         let seed = tx
             .repo_mut()
             .new_commit(vec![root.id().clone()], root.tree())
@@ -415,6 +417,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                     delete: false,
                     rename: None,
                     related: None,
+                    expected_descendants: None,
                     path: "notes/test.md".into(),
                     create: true,
                     base,
@@ -450,7 +453,10 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
             .unwrap();
         assert_eq!(amended.change_id(), original.change_id());
         assert_eq!(amended.parent_ids(), original.parent_ids());
-        assert_eq!(amended.author(), original.author());
+        assert_eq!(amended.author().name, original.author().name);
+        assert_eq!(amended.author().email, original.author().email);
+        assert_eq!(amended.author().timestamp, amended.committer().timestamp);
+        assert_ne!(amended.author().timestamp, original.author().timestamp);
         let meta = repository
             .repository()
             .read_metadata(&amended.id().into())
@@ -502,6 +508,7 @@ fn generated_file_is_scoped_and_searchable_through_the_mount() {
                     delete: false,
                     rename: None,
                     related: None,
+                    expected_descendants: None,
                     path: saved.path.clone(),
                     create: false,
                     base: saved.checkout.clone().unwrap(),

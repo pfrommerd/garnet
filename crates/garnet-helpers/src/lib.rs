@@ -10,7 +10,10 @@ mod checkout_edit;
 mod file_edit;
 
 pub use checkout_edit::{CheckoutAction, CheckoutEdit, Updated};
-pub use file_edit::{FileEdit, RelatedPath, Rename, Saved};
+pub use file_edit::{
+    FileEdit, REBASE_COUNT_CHANGED, RelatedPath, Rename, Saved, descendant_count,
+    file_edit_rebase_count,
+};
 
 use garnet_core::Result;
 use jj_lib::backend::CommitId;

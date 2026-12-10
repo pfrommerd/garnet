@@ -712,7 +712,7 @@ impl Repository {
             }
         }
         // Unbookmarked histories are still browseable; expose each visible head.
-        let known: BTreeSet<_> = revisions.iter().map(|rev| rev.id.clone()).collect();
+        let mut known: BTreeSet<_> = revisions.iter().map(|rev| rev.id.clone()).collect();
         let mut heads: Vec<_> = repo
             .view()
             .heads()
@@ -727,8 +727,9 @@ impl Repository {
                 format!("Head {}", short(&id.hex()))
             };
             revisions.push(Revision::new(&format!("head:{}", id.hex()), &label, id, 6));
+            known.insert(id.clone());
         }
-        // Local and remote bookmarks often share a target. Read each target once.
+        // Read each distinct revision target once, including unbookmarked heads.
         let changes: std::collections::BTreeMap<_, _> = futures::stream::iter(known)
             .map(|id| async move {
                 let commit = repo

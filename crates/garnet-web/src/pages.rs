@@ -176,18 +176,6 @@ pub(crate) async fn issues(cx: &Cx) -> Result {
     if query(cx, "fragment").is_some() {
         return Ok(body);
     }
-    let body = if revisions
-        .iter()
-        .any(|r| r.key == "@" && &r.id != commit.id())
-    {
-        let working_copy_url = picker_url("/issues", &links.workspace, "@", "", "");
-        view! {cx => <aside class="panel issue-revision-notice">
-            <span>"You’re viewing issues from a different revision than this workspace’s working copy."</span>
-            <a class="button" href=(working_copy_url)>"Go to working copy"</a>
-        </aside>(body)}?
-    } else {
-        body
-    };
     shell(
         cx,
         &selected,
@@ -215,6 +203,8 @@ pub(crate) struct IssueForm {
     #[serde(default)]
     action: String,
     comment_index: Option<usize>,
+    #[serde(default)]
+    expected_descendants: Option<usize>,
 }
 use topcoat::router::{Body, content::Form, response::Response, route};
 #[derive(serde::Deserialize)]
@@ -360,7 +350,7 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
     } else {
         &form.reference
     };
-    let prepared = garnet_issues::prepare(
+    let mut prepared = garnet_issues::prepare(
         &scope.source.commit(&form.base).await?,
         reference,
         &form.id,
@@ -371,9 +361,15 @@ pub(crate) async fn save_issue(cx: &Cx, Form(form): Form<IssueForm>) -> Result<R
     .map_err(|e| bad_request(e.to_string()))?;
     let delete = prepared.edit.delete;
     let id = prepared.id;
-    let saved = sources
+    prepared.edit.expected_descendants = form.expected_descendants;
+    let saved = match sources
         .edit_file(sources.workspace_id(&form.workspace)?, prepared.edit)
-        .await?;
+        .await
+    {
+        Ok(saved) => saved,
+        Err(error) if editor::rebase_conflict(&error) => return editor::rebase_conflict_response(),
+        Err(error) => return Err(error),
+    };
     let target = if reference == "@" || reference.starts_with("local:") {
         reference
     } else {
@@ -1080,15 +1076,6 @@ pub(crate) async fn targeted_issues(cx: &Cx) -> Result {
     if query(cx, "fragment").is_some() {
         return Ok(body);
     }
-    let body = if revisions
-        .iter()
-        .any(|r| r.key == "@" && &r.id != target.commit.id())
-    {
-        view! {cx => <aside class="panel issue-revision-notice"><span>"You’re viewing issues from a different revision than this workspace’s working copy."</span>
-        <a class="button" href=(picker_url("/issues",&target.links.workspace,"@","",""))>"Go to working copy"</a></aside>(body)}?
-    } else {
-        body
-    };
     shell_layout(
         cx,
         target.browser(),
@@ -1759,7 +1746,7 @@ pub(crate) async fn change_page(cx: &Cx) -> Result {
                     <a class="summary" href=(links.commit(&id, None, None))>(summary(commit))</a>
                     if outdated.contains(commit.id()) { (history_graph::outdated(cx).await?) }
                     else if version.current { badge("Current") }
-                    if let Some(credit) = credit { (attribution_ui::line(cx, credit, commit, &roster_id, now, true).await?) }
+                    if let Some(credit) = credit { (attribution_ui::version_line(cx, credit, commit, &roster_id, now).await?) }
                 </div><a class="mono" title=(&id) href=(links.commit(&id, None, None))>(short(&id))</a></li>
             }
         </ul></section>
@@ -2038,11 +2025,11 @@ async fn shell_layout(
     sidebar: Option<View>,
     body: View,
 ) -> Result {
-    let destination = match page {
-        "Agents" => "/agents",
-        "Issues" => "/issues",
-        "History" => "/history",
-        _ => "/",
+    let (destination, revision_subject) = match page {
+        "Agents" => ("/agents", Some("agents")),
+        "Issues" => ("/issues", Some("issues")),
+        "History" => ("/history", None),
+        _ => ("/", None),
     };
     let loaded;
     let revisions = if revisions.is_empty()
@@ -2063,6 +2050,28 @@ async fn shell_layout(
         BrowserScope::Catalog(choices) => ("", choices, ""),
     };
     let id = links.map_or("", |l| l.id.as_str());
+    let revision_notice = if let (Some(subject), BrowserScope::Workspace(scope)) =
+        (revision_subject, scope)
+        && !id.is_empty()
+    {
+        let working_copy = if query(cx, "op").is_some_and(|op| !op.is_empty()) {
+            // A pinned operation may have a different @ from the live workspace.
+            match scope.source.heads().await?.as_slice() {
+                [head] => {
+                    let current = scope.source.load(&head.hex()).await?;
+                    repository::working_copy_commit(current.view().store_view()).map(|id| id.hex())
+                }
+                _ => None,
+            }
+        } else {
+            revisions.iter().find(|r| r.key == "@").map(|r| r.id.hex())
+        };
+        working_copy
+            .is_some_and(|working_copy| working_copy != id)
+            .then(|| (subject, picker_url(destination, key, "@", "", "")))
+    } else {
+        None
+    };
     let workspace = choices
         .iter()
         .find(|(k, _)| k == key)
@@ -2160,7 +2169,15 @@ async fn shell_layout(
                         toggle(pressed: false, attrs: attributes! { class="theme-toggle" type="button" hidden="hidden" aria-label="Dark mode" title="Toggle dark mode" }, "◐")
                     </div>
                 </header>
-                <div class="page-grid" tabindex="-1">if let Some(sidebar) = sidebar { (sidebar) }<main>(body)</main></div>
+                <div class="page-grid" tabindex="-1">if let Some(sidebar) = sidebar { (sidebar) }<main>
+                    if let Some((subject, url)) = revision_notice {
+                        <aside class="panel revision-notice">
+                            <span>"You’re viewing " (subject) " from a different revision than this workspace’s working copy."</span>
+                            <a class="button" href=(url)>"Go to working copy"</a>
+                        </aside>
+                    }
+                    (body)
+                </main></div>
             </body>
         </html>
     }
@@ -2244,7 +2261,7 @@ async fn breadcrumbs(
                 }
             </nav>
             if editing.is_some() { <div class="file-commit-actions"><a class="button" href=(links.tree(path))>"Cancel"</a>
-                button(attrs: attributes! { form="file-editor" name="commit" class="primary" type="submit" }, "Save Changes")</div> }
+                button(attrs: attributes! { form="file-editor" name="commit" class="primary" type="submit" data-rebase-label="Save" disabled="disabled" }, "Save Changes")</div> }
             if let Some(expected) = checkout {
                 button(attrs: attributes! { class="wc-control" type="button" popovertarget="wc-actions" }, (if is_working_copy { "Working Copy ▾" } else { "Make Working Copy ▾" }))
                 <div popover="auto" id="wc-actions" class="switch-options"><small>(workspace) " · " <code title=(&links.id)>(short(&links.id))</code></small>

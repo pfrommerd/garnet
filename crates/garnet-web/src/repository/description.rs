@@ -145,13 +145,7 @@ async fn current_version(
 
 async fn descendant_count(repo: &ReadonlyRepo, id: &CommitId) -> Result<usize> {
     // Count descendant IDs without loading their commit objects just to display the form.
-    let root = ResolvedRevsetExpression::commit(id.clone());
-    root.descendants()
-        .minus(&root)
-        .evaluate(repo)
-        .map_err(read_error)?
-        .stream()
-        .try_fold(0, |count, _| std::future::ready(Ok(count + 1)))
+    garnet_helpers::descendant_count(repo, id)
         .await
-        .map_err(read_error)
+        .map_err(|error| read_error(std::io::Error::other(error)))
 }

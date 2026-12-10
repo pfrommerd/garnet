@@ -255,6 +255,7 @@ fn mount_and_web_edits_share_authorship() {
     let mut author = settings(root.path(), "").signature();
     author.name = "Alice".into();
     author.email = "alice@example.org".into();
+    author.timestamp.timestamp.0 -= 86_400_000;
     let mut tx = repo.start_transaction();
     let seed = tx
         .repo_mut()
@@ -301,8 +302,11 @@ fn mount_and_web_edits_share_authorship() {
             .metadata_id
     };
     assert_ne!(meta_id(&seed), meta_id(&snapshot));
-    assert_eq!(meta_id(&snapshot), meta_id(&saved));
-    assert_eq!(saved.author(), &author);
+    assert_eq!(snapshot.author().timestamp, snapshot.committer().timestamp);
+    assert_ne!(snapshot.author().timestamp, author.timestamp);
+    assert_eq!(saved.author().timestamp, saved.committer().timestamp);
+    assert_eq!(saved.author().name, author.name);
+    assert_eq!(saved.author().email, author.email);
     assert_eq!(saved.change_id(), seed.change_id());
     let metadata = records
         .repository()

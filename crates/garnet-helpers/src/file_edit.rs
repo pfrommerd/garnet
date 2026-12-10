@@ -1,13 +1,14 @@
 //! Amend the selected change with a single file edit.
-use futures::future::LocalBoxFuture;
+use futures::{TryStreamExt as _, future::LocalBoxFuture};
 use garnet_core::Result;
 use jj_lib::{
     backend::{CommitId, CopyId, FileId, TreeValue},
     merged_tree_builder::MergedTreeBuilder,
     object_id::ObjectId as _,
     ref_name::WorkspaceName,
-    repo::{Repo as _, RepoLoader},
+    repo::{ReadonlyRepo, Repo as _, RepoLoader},
     repo_path::RepoPathBuf,
+    revset::ResolvedRevsetExpression,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,9 @@ pub struct FileEdit {
     pub rename: Option<Rename>,
     #[serde(default)]
     pub related: Option<RelatedPath>,
+    /// If supplied, do not publish an edit that rebases a different number of commits.
+    #[serde(default)]
+    pub expected_descendants: Option<usize>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Rename {
@@ -77,28 +81,40 @@ impl FileEdit {
     }
 }
 
-/// Stores a file's new content at a path, given the version it replaces.
-type Write<'a> =
-    dyn Fn(RepoPathBuf, Option<FileId>, Vec<u8>) -> LocalBoxFuture<'a, Result<FileId>> + 'a;
+pub const REBASE_COUNT_CHANGED: &str =
+    "The number of commits to rebase changed. Review the new count before saving.";
 
-async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -> Result<Saved> {
-    if edit.content.len() > 256 * 1024
-        || (edit.delete && edit.create)
-        || (edit.rename.is_some() && (edit.create || edit.delete))
-    {
-        return Err("invalid file edit".into());
-    }
-    let name = WorkspaceName::DEFAULT;
-    // A workspace left with several heads is merged first, as jj does on any load.
-    let repo = loader.load_at_head(Some(name)).await?;
+pub async fn descendant_count(repo: &ReadonlyRepo, id: &CommitId) -> Result<usize> {
+    let target = ResolvedRevsetExpression::commit(id.clone());
+    Ok(target
+        .descendants()
+        .minus(&target)
+        .evaluate(repo)?
+        .stream()
+        .try_fold(0, |count, _| std::future::ready(Ok(count + 1)))
+        .await?)
+}
+
+pub async fn file_edit_rebase_count(
+    repo: &ReadonlyRepo,
+    base: &str,
+    reference: &str,
+) -> Result<usize> {
+    let (current, _) = edit_target(repo, base, reference).await?;
+    descendant_count(repo, current.id()).await
+}
+
+async fn edit_target(
+    repo: &ReadonlyRepo,
+    base: &str,
+    reference: &str,
+) -> Result<(jj_lib::commit::Commit, jj_lib::commit::Commit)> {
     let store = repo.store();
-    let creating = edit.create;
-    let mut path = RepoPathBuf::from_internal_string(&edit.path)?;
-    let base_id = CommitId::try_from_hex(&edit.base)
+    let base_id = CommitId::try_from_hex(base)
         .filter(|i| i.as_bytes().len() == store.commit_id_length())
         .ok_or("invalid base commit")?;
-    let working = matches!(edit.reference.as_str(), "" | "@");
-    let bookmark = edit.reference.strip_prefix("local:");
+    let working = matches!(reference, "" | "@");
+    let bookmark = reference.strip_prefix("local:");
     let current_id = if working {
         working_copy_commit(repo.view().store_view())?
     } else if let Some(name) = bookmark {
@@ -134,6 +150,44 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
             })
     {
         return Err("selected revision is no longer visible; reload before saving".into());
+    }
+    Ok((current, base))
+}
+
+/// Stores a file's new content at a path, given the version it replaces.
+type Write<'a> =
+    dyn Fn(RepoPathBuf, Option<FileId>, Vec<u8>) -> LocalBoxFuture<'a, Result<FileId>> + 'a;
+
+async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -> Result<Saved> {
+    if edit.content.len() > 256 * 1024
+        || (edit.delete && edit.create)
+        || (edit.rename.is_some() && (edit.create || edit.delete))
+    {
+        return Err("invalid file edit".into());
+    }
+    let name = WorkspaceName::DEFAULT;
+    let heads = loader.op_heads_store();
+    let (_lock, repo) = if edit.expected_descendants.is_some() {
+        // A confirmed edit must use the same head for validation and publication.
+        let lock = heads.lock().await?;
+        let ids = heads.get_op_heads().await?;
+        let [head] = ids.as_slice() else {
+            return Err(REBASE_COUNT_CHANGED.into());
+        };
+        let op = loader.load_operation(head).await?;
+        (Some(lock), loader.load_at(&op).await?)
+    } else {
+        // Existing callers reconcile divergent heads on load, as jj normally does.
+        (None, loader.load_at_head(Some(name)).await?)
+    };
+    let store = repo.store();
+    let creating = edit.create;
+    let mut path = RepoPathBuf::from_internal_string(&edit.path)?;
+    let (current, base) = edit_target(&repo, &edit.base, &edit.reference).await?;
+    if let Some(expected) = edit.expected_descendants
+        && descendant_count(&repo, current.id()).await? != expected
+    {
+        return Err(REBASE_COUNT_CHANGED.into());
     }
     let shown = base.tree().path_value(&path).await?;
     let old = current.tree().path_value(&path).await?;
@@ -271,7 +325,13 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
         .set_tree(tree.write_tree().await?)
         .write()
         .await?;
-    tx.repo_mut().rebase_descendants().await?;
+    let rebased = tx.repo_mut().rebase_descendants().await?;
+    if edit
+        .expected_descendants
+        .is_some_and(|expected| rebased != expected)
+    {
+        return Err(REBASE_COUNT_CHANGED.into());
+    }
     let checkout = tx
         .repo()
         .view()
@@ -279,15 +339,18 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
         .filter(|id| Some(*id) != repo.view().get_wc_commit_id(name))
         .map(|id| id.hex());
     // Replace exactly the head this edit was built on.
-    let repo = tx.write(message).await?.leave_unpublished();
-    loader
-        .op_heads_store()
-        .update_op_heads(repo.operation().parent_ids(), repo.op_id())
+    let updated = tx.write(message).await?.leave_unpublished();
+    if edit.expected_descendants.is_some() && heads.get_op_heads().await? != [repo.op_id().clone()]
+    {
+        return Err(REBASE_COUNT_CHANGED.into());
+    }
+    heads
+        .update_op_heads(updated.operation().parent_ids(), updated.op_id())
         .await?;
     Ok(Saved {
         path: destination.map_or(edit.path, |p| p.as_internal_file_string().to_owned()),
         commit: amended.id().hex(),
         checkout,
-        operation: repo.op_id().hex(),
+        operation: updated.op_id().hex(),
     })
 }

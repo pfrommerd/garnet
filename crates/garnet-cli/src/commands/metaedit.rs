@@ -71,9 +71,8 @@ pub(crate) struct MetaeditArgs {
 
     /// Update the author to the configured user
     ///
-    /// This updates the author name and email. The author timestamp is
-    /// not modified – use --update-author-timestamp to update the author
-    /// timestamp.
+    /// When the author name or email changes, the author date is also set to
+    /// the current time unless --author-timestamp is supplied.
     ///
     /// You can use it in combination with the JJ_USER and JJ_EMAIL
     /// environment variables to set a different author:
@@ -84,8 +83,8 @@ pub(crate) struct MetaeditArgs {
 
     /// Set author to the provided string
     ///
-    /// This changes author name and email while retaining author
-    /// timestamp for non-discardable commits.
+    /// When the author name or email changes, the author date is also set to
+    /// the current time unless --author-timestamp is supplied.
     ///
     /// ```shell
     /// $ gn metaedit --author "Foo Bar <foo@bar.com>"
@@ -201,18 +200,19 @@ pub(crate) async fn cmd_metaedit(
                     new_author.name = commit_builder.committer().name.clone();
                     new_author.email = commit_builder.committer().email.clone();
                 }
-                if args.update_author_timestamp {
+                // For an unset author the builder may already have filled in
+                // the configured identity, so compare with the original commit.
+                let author_changed =
+                    new_author.name != old_author.name || new_author.email != old_author.email;
+                if args.update_author_timestamp
+                    || (author_changed && (args.author.is_some() || args.update_author))
+                {
                     new_author.timestamp = commit_builder.committer().timestamp;
                 }
                 if let Some(author_date) = args.author_timestamp {
                     new_author.timestamp = author_date;
                 }
-                // If the old commit had an unset author, the commit builder
-                // may already have the author updated from the current config.
-                // Thus, compare to the actual old_author to correctly detect
-                // changes.
-                if new_author.name != old_author.name
-                    || new_author.email != old_author.email
+                if author_changed
                     || (new_author.timestamp != commit_builder.author().timestamp
                         && new_author.timestamp != old_author.timestamp)
                 {

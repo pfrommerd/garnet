@@ -1,4 +1,4 @@
-// The directory view renders one shared action menu and inline editor template.
+// The directory view renders one shared action menu and edit popup.
 {
     const menu = document.getElementById('file-action-menu');
     if (menu) {
@@ -11,12 +11,15 @@
                 trigger = button;
             });
         }
+        function position(pane, anchor) {
+            const rect = anchor.getBoundingClientRect();
+            const gap = 4;
+            pane.style.left = `${Math.max(gap, Math.min(rect.right - pane.offsetWidth, innerWidth - pane.offsetWidth - gap))}px`;
+            pane.style.top = `${rect.bottom + gap + pane.offsetHeight <= innerHeight ? rect.bottom + gap : Math.max(gap, rect.top - pane.offsetHeight - gap)}px`;
+        }
         menu.addEventListener('toggle', () => {
             if (!menu.matches(':popover-open')) return;
-            const rect = trigger.getBoundingClientRect();
-            const gap = 4;
-            menu.style.left = `${Math.max(gap, Math.min(rect.right - menu.offsetWidth, innerWidth - menu.offsetWidth - gap))}px`;
-            menu.style.top = `${rect.bottom + gap + menu.offsetHeight <= innerHeight ? rect.bottom + gap : Math.max(gap, rect.top - menu.offsetHeight - gap)}px`;
+            position(menu, trigger);
             rename.focus();
         });
         menu.addEventListener('keydown', event => {
@@ -27,42 +30,49 @@
         menu.addEventListener('focusout', event => {
             if (event.relatedTarget && !menu.contains(event.relatedTarget) && menu.matches(':popover-open')) menu.hidePopover();
         });
-        async function submit(button, action, filename = '') {
-            const {workspace, reference, base, path} = button.dataset;
-            button.disabled = true;
-            try {
-                const res = await fetch('/files/save', {method: 'POST', body: new URLSearchParams({workspace, reference, base, path, action, filename})});
-                if (!res.ok || !res.redirected) throw Error(await res.text() || 'Could not update entry.');
-                location.assign(res.url);
-            } catch (error) { alert(error.message); button.disabled = false; }
-        }
-        remove.onclick = () => {
-            const button = trigger;
+        const pane = document.getElementById('file-action-pane');
+        let anchor;
+        new ResizeObserver(() => {
+            if (pane.matches(':popover-open')) position(pane, anchor);
+        }).observe(pane);
+        function openAction(action) {
+            anchor = trigger;
             menu.hidePopover();
-            const suffix = button.dataset.kind === 'Directory' ? ' and all its contents' : '';
-            if (confirm(`Delete “${button.dataset.path}”${suffix}?`)) submit(button, 'delete');
-        };
-        rename.onclick = () => {
-            const button = trigger;
-            menu.hidePopover();
-            const link = button.closest('tr,li').querySelector('a');
-            const form = document.getElementById('file-rename-editor').content.firstElementChild.cloneNode(true);
-            const icon = link.querySelector('.file-icon');
-            if (icon) form.prepend(icon.cloneNode(true));
+            const form = document.getElementById(`file-${action}-editor`).content.firstElementChild.cloneNode(true);
+            for (const field of ['workspace', 'reference', 'base', 'path']) form.elements[field].value = anchor.dataset[field];
             const input = form.elements.filename;
-            const original = button.dataset.path.split('/').pop();
-            input.value = original;
-            const close = () => { input.onblur = null; form.replaceWith(link); };
-            input.onblur = () => { if (!button.disabled) close(); };
-            form.onsubmit = event => {
-                event.preventDefault();
-                if (button.disabled) return;
-                if (input.value === original) { close(); button.focus(); }
-                else submit(button, 'rename', input.value);
-            };
-            link.replaceWith(form);
-            input.focus();
-            input.select();
-        };
+            const cancel = form.querySelector('[data-cancel]');
+            if (action === 'rename') {
+                pane.setAttribute('aria-label', 'Rename entry');
+                pane.removeAttribute('aria-describedby');
+                const original = anchor.dataset.path.split('/').pop();
+                input.value = original;
+                const validate = () => input.setCustomValidity(input.value === original ? 'Enter a new name.' : '');
+                input.addEventListener('input', validate);
+                validate();
+            } else {
+                pane.setAttribute('aria-label', 'Delete entry');
+                pane.setAttribute('aria-describedby', 'file-delete-warning');
+                const suffix = anchor.dataset.kind === 'Directory' ? ' and all its contents' : '';
+                form.querySelector('#file-delete-warning').textContent = `Delete “${anchor.dataset.path}”${suffix}?`;
+            }
+            const close = () => { pane.hidePopover(); anchor.focus(); };
+            cancel.onclick = close;
+            form.addEventListener('keydown', event => {
+                if (event.key === 'Escape') { event.preventDefault(); close(); }
+            });
+            pane.replaceChildren(form);
+            pane.showPopover();
+            position(pane, anchor);
+            bindRebaseForm(form);
+            if (input) {
+                input.focus();
+                input.select();
+            } else {
+                cancel.focus();
+            }
+        }
+        rename.onclick = () => openAction('rename');
+        remove.onclick = () => openAction('delete');
     }
 }

@@ -108,7 +108,10 @@ async fn history_expands_toward_newer_commits_and_keeps_forks_along_older_histor
     assert!(
         older.find(">Side branch off old fork<").unwrap() < older.find(">Old fork point<").unwrap()
     );
-    assert!(older.contains("data-pair=\"true\""));
+    assert_eq!(
+        older.matches("class=\"history-band\"").count(),
+        older.matches("data-history-commit=").count()
+    );
 }
 
 #[tokio::test]
@@ -225,24 +228,36 @@ async fn history_draws_forks_merges_and_path_relevant_branches() {
     let branch_url = format!("/history/{}?workspace={ws}", relevant.id().hex());
     let branch_graph = request(&app, &branch_url, StatusCode::OK).await;
     assert!(branch_graph.contains("class=\"history-bridge\" data-crossing=\"true\""));
-    let pair = branch_graph
-        .split_once("class=\"history-band\" data-pair=\"true\"")
-        .unwrap()
-        .1
-        .split_once("class=\"history-band\"")
-        .unwrap()
-        .0;
-    let main = pair.find("data-history-column=\"main\"").unwrap();
-    let side = pair.find("data-history-column=\"side\"").unwrap();
-    assert!(main < side && pair[main..side].contains(">Branch edits source<"));
-    assert!(pair[side..].contains(">Sibling branch<"));
-    assert!(pair.contains("data-wrap-rail=\"left\""));
-    assert!(pair.contains("data-wrap-rail=\"right\""));
-    let (left_rail, right_rail) = pair[..main]
-        .split_once("data-history-rail=\"right\"")
+    let bands: Vec<_> = branch_graph
+        .split("class=\"history-band\">")
+        .skip(1)
+        .collect();
+    assert!(
+        bands
+            .iter()
+            .all(|band| band.matches("data-history-commit=").count() == 1)
+    );
+    let main = bands
+        .iter()
+        .position(|band| band.contains(">Branch edits source<"))
         .unwrap();
-    for rail in [left_rail, right_rail] {
-        assert!(rail.contains("y=\"50%\" width=\"1\""));
+    let side = bands
+        .iter()
+        .position(|band| band.contains(">Sibling branch<"))
+        .unwrap();
+    // The newer sibling keeps its position instead of being moved after the main card.
+    assert!(side < main);
+    for (band, marker_side) in [(bands[main], "left"), (bands[side], "right")] {
+        let rail = band
+            .split_once(&format!("data-history-rail=\"{marker_side}\""))
+            .unwrap()
+            .1;
+        assert!(
+            rail.split_once("</div>")
+                .unwrap()
+                .0
+                .contains("y=\"50%\" width=\"1\"")
+        );
     }
     let single_side = request(
         &app,
@@ -250,10 +265,8 @@ async fn history_draws_forks_merges_and_path_relevant_branches() {
         StatusCode::OK,
     )
     .await;
-    assert!(
-        single_side.contains("data-history-column=\"side\"")
-            && !single_side.contains("data-pair=\"true\"")
-    );
+    assert!(single_side.contains("data-history-column=\"side\""));
+    assert_eq!(single_side.matches("class=\"history-band\"").count(), 1);
     let (_, right_rail) = single_side
         .split_once("class=\"history-band\"")
         .unwrap()
@@ -287,6 +300,31 @@ async fn history_draws_forks_merges_and_path_relevant_branches() {
     };
     assert!(marker_selected(&inspected, &base.id().hex()));
     assert!(!marker_selected(&inspected, &merge.id().hex()));
+
+    // Evolution makes the inspected version and its lineage primary, not the
+    // other branch selected in the workspace picker.
+    let browsing_sibling = format!("{branch_url}&viewed={}", sibling.id().hex());
+    for evolving in [false, true] {
+        let url = format!("{browsing_sibling}&evolution={}", usize::from(evolving));
+        let page = request(&app, &url, StatusCode::OK).await;
+        let graph = page.split_once("class=\"history-graph\"").unwrap().1;
+        for (commit, primary) in [
+            (&base, true),
+            (&merge, true),
+            (&relevant, evolving),
+            (&sibling, !evolving),
+        ] {
+            let (_, attrs) = graph.split_once(&row(&commit.id().hex())).unwrap();
+            let column = if primary { "main" } else { "side" };
+            assert!(
+                attrs
+                    .split_once('>')
+                    .unwrap()
+                    .0
+                    .contains(&format!("data-history-column=\"{column}\""))
+            );
+        }
+    }
 
     let (_, off) = get_forms(&inspected, "history-clock")
         .find(|(body, _)| body.contains("aria-pressed=\"true\""))

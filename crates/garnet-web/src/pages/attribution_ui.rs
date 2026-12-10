@@ -27,31 +27,57 @@ pub(super) async fn resolve(
     sources.attribute(roster, commit).await
 }
 
-pub(super) async fn line(
+pub(super) async fn history_line(
     cx: &Cx,
     attribution: &Attribution,
     commit: &Commit,
     revision: &str,
     now: i64,
-    // Name the committer even when they are the sole author.
-    both: bool,
 ) -> Result {
-    let authors = &attribution.authors;
+    let authored = commit.author().timestamp;
+    let committed = commit.committer().timestamp;
+    let show_commit_time = authored.timestamp.0.abs_diff(committed.timestamp.0) >= 60 * 60 * 1000;
     let committer = attribution
         .committer
         .as_ref()
-        .or(both.then_some(&authors[0]));
+        .or_else(|| show_commit_time.then(|| &attribution.authors[0]));
     view! {cx =>
         <div class="commit-attribution">
-            for author in authors.iter().take(if authors.len() > 2 { 1 } else { 2 }) {
-                (person(cx, author, revision, committer.is_some()).await?) " "
-            }
-            if authors.len() > 2 { <span>"others,"</span> " " }
+            (author_list(cx, &attribution.authors, revision, false).await?)
             if let Some(committer) = committer {
+                <span>(time(cx, authored, now).await?) ","</span> " "
                 <span>"committed by"</span> " " (person(cx, committer, revision, false).await?)
-            } else { <span>"committed"</span> }
+                if show_commit_time { " " (time(cx, committed, now).await?) }
+            } else { (time(cx, authored, now).await?) }
+        </div>
+    }
+}
+
+pub(super) async fn version_line(
+    cx: &Cx,
+    attribution: &Attribution,
+    commit: &Commit,
+    revision: &str,
+    now: i64,
+) -> Result {
+    let authors = &attribution.authors;
+    let committer = attribution.committer.as_ref().unwrap_or(&authors[0]);
+    view! {cx =>
+        <div class="commit-attribution">
+            (author_list(cx, authors, revision, true).await?)
+            <span>"committed by"</span> " " (person(cx, committer, revision, false).await?)
             " " (time(cx, commit.committer().timestamp, now).await?)
         </div>
+    }
+}
+
+async fn author_list(cx: &Cx, authors: &[Person], revision: &str, trailing_comma: bool) -> Result {
+    let shown = if authors.len() > 2 { 1 } else { authors.len() };
+    view! {cx =>
+        for (i, author) in authors.iter().take(shown).enumerate() {
+            (person(cx, author, revision, trailing_comma || i + 1 < authors.len()).await?) " "
+        }
+        if authors.len() > 2 { <span>"others" if trailing_comma { "," }</span> " " }
     }
 }
 

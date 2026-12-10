@@ -59,6 +59,7 @@ fn router(authority: String, sources: Sources) -> Router {
         .route(pages::placeholder_icon)
         .route(pages::save_issue)
         .route(pages::editor::save)
+        .route(pages::editor::impact)
         .route(pages::save_selector)
         .route(pages::update_checkout)
         .page(pages::tree)

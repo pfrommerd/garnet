@@ -97,7 +97,7 @@ impl S3Backend {
 
     async fn prepare_metadata(
         &self,
-        c: &Commit,
+        c: &mut Commit,
         signed: Option<MetaId>,
     ) -> BackendResult<crate::odb::PreparedMetadata> {
         use crate::{native::Identity, odb::PreparedMetadata};
@@ -105,6 +105,7 @@ impl S3Backend {
         let editor = Identity::from(&c.committer).person();
         let mut inherited = Vec::new();
         let mut direct = false;
+        let mut refresh_author_date = false;
         for id in &c.predecessors {
             if id == &ids::CommitId::root_ref().0 {
                 continue;
@@ -117,29 +118,50 @@ impl S3Backend {
             if r.change_id != c.change_id.as_bytes() {
                 continue;
             }
-            direct |= r
+            let same_parents = r
                 .parents
                 .iter()
                 .map(|id| id.0.as_slice())
                 .eq(c.parents.iter().map(|id| id.as_bytes()));
+            direct |= same_parents;
             let meta = self
                 .odb
                 .metadata(r.metadata_id)
                 .await
                 .map_err(|e| read_err(id, e))?;
-            // The common snapshot path neither copies nor re-encodes the description.
+            let same_message = meta.message == c.description.as_bytes();
+            let new_credit = same_parents
+                && editor != author.person()
+                && !meta.additional_authors.contains(&editor);
+            // Use the supplied committer time so signing and writing independently
+            // produce the same metadata. Leave explicit dates and signed imports alone.
+            refresh_author_date |= signed.is_none()
+                && same_parents
+                && c.author.timestamp != c.committer.timestamp
+                && (author.millis, author.tz_minutes)
+                    == (meta.author.millis, meta.author.tz_minutes)
+                && (new_credit
+                    || meta.author != author
+                    || !same_message
+                    || !r
+                        .trees
+                        .iter()
+                        .map(|id| id.0.as_slice())
+                        .eq(c.root_tree.iter().map(|id| id.as_bytes())));
             if c.predecessors.len() == 1
+                && !refresh_author_date
                 && meta.author == author
-                && meta.message == c.description.as_bytes()
-                && (!direct
-                    || editor == author.person()
-                    || meta.additional_authors.contains(&editor))
+                && same_message
+                && !new_credit
             {
                 return Ok(PreparedMetadata::reuse(r.metadata_id));
             }
             inherited.push(meta);
         }
-        let mut meta = Metadata::from(c);
+        if refresh_author_date {
+            c.author.timestamp = c.committer.timestamp;
+        }
+        let mut meta = Metadata::from(&*c);
         for previous in inherited {
             for p in &previous.additional_authors {
                 meta.credit(p.clone())
@@ -341,7 +363,7 @@ impl garnet_core::Backend for S3Backend {
             .transpose()
             .map_err(|e| write_err("commit", e))?;
         let prepared = self
-            .prepare_metadata(&contents, signed.as_ref().map(|s| s.metadata_id))
+            .prepare_metadata(&mut contents, signed.as_ref().map(|s| s.metadata_id))
             .await?;
         let mut native =
             Revision::from_jj(&contents, prepared.id).map_err(|e| write_err("commit", e))?;

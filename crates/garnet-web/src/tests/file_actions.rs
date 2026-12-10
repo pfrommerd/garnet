@@ -68,8 +68,29 @@ async fn create_rename_and_delete_in_the_listed_revision() {
         post(&created, "action=create&path=&filename=old.rs&markdown=").await,
         StatusCode::BAD_REQUEST
     );
+    let listing = request(&app, &format!("/tree/{ws}"), StatusCode::OK).await;
+    assert!(
+        listing.contains("id=\"file-action-pane\"")
+            && listing.contains("data-rebase-label=\"Rename\"")
+            && listing.contains("data-rebase-label=\"Delete\"")
+    );
+    let preview = format!("/edit-impact?workspace={ws}&reference=%40&base={created}");
+    assert_eq!(request(&app, &preview, StatusCode::OK).await, "0");
     assert_eq!(
-        post(&created, "action=rename&path=old.rs&filename=new.rs").await,
+        post(
+            &created,
+            "action=rename&path=old.rs&filename=new.rs&expected_descendants=1"
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(head().await, created);
+    assert_eq!(
+        post(
+            &created,
+            "action=rename&path=old.rs&filename=new.rs&expected_descendants=0"
+        )
+        .await,
         StatusCode::SEE_OTHER
     );
     let renamed = head().await;
@@ -84,7 +105,7 @@ async fn create_rename_and_delete_in_the_listed_revision() {
     let response = app.handle(Request::builder().method("POST").uri("/files/save")
         .header("host", HOST).header("origin", format!("http://{HOST}"))
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from(format!("workspace={ws}&reference=%40&base={renamed}&path=new.rs&filename=updated.rs&markdown=updated%20contents"))).unwrap()).await;
+        .body(Body::from(format!("workspace={ws}&reference=%40&base={renamed}&path=new.rs&filename=updated.rs&markdown=updated%20contents&expected_descendants=0"))).unwrap()).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()["location"].to_str().unwrap();
     assert!(location.contains("updated.rs"));
@@ -95,7 +116,20 @@ async fn create_rename_and_delete_in_the_listed_revision() {
     );
     let renamed = head().await;
     assert_eq!(
-        post(&renamed, "action=delete&path=updated.rs").await,
+        post(
+            &renamed,
+            "action=delete&path=updated.rs&expected_descendants=1"
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(head().await, renamed);
+    assert_eq!(
+        post(
+            &renamed,
+            "action=delete&path=updated.rs&expected_descendants=0"
+        )
+        .await,
         StatusCode::SEE_OTHER
     );
     let listing = request(&app, &format!("/tree/{ws}"), StatusCode::OK).await;

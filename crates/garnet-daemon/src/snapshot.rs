@@ -39,7 +39,7 @@ pub(crate) async fn check_out(
 }
 
 /// Snapshots the filesystem and amends the working-copy commit with the
-/// result, keeping its author. The new commit is signed with the mounting
+/// result, keeping its primary author. The new commit is signed with the mounting
 /// user's key. The caller holds the working-copy lock.
 ///
 /// If the workspace has moved on from the operation the mount shows

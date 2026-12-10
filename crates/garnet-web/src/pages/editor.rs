@@ -39,9 +39,25 @@ pub(super) async fn action_menu(cx: &Cx) -> Result {
             dropdown_menu_item(attrs: attributes! { data-action="rename" }, "Rename")
             dropdown_menu_item(attrs: attributes! { data-action="delete" class="destructive" }, "Delete")
         )
-        <template id="file-rename-editor"><form class="rename-form">
-            text_input(attrs: attributes! { name="filename" required="required" aria-label="New name" aria-description="Enter to save, Escape to cancel" })
-        </form></template>
+        <div id="file-action-pane" class="panel file-action-pane" popover="auto" role="dialog"></div>
+        for (action, label) in [("rename", "Rename"), ("delete", "Delete")] {
+            <template id=(format!("file-{action}-editor"))><form class="file-action-form" method="post" action="/files/save">
+                <input type="hidden" name="workspace"><input type="hidden" name="reference">
+                <input type="hidden" name="base"><input type="hidden" name="path">
+                <input type="hidden" name="action" value=(action)>
+                if action == "rename" {
+                    <label for="rename-filename">"New name"</label>
+                    text_input(attrs: attributes! { id="rename-filename" name="filename" required="required" })
+                } else {
+                    <p id="file-delete-warning"></p>
+                }
+                <p role="alert" class="save-error" hidden="hidden"></p>
+                <div class="file-action-buttons">
+                    button(attrs: attributes! { type="button" data-cancel="true" }, "Cancel")
+                    button(attrs: attributes! { type="submit" class=(if action == "delete" { "destructive" } else { "primary" }) data-rebase-label=(label) disabled="disabled" }, (label))
+                </div>
+            </form></template>
+        }
     }
 }
 
@@ -57,13 +73,50 @@ pub(super) async fn file(
     } else {
         &links.reference
     };
-    view! {cx => <form id="file-editor" class="file-editor" method="post" action="/files/save">
+    view! {cx => <form id="file-editor" class="file-editor" method="post" action="/files/save" data-rebase-form="true">
         <input type="hidden" name="workspace" value=(&links.workspace)><input type="hidden" name="base" value=(&links.id)>
         <input type="hidden" name="reference" value=(reference)><input type="hidden" name="path" value=(path.as_internal_file_string())>
         if create { <input type="hidden" name="action" value="create"> }
         (composer(cx,text,"File contents",24,false).await?)
         <p role="alert" class="save-error" hidden="hidden"></p>
     </form>}
+}
+
+#[route(GET "/edit-impact")]
+pub(crate) async fn impact(cx: &Cx) -> Result<Response> {
+    let scope = selection(cx).await?;
+    let base = query(cx, "base").ok_or_else(|| bad_request("Missing base revision"))?;
+    let reference = query(cx, "reference")
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| base.clone());
+    let heads = scope.source.heads().await?;
+    let [head] = heads.as_slice() else {
+        return Err(bad_request("Resolve the workspace’s operation heads before editing").into());
+    };
+    let repo = scope.source.load(&head.hex()).await?;
+    let count = repository::local_query(move || async move {
+        garnet_helpers::file_edit_rebase_count(&repo, &base, &reference)
+            .await
+            .map_err(|error| bad_request(error.to_string()).into())
+    })
+    .await?;
+    Ok(Response::builder()
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Body::from(count.to_string()))?)
+}
+
+pub(super) fn rebase_conflict(error: &topcoat::Error) -> bool {
+    // The edit may have gone through the daemon, which transports errors as text.
+    error
+        .to_string()
+        .contains(garnet_helpers::REBASE_COUNT_CHANGED)
+}
+
+pub(super) fn rebase_conflict_response() -> Result<Response> {
+    Ok(Response::builder()
+        .status(409)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Body::from(garnet_helpers::REBASE_COUNT_CHANGED))?)
 }
 
 #[derive(serde::Deserialize)]
@@ -77,6 +130,8 @@ pub(crate) struct FileForm {
     action: String,
     #[serde(default)]
     filename: Option<String>,
+    #[serde(default)]
+    expected_descendants: Option<usize>,
 }
 
 #[route(POST "/files/save")]
@@ -137,7 +192,7 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
     } else {
         form.reference
     };
-    let saved = sources
+    let saved = match sources
         .edit_file(
             scope.source.workspace.clone(),
             garnet_helpers::FileEdit {
@@ -159,9 +214,15 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
                 related: None,
                 content,
                 reference: reference.clone(),
+                expected_descendants: form.expected_descendants,
             },
         )
-        .await?;
+        .await
+    {
+        Ok(saved) => saved,
+        Err(error) if rebase_conflict(&error) => return rebase_conflict_response(),
+        Err(error) => return Err(error),
+    };
     let id = saved.commit;
     let reference = if reference == "@" || reference.starts_with("local:") {
         reference

@@ -435,7 +435,7 @@ fn paths_and_contents_have_independent_origins() {
 }
 
 #[test]
-fn amendments_share_metadata_and_keep_distinct_authors() {
+fn amendments_refresh_author_dates_and_keep_distinct_authors() {
     use garnet_store::native::{MetaId, Revision};
     block_on(async {
         let url = common::memory_url();
@@ -449,13 +449,14 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
             Revision::decode(&c.store_commit().secure_sig.as_ref().unwrap().data).unwrap()
         };
         let initial = rev(&previous).metadata_id;
-        let mut bob_id = None;
+        let mut last_meta = initial;
         for (i, name) in ["Bob", "Bob", "Carol"].iter().enumerate() {
             let tree = tree_with_files(&repo, &previous.tree(), &[("src/a", &i.to_string())]).await;
             let mut tx = repo.start_transaction();
             let mut editor = original.clone();
             editor.name = name.to_string();
             editor.email = format!("{name}@example.org");
+            editor.timestamp.timestamp.0 += (i as i64 + 1) * 1000;
             previous = tx
                 .repo_mut()
                 .rewrite_commit(&previous)
@@ -465,17 +466,13 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
                 .await
                 .unwrap();
             let id = rev(&previous).metadata_id;
-            assert_ne!(id, initial);
-            assert_eq!(previous.author(), &original);
+            assert_ne!(id, last_meta);
+            last_meta = id;
+            assert_eq!(previous.author().name, original.name);
+            assert_eq!(previous.author().email, original.email);
+            assert_eq!(previous.author().timestamp, previous.committer().timestamp);
             assert_eq!(previous.parent_ids(), parents);
             assert_eq!(previous.change_id(), &change);
-            if i == 0 {
-                bob_id = Some(id)
-            } else if i == 1 {
-                assert_eq!(bob_id, Some(id))
-            } else {
-                assert_ne!(bob_id, Some(id))
-            }
         }
         let backend =
             &garnet_core::Jj::<garnet_store::repository::StoreRepository>::of(&repo.store())
@@ -528,6 +525,7 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
             .unwrap();
         let mut integrator = original.clone();
         integrator.email = "integrator@example.org".into();
+        integrator.timestamp.timestamp.0 += 4000;
         let rebased = tx
             .repo_mut()
             .rewrite_commit(&previous)
@@ -537,10 +535,14 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
             .await
             .unwrap();
         assert_eq!(rev(&rebased).metadata_id, id);
+        assert_eq!(rebased.author(), previous.author());
 
+        let mut editor = original.clone();
+        editor.timestamp.timestamp.0 += 5000;
         let described = tx
             .repo_mut()
             .rewrite_commit(&rebased)
+            .set_committer(editor)
             .set_description("Revised description")
             .write()
             .await
@@ -550,6 +552,18 @@ fn amendments_share_metadata_and_keep_distinct_authors() {
         let new_meta = cold.metadata(changed).await.unwrap();
         assert_eq!(new_meta.additional_authors, meta.additional_authors);
         assert_eq!(new_meta.message, b"Revised description");
+        assert_eq!(new_meta.author.to_jj(), *described.author());
+        assert_eq!(described.author().timestamp, described.committer().timestamp);
+
+        let explicitly_dated = tx
+            .repo_mut()
+            .rewrite_commit(&described)
+            .set_author(original.clone())
+            .set_description("Explicit author date")
+            .write()
+            .await
+            .unwrap();
+        assert_eq!(explicitly_dated.author(), &original);
         let format = gix_hash::Kind::Sha1;
         let git = garnet_store::git_projection::render(
             backend,

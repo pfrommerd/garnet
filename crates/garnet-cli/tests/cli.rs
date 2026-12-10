@@ -298,7 +298,7 @@ fn web_and_cli_use_the_same_agent_profiles() {
     let roster = web_get(&addr, &format!("/agents/{id}"));
     assert!(roster.contains("Build Bot") && roster.contains("bot@example.org"));
     let history = web_get(&addr, &format!("/history/{id}"));
-    assert!(history.contains("Add builder profile") && history.contains(">builder,</span>"));
+    assert!(history.contains("Add builder profile") && history.contains(">builder</span>"));
 }
 
 #[test]
@@ -636,6 +636,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
             ("reference", "local:main"),
             ("path", "docs/example.txt"),
             ("markdown", "Inherited edit\n"),
+            ("expected_descendants", "1"),
         ],
     );
     assert!(web_get(&addr, &location).contains("Inherited edit"));
@@ -869,6 +870,35 @@ fn web_working_copy_actions_and_empty_history() {
 #[test]
 fn everyday_commands_work_headless() {
     everyday_commands(false);
+}
+
+#[test]
+fn cli_amendments_refresh_the_author_date() {
+    let mut env = Env::new();
+    let mount = env.mount("a", "demo");
+    let log = |template| env.run(&mount, &["log", "--no-graph", "-r", "@", "-T", template]);
+    let assert_refreshed = || {
+        let authored = log("author.timestamp()");
+        assert_eq!(authored, log("committer.timestamp()"));
+        assert!(!authored.starts_with("2000-01-01"));
+    };
+    let set_old_date = || {
+        env.run(
+            &mount,
+            &["metaedit", "--author-timestamp", "2000-01-01T00:00:00Z"],
+        );
+        assert!(log("author.timestamp()").starts_with("2000-01-01"));
+    };
+    env.run(&mount, &["describe", "-m", "Original description"]);
+    set_old_date();
+    env.run(&mount, &["describe", "-m", "Amended description"]);
+    assert_refreshed();
+    assert_eq!(log("author.email()"), "test@example.com");
+
+    set_old_date();
+    env.run(&mount, &["metaedit", "--author", "Alice <alice@example.org>"]);
+    assert_refreshed();
+    assert_eq!(log("author.email()"), "alice@example.org");
 }
 
 #[test]

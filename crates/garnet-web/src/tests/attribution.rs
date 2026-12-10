@@ -36,17 +36,23 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
     let root = repo.store().root_commit();
     let ada_key = PrivateKey::from(Ed25519Keypair::from_seed(&[13; 32]));
     let bot_key = PrivateKey::from(Ed25519Keypair::from_seed(&[17; 32]));
-    let mut timestamp = Timestamp::now();
+    let now = Timestamp::now();
+    let mut timestamp = now;
     timestamp.timestamp.0 -= 8 * 86400 * 1000;
     let ada = Signature {
         name: "Recorded Ada".into(),
         email: "ada@example.org".into(),
         timestamp,
     };
+    let mut nearby_ada = ada.clone();
+    nearby_ada.timestamp.timestamp.0 += 10 * 60 * 1000;
+    let mut recent_ada = ada.clone();
+    recent_ada.timestamp = now;
+    recent_ada.timestamp.timestamp.0 -= 2 * 3600 * 1000;
     let bot = Signature {
         name: "Recorded Committer".into(),
         email: "other@example.org".into(),
-        timestamp,
+        timestamp: recent_ada.timestamp,
     };
 
     let mut tx = repo.start_transaction();
@@ -54,7 +60,7 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
         .repo_mut()
         .new_commit(vec![root.id().clone()], root.tree())
         .set_author(ada.clone())
-        .set_committer(ada.clone())
+        .set_committer(nearby_ada)
         .set_description("One author")
         .write()
         .await
@@ -64,7 +70,7 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
         .repo_mut()
         .new_commit(vec![alone.id().clone()], root.tree())
         .set_author(ada.clone())
-        .set_committer(ada.clone())
+        .set_committer(recent_ada)
         .set_description("Two authors\n\nCo-authored-by: Recorded Bob <bob@example.org>\n")
         .write()
         .await
@@ -127,21 +133,17 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
             .0
     };
     let single = line("One author");
-    assert!(
-        single.contains(">ada</span></span> <span>committed</span> ")
-            && single.contains(">last week</time>")
-    );
+    let author_date = crate::repository::date(timestamp, "%Y-%m-%dT%H:%M:%S%:z");
+    assert!(single.contains(&format!(">ada</span></span> <time datetime=\"{author_date}\"")));
+    assert!(single.ends_with(">last week</time>") && !single.contains("committed by"));
     let two = line("Two authors");
-    assert!(
-        two.contains(">ada,</span></span> ")
-            && two.contains(">bob,</span></span> <span>committed by</span> ")
-    );
-    assert!(two.ends_with("</time>") && two.contains(">ada</span></span> <time"));
+    assert!(two.contains(">ada,</span></span> ") && two.contains(">bob</span></span> <span><time"));
+    assert!(two.contains(">last week</time>,</span> <span>committed by</span> "));
+    assert!(two.contains(">ada</span></span> <time") && two.ends_with(">2 hours ago</time>"));
     let three = line("Three authors");
-    assert!(
-        three.contains(">ada,</span></span> <span>others,</span> <span>committed by</span> ")
-            && three.contains(">bot</span>")
-    );
+    assert!(three.contains(">ada,</span></span> <span>others</span> <span><time"));
+    assert!(three.contains(">last week</time>,</span> <span>committed by</span> "));
+    assert!(three.contains(">bot</span></span> <time") && three.ends_with(">2 hours ago</time>"));
     assert!(
         !three.contains("Recorded Committer")
             && !three.contains(">bob")
@@ -166,7 +168,7 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
     assert!(
         people.contains(">ada</span> <span>and others</span>") && !people.contains("committed")
     );
-    let time = rest.find(">last week</time>").unwrap();
+    let time = rest.find(">2 hours ago</time>").unwrap();
     assert!(
         rest.find("revision-identity").unwrap() < time
             && time < rest.find("directory-history").unwrap()
@@ -223,7 +225,7 @@ async fn shows_coauthors_and_verified_signers_with_the_selected_roster() {
             && old.contains("<span>committed by</span> ")
             && old.contains(">unknown</span>")
             && !old.contains("<span>committed</span>")
-            && old.contains(">Recorded Bob,</span>")
+            && old.contains(">Recorded Bob</span>")
     );
     // The commit page lists every author and the committer on separate rows.
     let rows = |page: &str| {

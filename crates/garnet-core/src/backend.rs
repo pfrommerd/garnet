@@ -30,9 +30,6 @@ pub trait Backend: Sized + Send + Sync + Debug + 'static {
     /// A file being written.
     type Writer: FileWriter<Id = Self::FileId>;
 
-    fn root_commit_id(&self) -> &Self::CommitId;
-    fn root_change_id(&self) -> &Self::ChangeId;
-    fn empty_tree_id(&self) -> &Self::TreeId;
     /// How many reads a caller may usefully issue at once.
     fn concurrency(&self) -> usize;
 

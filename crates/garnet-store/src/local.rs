@@ -27,7 +27,7 @@ use crate::op_heads::workspace_log;
 use crate::op_store::S3OpStore;
 use crate::remote::Remote;
 use crate::workspaces::ObjectWorkspaceProvider;
-use garnet_core::{Backend as _, CompositeRepository, RepositoryExt as _};
+use garnet_core::{CompositeRepository, Id as _, RepositoryExt as _};
 
 /// File in each store directory that holds the store URL.
 const URL_FILE: &str = "garnet_url";
@@ -137,12 +137,7 @@ pub fn load_repo_loader(
         LocalGraphIndexStore::open(&repo_dir.join("index"), Arc::new(backend.clone()))
             .map_err(io_at(repo_dir))?,
     );
-    let operations = S3OpStore::new(
-        remote.clone(),
-        jj_lib::op_store::RootOperationData {
-            root_commit_id: backend.root_commit_id().0.clone(),
-        },
-    );
+    let operations = S3OpStore::new(remote.clone());
     let catalog = ObjectWorkspaceProvider::new(remote.clone(), None);
     let repository = Arc::new(CompositeRepository::new(
         backend,
@@ -187,7 +182,7 @@ pub async fn ensure_workspace_log(
         return Err(LocalError::NoSuchWorkspace(id));
     }
     heads
-        .add_head(&S3OpStore::root_operation_id_value())
+        .add_head(crate::ids::OperationId::root_ref())
         .await
         .map_err(other)?;
     Ok((id, true))

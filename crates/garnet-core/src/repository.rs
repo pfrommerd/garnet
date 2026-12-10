@@ -17,7 +17,7 @@ use crate::objects::{Commit, Metadata, Operation, Tree};
 use crate::workspaces::{
     CreateMode, WorkspaceFilter, WorkspaceInfo, WorkspaceManager, WorkspaceStream,
 };
-use crate::{AliasStore, Backend, OperationStore, Result};
+use crate::{AliasStore, Backend, OperationStore, Result, ViewDeltas};
 
 pub trait Repository:
     Backend
@@ -136,15 +136,6 @@ where
     type Mapped = B::Mapped;
     type Writer = B::Writer;
 
-    fn root_commit_id(&self) -> &B::CommitId {
-        self.backend.root_commit_id()
-    }
-    fn root_change_id(&self) -> &B::ChangeId {
-        self.backend.root_change_id()
-    }
-    fn empty_tree_id(&self) -> &B::TreeId {
-        self.backend.empty_tree_id()
-    }
     fn concurrency(&self) -> usize {
         self.backend.concurrency()
     }
@@ -245,14 +236,18 @@ where
     type OperationId = P::OperationId;
     type ViewId = P::ViewId;
 
-    fn root_operation_id(&self) -> &P::OperationId {
-        self.operations.root_operation_id()
-    }
     fn read_view(&self, id: &P::ViewId) -> impl Future<Output = OpStoreResult<View>> + Send {
         self.operations.read_view(id)
     }
     fn write_view(&self, view: &View) -> impl Future<Output = OpStoreResult<P::ViewId>> + Send {
         self.operations.write_view(view)
+    }
+    fn write_view_delta(
+        &self,
+        base: P::ViewId,
+        deltas: ViewDeltas,
+    ) -> impl Future<Output = OpStoreResult<P::ViewId>> + Send {
+        self.operations.write_view_delta(base, deltas)
     }
     fn read_operation(
         &self,

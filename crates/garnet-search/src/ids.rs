@@ -95,6 +95,10 @@ macro_rules! search_id {
         impl Id for $name {
             type Prefix = IdPrefix<Self, $reverse>;
             const LENGTH: usize = $len;
+            fn root_ref() -> &'static Self {
+                static ROOT: $name = $name([0; $len]);
+                &ROOT
+            }
         }
         impl $name {
             pub fn from_bytes(bytes: [u8; $len]) -> Self {
@@ -144,6 +148,10 @@ pub struct SearchOperationId([u8; 64]);
 impl Id for SearchOperationId {
     type Prefix = IdPrefix<Self, false>;
     const LENGTH: usize = 64;
+    fn root_ref() -> &'static Self {
+        static ROOT: SearchOperationId = SearchOperationId([0; 64]);
+        &ROOT
+    }
 }
 impl SearchOperationId {
     pub fn into_jj(self) -> jj_lib::op_store::OperationId {

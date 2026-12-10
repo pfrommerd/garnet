@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
-use garnet_core::{CreateMode, HeadEvent, HeadLog as _, WorkspaceManager as _};
-use garnet_store::{Remote, S3OpStore};
+use garnet_core::{CreateMode, HeadEvent, HeadLog as _, Id as _, WorkspaceManager as _};
+use garnet_store::Remote;
+use garnet_store::ids::OperationId as StoreOperationId;
 use jj_lib::op_store::OperationId;
 use object_store::{Attribute, Error, ObjectStore as _, ObjectStoreExt as _, PutMode, PutOptions};
 
@@ -137,7 +138,7 @@ async fn multiprocess_writes_and_head_notifications() {
     let root = tempfile::tempdir().unwrap();
     let url = store_url(root.path());
     let repo = garnet_store::open(url.as_str(), &root.path().join("state")).unwrap();
-    let base = S3OpStore::root_operation_id_value();
+    let base = StoreOperationId::root();
     let info = repo
         .create_workspace("shared", &[base], CreateMode::New)
         .await
@@ -233,7 +234,7 @@ async fn redb_worker() {
     remote.put(&format!("workers/{i}"), data).await.unwrap();
     if i == "0" {
         heads
-            .update_heads(&[S3OpStore::root_operation_id_value()], &next_head().into())
+            .update_heads(&[StoreOperationId::root()], &next_head().into())
             .await
             .unwrap();
     }

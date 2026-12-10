@@ -12,4 +12,5 @@ futures.workspace = true
 jj-lib.workspace = true
 jiff = "0.2"
 serde.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true

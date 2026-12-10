@@ -169,13 +169,13 @@ impl<B: JjBackend> jj_lib::backend::Backend for Jj<B> {
         B::ChangeId::LENGTH
     }
     fn root_commit_id(&self) -> &CommitId {
-        self.0.root_commit_id().as_jj()
+        B::CommitId::root_ref().as_jj()
     }
     fn root_change_id(&self) -> &ChangeId {
-        self.0.root_change_id().as_jj()
+        B::ChangeId::root_ref().as_jj()
     }
     fn empty_tree_id(&self) -> &TreeId {
-        self.0.empty_tree_id().as_jj()
+        B::TreeId::root_ref().as_jj()
     }
     fn concurrency(&self) -> usize {
         self.0.concurrency()
@@ -254,7 +254,7 @@ impl<P: JjOperationStore> op_store::OpStore for Jj<P> {
         P::NAME
     }
     fn root_operation_id(&self) -> &OperationId {
-        self.0.root_operation_id().as_jj()
+        P::OperationId::root_ref().as_jj()
     }
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
         self.0.read_view(&own(id)).await
@@ -687,7 +687,7 @@ pub trait RepositoryExt: Repository + JjBackend + JjOperationStore {
     ) -> impl std::future::Future<Output = crate::Result<Self::Readonly>> {
         async move {
             let store = Arc::new(Jj(self.clone()));
-            let id = self.root_operation_id().as_jj().clone();
+            let id = Self::OperationId::root().into_jj();
             let data = op_store::OpStore::read_operation(&*store, &id).await?;
             let op = Operation::new(store, id, data);
             Ok(self.index_at_operation(&op).await?)

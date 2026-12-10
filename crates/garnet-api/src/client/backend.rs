@@ -29,9 +29,6 @@ use crate::wire::path_to_wire;
 pub struct DaemonBackend {
     importing: bool,
     conn: Arc<Connection>,
-    root_commit_id: CommitId,
-    root_change_id: ChangeId,
-    empty_tree_id: TreeId,
 }
 
 impl DaemonBackend {
@@ -42,12 +39,8 @@ impl DaemonBackend {
         }
     }
     pub fn new(conn: Arc<Connection>) -> Self {
-        let info = conn.info();
         Self {
             importing: false,
-            root_commit_id: info.root_commit_id.commit().into(),
-            root_change_id: info.root_change_id.change().into(),
-            empty_tree_id: info.empty_tree_id.tree().into(),
             conn,
         }
     }
@@ -68,18 +61,6 @@ impl garnet_core::Backend for DaemonBackend {
     type Reader = FetchedFile;
     type Mapped = SocketMappedFile;
     type Writer = BufferedFile;
-
-    fn root_commit_id(&self) -> &CommitId {
-        &self.root_commit_id
-    }
-
-    fn root_change_id(&self) -> &ChangeId {
-        &self.root_change_id
-    }
-
-    fn empty_tree_id(&self) -> &TreeId {
-        &self.empty_tree_id
-    }
 
     fn concurrency(&self) -> usize {
         self.conn.info().concurrency

@@ -9,14 +9,13 @@
 
 use std::sync::Arc;
 
-use garnet_core::HeadSubscription;
+use garnet_core::{HeadSubscription, Id as _};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStoreError;
 use jj_lib::op_store::OperationId;
 
 use crate::ids;
 use crate::op_archive::{OPERATION_ID_LENGTH, StoredOpHead};
-use crate::op_store::S3OpStore;
 use crate::remote::Remote;
 
 /// Returns the log name for a workspace id.
@@ -156,7 +155,7 @@ impl garnet_core::HeadLog for S3OpHeadsStore {
     async fn heads(&self) -> Result<Vec<ids::OperationId>, OpHeadsStoreError> {
         let heads = self.stored_heads().await?;
         if heads.is_empty() {
-            return Ok(vec![S3OpStore::root_operation_id_value()]);
+            return Ok(vec![ids::OperationId::root()]);
         }
         Ok(heads.into_iter().map(Into::into).collect())
     }

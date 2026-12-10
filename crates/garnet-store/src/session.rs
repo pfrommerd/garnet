@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use garnet_core::data_index::{DataIndexStore, NoDataIndex};
 use garnet_core::{
-    CreateMode, HeadLog, JjId, OperationStore as _, Repository, RepositoryExt as _, Result,
-    RootHeads, WorkspaceManager,
+    CreateMode, HeadLog, Id as _, JjId, Repository, RepositoryExt as _, Result, RootHeads,
+    WorkspaceManager,
 };
 use garnet_helpers::{CheckoutEdit, FileEdit, Saved, Updated};
 use jj_lib::op_store::OperationId;
@@ -72,7 +72,8 @@ pub trait Session: Send + Sync + 'static {
         async move {
             self.check_workspace_name(&name)?;
             let repo = self.repository();
-            let root = RootHeads(repo.root_operation_id().clone());
+            let root =
+                RootHeads(<Self::Repository as garnet_core::OperationStore>::OperationId::root());
             let loader = repo.loader(settings, Arc::new(root), None)?;
             let base = initial_operation(&loader, &name).await?;
             repo.create_workspace(&name, &[JjId::from_jj(base)], CreateMode::New)
@@ -168,7 +169,7 @@ impl<D> Direct<D> {
 }
 impl<D: DirectIndex> Direct<D> {
     fn root_loader(&self, settings: &UserSettings) -> Result<RepoLoader> {
-        let root = RootHeads(crate::S3OpStore::root_operation_id_value());
+        let root = RootHeads(ids::OperationId::root());
         self.repo.loader(settings, Arc::new(root), None)
     }
 }

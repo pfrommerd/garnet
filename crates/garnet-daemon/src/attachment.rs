@@ -8,8 +8,8 @@ use futures::StreamExt as _;
 use garnet_api::server::Identity;
 use garnet_api::wire::{ApiError, ApiResult};
 use garnet_core::{
-    CompositeRepository, HeadSubscription, HeadsHandle, Jj, RepositoryExt as _, RoutedWorkspaces,
-    WorkspaceManager as _,
+    CompositeRepository, HeadSubscription, HeadsHandle, Id as _, Jj, RepositoryExt as _,
+    RoutedWorkspaces, WorkspaceManager as _,
 };
 use garnet_store::workspaces::{ObjectWorkspaceProvider, SecondaryWorkspaceStores};
 use garnet_store::{S3Aliases, S3Backend, S3OpStore};
@@ -99,7 +99,7 @@ impl Workspaces {
     }
     /// A loader that reads the repository but cannot publish operations.
     pub fn root_loader(&self, settings: &UserSettings) -> garnet_core::Result<RepoLoader> {
-        let root = garnet_core::RootHeads(S3OpStore::root_operation_id_value());
+        let root = garnet_core::RootHeads(garnet_store::ids::OperationId::root());
         self.loader(settings, Arc::new(root), None)
     }
 }
@@ -171,7 +171,9 @@ pub(crate) async fn prepare(
             (Arc::new(Jj(heads)), loader)
         }
         None => {
-            let heads = Arc::new(garnet_core::RootHeads(S3OpStore::root_operation_id_value()));
+            let heads = Arc::new(garnet_core::RootHeads(
+                garnet_store::ids::OperationId::root(),
+            ));
             let loader = workspaces.loader(settings, heads.clone(), checkout)?;
             (Arc::new(Jj(heads)), loader)
         }

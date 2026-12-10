@@ -181,6 +181,9 @@ impl From<WorkspaceId> for String {
 
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident, $jj:ty, $length:expr, $reverse:literal) => {
+        id!($(#[$doc])* $name, $jj, $length, $reverse, [0; $length]);
+    };
+    ($(#[$doc:meta])* $name:ident, $jj:ty, $length:expr, $reverse:literal, $root:expr) => {
         $(#[$doc])*
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub $jj);
@@ -192,6 +195,12 @@ macro_rules! id {
         impl Id for $name {
             type Prefix = IdPrefix<Self, $reverse>;
             const LENGTH: usize = $length;
+
+            fn root_ref() -> &'static Self {
+                static ROOT: std::sync::LazyLock<$name> =
+                    std::sync::LazyLock::new(|| $name::from_bytes(&$root));
+                &ROOT
+            }
         }
         impl jj_lib::object_id::ObjectId for $name {
             fn object_type(&self) -> String {
@@ -259,21 +268,33 @@ macro_rules! id {
 
 id!(CommitId, backend::CommitId, OID_LEN, false);
 id!(ChangeId, backend::ChangeId, CHANGE_ID_LEN, true);
-id!(TreeId, backend::TreeId, OID_LEN, false);
 id!(
-    /// A blob's id followed by its size.
+    TreeId,
+    backend::TreeId,
+    OID_LEN,
+    false,
+    crate::content_archive::TreeRecord::empty().id()
+);
+id!(
+    /// A blob's id followed by its size. The all-zero root is reserved.
     FileId,
     backend::FileId,
     FILE_ID_LEN, false
 );
-id!(SymlinkId, backend::SymlinkId, OID_LEN, false);
+id!(
+    /// A symlink target's ID. The all-zero root is reserved.
+    SymlinkId, backend::SymlinkId, OID_LEN, false
+);
 id!(
     OperationId,
     op_store::OperationId,
     OPERATION_ID_LENGTH,
     false
 );
-id!(ViewId, op_store::ViewId, VIEW_ID_LENGTH, false);
+id!(
+    /// The root names the synthetic view containing only the root commit as its head.
+    ViewId, op_store::ViewId, VIEW_ID_LENGTH, false
+);
 
 /// A commit, a directory and an operation in these ids.
 pub type Commit = garnet_core::objects::CommitData<CommitId, ChangeId, TreeId>;

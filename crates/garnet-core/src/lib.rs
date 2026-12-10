@@ -26,7 +26,7 @@ pub use jj::{
     JjWorkingCopy, RepositoryExt, evolution, loader as jj_loader, prefix_from_jj, prefix_to_jj,
 };
 pub use objects::{Commit, Operation, Tree, TreeValue};
-pub use operations::OperationStore;
+pub use operations::{OperationStore, ViewDelta, ViewDeltas};
 pub use repository::{CompositeRepository, Repository};
 pub use revset::Revset;
 pub use working_copy::{

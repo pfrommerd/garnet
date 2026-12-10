@@ -18,15 +18,11 @@ use crate::wire::millis_since_epoch;
 #[derive(Debug, Clone)]
 pub struct DaemonOpStore {
     conn: Arc<Connection>,
-    root_operation_id: OperationId,
 }
 
 impl DaemonOpStore {
     pub fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            root_operation_id: conn.info().root_operation_id.operation().into(),
-            conn,
-        }
+        Self { conn }
     }
 }
 
@@ -34,10 +30,6 @@ impl garnet_core::OperationStore for DaemonOpStore {
     const NAME: &'static str = STORE_NAME;
     type OperationId = OperationId;
     type ViewId = ViewId;
-
-    fn root_operation_id(&self) -> &OperationId {
-        &self.root_operation_id
-    }
 
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
         let id = Id::of(id);

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use garnet_core::data_index::NoDataIndex;
-use garnet_core::{Backend as _, CompositeRepository, Result};
+use garnet_core::{CompositeRepository, Result};
 
 use crate::index::LocalGraphIndexStore;
 use crate::mmap_store::MappableObjectStore;
@@ -40,12 +40,7 @@ pub fn over<S: MappableObjectStore + 'static>(
     let io = Remote::for_objects(location, objects);
     pollster::block_on(io.ensure_repository_format())?;
     let backend = S3Backend::new(io.clone());
-    let operations = S3OpStore::new(
-        io.clone(),
-        jj_lib::op_store::RootOperationData {
-            root_commit_id: backend.root_commit_id().0.clone(),
-        },
-    );
+    let operations = S3OpStore::new(io.clone());
     let index = Arc::new(LocalGraphIndexStore::open(
         &state.join("index"),
         Arc::new(backend.clone()),

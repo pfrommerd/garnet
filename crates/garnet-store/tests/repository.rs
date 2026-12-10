@@ -3,13 +3,72 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use garnet_core::{CreateMode, HeadEvent, HeadLog as _, RoutedWorkspaces, WorkspaceManager as _};
-use garnet_store::S3OpStore;
+use garnet_core::{
+    CreateMode, HeadEvent, HeadLog as _, Id as _, OperationStore as _, RoutedWorkspaces, ViewDelta,
+    ViewDeltas, WorkspaceManager as _,
+};
 use garnet_store::WorkspaceId;
+use garnet_store::ids::{CommitId, OperationId as StoreOperationId, ViewId};
 use garnet_store::mmap_store::MmapStore;
 use garnet_store::workspace_archive::StoredWorkspaceInfo;
-use jj_lib::op_store::OperationId;
+use jj_lib::op_store::{OperationId, RefTarget};
 use object_store::ObjectStoreExt as _;
+
+#[tokio::test]
+async fn view_deltas_apply_in_order_to_an_immutable_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let objects = Arc::new(MmapStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        None,
+    ));
+    let repo = garnet_store::repository::over(objects, tmp.path(), "").unwrap();
+    let root_id = ViewId::root();
+    let root = repo.read_view(&root_id).await.unwrap();
+    assert_eq!(
+        root.head_ids,
+        std::collections::HashSet::from([CommitId::root().0])
+    );
+    let root_operation = repo
+        .read_operation(StoreOperationId::root_ref())
+        .await
+        .unwrap();
+    assert_eq!(root_operation.view_id, root_id);
+    let target = RefTarget::normal(CommitId::root().0);
+
+    let base = repo
+        .write_view_delta(
+            root_id.clone(),
+            [
+                ViewDelta::Bookmark("keep".into(), Some(target.clone())),
+                ViewDelta::Bookmark("edit".into(), Some(target.clone())),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .await
+        .unwrap();
+    let mut deltas = ViewDeltas::default();
+    deltas.push(ViewDelta::Bookmark("edit".into(), None));
+    deltas.push(ViewDelta::Bookmark("edit".into(), Some(target.clone())));
+    deltas.push(ViewDelta::Bookmark("edit".into(), None));
+    let edited = repo.write_view_delta(base.clone(), deltas).await.unwrap();
+
+    let mut expected = root.clone();
+    expected.local_bookmarks.insert("keep".into(), target);
+    assert_eq!(repo.read_view(&edited).await.unwrap(), expected);
+    assert_eq!(repo.write_view(&expected).await.unwrap(), edited);
+    assert_eq!(
+        repo.read_view(&base).await.unwrap().local_bookmarks.len(),
+        2
+    );
+    assert_eq!(repo.read_view(&root_id).await.unwrap(), root);
+    assert_eq!(
+        repo.write_view_delta(root_id.clone(), ViewDeltas::default())
+            .await
+            .unwrap(),
+        root_id,
+    );
+}
 
 #[test]
 fn store_format_is_required_before_reading_existing_objects() {
@@ -51,7 +110,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     let info = repo
         .create_workspace(
             "demo",
-            &[S3OpStore::root_operation_id_value()],
+            &[StoreOperationId::root()],
             CreateMode::OpenOrCreate,
         )
         .await
@@ -77,13 +136,9 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
         id.to_string().as_bytes()
     );
     assert!(
-        repo.create_workspace(
-            "demo",
-            &[S3OpStore::root_operation_id_value()],
-            CreateMode::New
-        )
-        .await
-        .is_err()
+        repo.create_workspace("demo", &[StoreOperationId::root()], CreateMode::New)
+            .await
+            .is_err()
     );
     let key = format!("workspaces/{id}/info").into();
     let bytes = objects.get(&key).await.unwrap().bytes().await.unwrap();
@@ -95,7 +150,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     assert_eq!(
         repo.create_workspace(
             "demo",
-            &[S3OpStore::root_operation_id_value()],
+            &[StoreOperationId::root()],
             CreateMode::OpenOrCreate
         )
         .await
@@ -111,11 +166,7 @@ async fn workspace_ids_are_storage_keys_on_an_injected_store() {
     repo.abandon_workspace(id).await.unwrap();
     assert!(objects.get(&index).await.is_err());
     let recreated = repo
-        .create_workspace(
-            "demo",
-            &[S3OpStore::root_operation_id_value()],
-            CreateMode::New,
-        )
+        .create_workspace("demo", &[StoreOperationId::root()], CreateMode::New)
         .await
         .unwrap();
     assert_ne!(recreated.id, id);
@@ -129,7 +180,7 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
     let live = repo
         .create_workspace(
             "live",
-            &[S3OpStore::root_operation_id_value()],
+            &[StoreOperationId::root()],
             CreateMode::OpenOrCreate,
         )
         .await
@@ -137,7 +188,7 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
     let fork = repo
         .create_workspace(
             "fork",
-            &[S3OpStore::root_operation_id_value()],
+            &[StoreOperationId::root()],
             CreateMode::OpenOrCreate,
         )
         .await
@@ -158,7 +209,7 @@ async fn named_head_logs_are_discovered_and_watches_are_scoped() {
         .await
         .unwrap()
         .unwrap();
-    let root = S3OpStore::root_operation_id_value();
+    let root = StoreOperationId::root();
     let new_head = garnet_store::ids::OperationId(OperationId::new(vec![0x11; 64]));
     fork.update_heads(std::slice::from_ref(&root), &new_head)
         .await
@@ -204,7 +255,7 @@ async fn persistent_secondary_contains_only_heads_and_catalog() {
         )
     };
     let first = router();
-    let base = S3OpStore::root_operation_id_value();
+    let base = StoreOperationId::root();
     let local = first
         .create_workspace("local/demo", std::slice::from_ref(&base), CreateMode::New)
         .await

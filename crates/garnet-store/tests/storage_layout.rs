@@ -1,14 +1,34 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use garnet_core::Id as _;
 use garnet_store::gitfmt;
+use garnet_store::ids::{ChangeId, CommitId, FileId, OperationId, SymlinkId, TreeId, ViewId};
 use garnet_store::mmap_store::{MappableObjectStore, MappingCache, MmapStore};
 use garnet_store::odb::{Kind, Odb};
-use garnet_store::{Remote, S3OpHeadsStore, S3OpStore};
+use garnet_store::{Remote, S3OpHeadsStore};
 use jj_lib::object_id::ObjectId as _;
 use object_store::ObjectStoreExt as _;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+
+#[test]
+fn typed_root_ids_preserve_storage_encodings() {
+    use garnet_store::content_archive::TreeRecord;
+    use garnet_store::native::{ContentTreeId, MetaId, RevisionId};
+
+    assert_eq!(CommitId::root().as_bytes(), &[0; 32]);
+    assert_eq!(ChangeId::root().as_bytes(), &[0; 16]);
+    assert_eq!(OperationId::root().as_bytes(), &[0; 64]);
+    assert_eq!(ViewId::root().as_bytes(), &[0; 64]);
+    assert_eq!(FileId::root().as_bytes(), &[0; 40]);
+    assert_eq!(SymlinkId::root().as_bytes(), &[0; 32]);
+    assert_eq!(RevisionId::root().0.as_slice(), CommitId::root().as_bytes());
+    assert_eq!(MetaId::root().0, [0; 32]);
+    let empty = TreeRecord::empty().id();
+    assert_eq!(TreeId::root().as_bytes(), &empty);
+    assert_eq!(ContentTreeId::root().0, empty);
+}
 
 #[test]
 fn native_id_vectors() {
@@ -253,7 +273,7 @@ async fn local_mapping_and_download_cache_keep_slices_alive() {
 async fn head_body_is_archived_but_listing_uses_only_keys() {
     let remote = Remote::with_store("memory://heads", Arc::new(InMemory::new()), "repo");
     let heads = S3OpHeadsStore::new(remote.clone(), "workspaces/test");
-    let id = S3OpStore::root_operation_id_value();
+    let id = OperationId::root();
     heads.add_head(&id).await.unwrap();
     let data = remote
         .get(&format!("workspaces/test/op_heads/{}", id.hex()))

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::{AsyncReadExt as _, AsyncWriteExt as _, StreamExt as _};
 use garnet_core::data_index::Event;
-use garnet_core::{CreateMode, FileWriter as _, HeadLog as _, Jj, JjId, MappedFile as _};
+use garnet_core::{CreateMode, FileWriter as _, HeadLog as _, Id as _, Jj, JjId, MappedFile as _};
 use garnet_search::{Page, SearchChangeId, SearchCommitId, SearchOperationId};
 use garnet_store::native::Metadata;
 use garnet_store::{WorkspaceFilter, WorkspaceId, WorkspaceInfo};
@@ -80,10 +80,10 @@ impl<R: Served> Session<R> {
             protocol_version: PROTOCOL_VERSION,
             server_version: identity.version,
             cache_key: identity.cache_key,
-            root_commit_id: wire(repository.root_commit_id()),
-            root_change_id: wire(repository.root_change_id()),
-            empty_tree_id: wire(repository.empty_tree_id()),
-            root_operation_id: wire(repository.root_operation_id()),
+            root_commit_id: wire(R::CommitId::root_ref()),
+            root_change_id: wire(R::ChangeId::root_ref()),
+            empty_tree_id: wire(R::TreeId::root_ref()),
+            root_operation_id: wire(R::OperationId::root_ref()),
             concurrency: repository.concurrency(),
         };
         Self(Arc::new(Shared {

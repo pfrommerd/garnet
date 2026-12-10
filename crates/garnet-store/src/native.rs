@@ -17,13 +17,17 @@ const VERSION: u8 = 4;
 pub const GIT_COMMITTER: &[u8] = b"git-committer";
 
 macro_rules! typed_id {
-    ($name:ident, $prefix:literal) => {
+    ($name:ident, $prefix:literal, $root:expr) => {
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub [u8; 32]);
         impl garnet_core::Id for $name {
             type Prefix = crate::ids::IdPrefix<Self>;
             const LENGTH: usize = 32;
+            fn root_ref() -> &'static Self {
+                static ROOT: std::sync::LazyLock<$name> = std::sync::LazyLock::new(|| $name($root));
+                &ROOT
+            }
         }
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,9 +60,14 @@ macro_rules! typed_id {
         }
     };
 }
-typed_id!(MetaId, "meta");
-typed_id!(RevisionId, "commit");
-typed_id!(ContentTreeId, "tree");
+// Metadata has no root object; the all-zero ID is reserved.
+typed_id!(MetaId, "meta", [0; 32]);
+typed_id!(RevisionId, "commit", [0; 32]);
+typed_id!(
+    ContentTreeId,
+    "tree",
+    crate::content_archive::TreeRecord::empty().id()
+);
 
 pub fn hash(domain: &[u8], bytes: &[u8]) -> Oid {
     let mut h = blake3::Hasher::new();

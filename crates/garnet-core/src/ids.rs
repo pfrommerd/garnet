@@ -9,6 +9,14 @@ pub trait Id: Clone + Eq + Ord + Hash + Debug + Send + Sync + 'static {
     const LENGTH: usize;
     /// The prefix type accepted for lookups of this ID.
     type Prefix: Prefix;
+
+    /// The root ID for this type. Some types reserve this value without a readable object.
+    fn root() -> Self {
+        Self::root_ref().clone()
+    }
+
+    /// Borrow the root ID, for APIs that return ID references.
+    fn root_ref() -> &'static Self;
 }
 
 /// A binary ID prefix. A half byte is stored in the high nibble of the last byte.

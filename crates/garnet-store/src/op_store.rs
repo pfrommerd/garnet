@@ -8,9 +8,10 @@ use std::time::SystemTime;
 
 use crate::archive;
 use crate::ids;
-use crate::op_archive::{OPERATION_ID_LENGTH, StoredOperation, StoredView, VIEW_ID_LENGTH};
+use crate::op_archive::{OPERATION_ID_LENGTH, StoredOperation, StoredView};
 use crate::remote::Remote;
 use bytes::Bytes;
+use garnet_core::Id as _;
 use jj_lib::content_hash::blake2b_hash;
 use jj_lib::object_id::ObjectId;
 use jj_lib::object_id::PrefixResolution;
@@ -18,16 +19,12 @@ use jj_lib::op_store::OpStoreError;
 use jj_lib::op_store::OpStoreResult;
 use jj_lib::op_store::Operation;
 use jj_lib::op_store::OperationId;
-use jj_lib::op_store::RootOperationData;
 use jj_lib::op_store::View;
 use jj_lib::op_store::ViewId;
 
 #[derive(Debug, Clone)]
 pub struct S3OpStore {
     remote: Arc<Remote>,
-    root_data: RootOperationData,
-    root_operation_id: ids::OperationId,
-    root_view_id: ids::ViewId,
 }
 
 fn not_found(id: &impl ObjectId) -> OpStoreError {
@@ -66,17 +63,8 @@ fn key(dir: &str, hex: &str) -> String {
 impl S3OpStore {
     pub const NAME: &str = "garnet_op_store";
 
-    pub fn new(remote: Arc<Remote>, root_data: RootOperationData) -> Self {
-        Self {
-            remote,
-            root_data,
-            root_operation_id: Self::root_operation_id_value(),
-            root_view_id: ids::ViewId::from_bytes(&[0; VIEW_ID_LENGTH]),
-        }
-    }
-
-    pub fn root_operation_id_value() -> ids::OperationId {
-        ids::OperationId::from_bytes(&[0; OPERATION_ID_LENGTH])
+    pub fn new(remote: Arc<Remote>) -> Self {
+        Self { remote }
     }
 
     async fn map_record(&self, dir: &str, id: &impl ObjectId) -> OpStoreResult<Bytes> {
@@ -90,7 +78,7 @@ impl S3OpStore {
 
     /// Fetches the archived view bytes. The synthetic root has no record.
     pub async fn map_view(&self, id: &ViewId) -> OpStoreResult<Option<Bytes>> {
-        if *id == self.root_view_id.0 {
+        if id == &ids::ViewId::root_ref().0 {
             return Ok(None);
         }
         self.map_record("views", id).await.map(Some)
@@ -98,7 +86,7 @@ impl S3OpStore {
 
     /// Fetches the archived operation bytes. The synthetic root has no record.
     pub async fn map_operation(&self, id: &OperationId) -> OpStoreResult<Option<Bytes>> {
-        if *id == self.root_operation_id.0 {
+        if id == &ids::OperationId::root_ref().0 {
             return Ok(None);
         }
         self.map_record("operations", id).await.map(Some)
@@ -110,13 +98,9 @@ impl garnet_core::OperationStore for S3OpStore {
     type ViewId = ids::ViewId;
     const NAME: &'static str = S3OpStore::NAME;
 
-    fn root_operation_id(&self) -> &ids::OperationId {
-        &self.root_operation_id
-    }
-
     async fn read_view(&self, id: &ids::ViewId) -> OpStoreResult<View> {
         let Some(data) = self.map_view(id).await? else {
-            return Ok(View::make_root(self.root_data.root_commit_id.clone()));
+            return Ok(View::make_root(ids::CommitId::root().0));
         };
         let value = StoredView::access_record(&data).map_err(|err| read_err(id, err))?;
         let value = rkyv::deserialize::<StoredView, rkyv::rancor::Error>(value)
@@ -139,7 +123,7 @@ impl garnet_core::OperationStore for S3OpStore {
     async fn read_operation(&self, id: &ids::OperationId) -> OpStoreResult<ids::Operation> {
         let Some(data) = self.map_operation(id).await? else {
             return Ok(ids::Operation::from_jj(Operation::make_root(
-                self.root_view_id.0.clone(),
+                ids::ViewId::root().0,
             )));
         };
         let value = StoredOperation::access_record(&data).map_err(|err| read_err(id, err))?;
@@ -168,7 +152,8 @@ impl garnet_core::OperationStore for S3OpStore {
     ) -> OpStoreResult<PrefixResolution<ids::OperationId>> {
         let prefix = &garnet_core::prefix_to_jj(prefix);
         let other = |err: crate::remote::RemoteError| OpStoreError::Other(err.into());
-        let matches_root = prefix.matches(&self.root_operation_id.0);
+        let root = ids::OperationId::root_ref();
+        let matches_root = prefix.matches(&root.0);
         let hex_prefix = prefix.hex();
         if hex_prefix.len() == OPERATION_ID_LENGTH * 2 {
             let found = matches_root
@@ -206,7 +191,7 @@ impl garnet_core::OperationStore for S3OpStore {
                 .map(|name| name.replace('/', ""))
                 .collect()
         };
-        let mut matched = matches_root.then(|| self.root_operation_id.clone());
+        let mut matched = matches_root.then(|| root.clone());
         for name in candidates {
             if !name.starts_with(&hex_prefix) {
                 continue;

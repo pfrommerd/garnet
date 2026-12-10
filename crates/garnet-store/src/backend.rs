@@ -6,7 +6,7 @@ use crate::odb::BlobReader;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::content_archive::TreeRecord;
+use garnet_core::Id as _;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::BackendResult;
 use jj_lib::backend::Commit;
@@ -30,9 +30,6 @@ pub struct S3Backend {
     // jj's write_tree supplies a path and complete entries but no parent ID.
     // A recent version is only a compression hint, never part of tree identity.
     tree_bases: Arc<std::sync::Mutex<std::collections::VecDeque<(RepoPathBuf, Oid)>>>,
-    root_commit_id: ids::CommitId,
-    root_change_id: ids::ChangeId,
-    empty_tree_id: ids::TreeId,
 }
 
 fn not_found(id: &impl ObjectId) -> BackendError {
@@ -93,9 +90,6 @@ impl S3Backend {
 
     pub fn from_odb(odb: Arc<Odb>) -> Self {
         Self {
-            root_commit_id: ids::CommitId::from_bytes(&[0; 32]),
-            root_change_id: ids::ChangeId::from_bytes(&[0; 16]),
-            empty_tree_id: ids::TreeId::from_bytes(&TreeRecord::empty().id()),
             tree_bases: Default::default(),
             odb,
         }
@@ -112,7 +106,7 @@ impl S3Backend {
         let mut inherited = Vec::new();
         let mut direct = false;
         for id in &c.predecessors {
-            if *id == self.root_commit_id.0 {
+            if id == &ids::CommitId::root_ref().0 {
                 continue;
             }
             let r = self
@@ -192,18 +186,6 @@ impl garnet_core::Backend for S3Backend {
     type Writer = Writer;
     const NAME: &'static str = S3Backend::NAME;
 
-    fn root_commit_id(&self) -> &ids::CommitId {
-        &self.root_commit_id
-    }
-
-    fn root_change_id(&self) -> &ids::ChangeId {
-        &self.root_change_id
-    }
-
-    fn empty_tree_id(&self) -> &ids::TreeId {
-        &self.empty_tree_id
-    }
-
     fn concurrency(&self) -> usize {
         64
     }
@@ -267,7 +249,7 @@ impl garnet_core::Backend for S3Backend {
     }
 
     async fn read_tree(&self, path: &RepoPath, id: &ids::TreeId) -> BackendResult<ids::Tree> {
-        if *id == self.empty_tree_id {
+        if id == ids::TreeId::root_ref() {
             return Ok(ids::Tree::default());
         }
         let stored = self
@@ -309,10 +291,10 @@ impl garnet_core::Backend for S3Backend {
     }
 
     async fn read_commit(&self, id: &ids::CommitId) -> BackendResult<ids::Commit> {
-        if *id == self.root_commit_id {
+        if id == ids::CommitId::root_ref() {
             return Ok(ids::Commit::from_jj(jj_lib::backend::make_root_commit(
-                self.root_change_id.0.clone(),
-                self.empty_tree_id.0.clone(),
+                ids::ChangeId::root().0,
+                ids::TreeId::root().0,
             )));
         }
         let rev = self.odb.revision(&oid_of(id)?).await.map_err(|e| match e {
@@ -408,7 +390,7 @@ impl garnet_core::Backend for S3Backend {
     }
 
     async fn read_metadata(&self, id: &ids::CommitId) -> BackendResult<Option<Metadata>> {
-        if *id == self.root_commit_id {
+        if id == ids::CommitId::root_ref() {
             return Ok(None);
         }
         let rev = self.odb.revision(&oid_of(id)?).await.map_err(|e| match e {

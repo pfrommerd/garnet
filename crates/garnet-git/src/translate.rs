@@ -27,19 +27,22 @@ type Result<T> = std::result::Result<T, GitSyncError>;
 fn id32(id: &CommitId) -> Result<Oid> {
     Ok(gitfmt::oid_from_slice(id.as_bytes())?)
 }
-fn ident(s: gix::actor::SignatureRef<'_>) -> Result<backend::Signature> {
+fn timestamp(s: gix::actor::SignatureRef<'_>) -> Result<backend::Timestamp> {
     let time = s.time()?;
+    Ok(backend::Timestamp {
+        timestamp: backend::MillisSinceEpoch(
+            time.seconds
+                .checked_mul(1000)
+                .ok_or_else(|| other("timestamp out of range"))?,
+        ),
+        tz_offset: time.offset / 60,
+    })
+}
+fn ident(s: gix::actor::SignatureRef<'_>) -> Result<backend::Signature> {
     Ok(backend::Signature {
         name: s.name.to_str().map_err(other)?.into(),
         email: s.email.to_str().map_err(other)?.into(),
-        timestamp: backend::Timestamp {
-            timestamp: backend::MillisSinceEpoch(
-                time.seconds
-                    .checked_mul(1000)
-                    .ok_or_else(|| other("timestamp out of range"))?,
-            ),
-            tz_offset: time.offset / 60,
-        },
+        timestamp: timestamp(s)?,
     })
 }
 struct Import<'a, R> {
@@ -266,6 +269,8 @@ impl<
             .ok_or_else(|| other("missing commit header terminator"))?;
         let message =
             std::str::from_utf8(&raw[end + 2..]).map_err(|_| other("non-UTF-8 commit message"))?;
+        let mut committer = self.settings.signature();
+        committer.timestamp = timestamp(git.committer()?)?;
         let mut c = backend::Commit {
             parents,
             predecessors: vec![],
@@ -273,7 +278,7 @@ impl<
             conflict_labels: Merge::resolved(String::new()),
             change_id: gitfmt::synthetic_change_id(id.as_bytes()),
             author: ident(git.author()?)?,
-            committer: self.settings.signature(),
+            committer,
             description: message.into(),
             secure_sig: None,
         };

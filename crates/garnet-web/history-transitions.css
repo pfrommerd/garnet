@@ -1,0 +1,14 @@
+/* Fade only the gutter buttons. Neither the card nor the page is animated. */
+[data-evolution-transition] :is([data-evolution="older"], [data-evolution-edge="older"]) { view-transition-name: history-older; }
+[data-evolution-transition] :is([data-evolution="newer"], [data-evolution-edge="newer"]) { view-transition-name: history-newer; }
+
+::view-transition-old(root) { animation: none; opacity: 0; }
+::view-transition-new(root) { animation: none; }
+::view-transition-group(history-older),
+::view-transition-group(history-newer) {
+    animation: none;
+}
+
+::view-transition-new(history-older), ::view-transition-new(history-newer) { animation: evolution-fade 150ms ease-out both; }
+::view-transition-old(history-older), ::view-transition-old(history-newer) { animation: evolution-fade 150ms ease-in reverse both; }
+@keyframes evolution-fade { from { opacity: 0; } to { opacity: 1; } }

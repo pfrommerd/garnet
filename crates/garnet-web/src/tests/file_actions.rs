@@ -63,7 +63,7 @@ async fn create_rename_and_delete_in_the_listed_revision() {
         .1;
     let (breadcrumb, rest) = toolbar.split_once("</nav>").unwrap();
     assert!(breadcrumb.contains("name=\"filename\"") && breadcrumb.contains("value=\"old.rs\""));
-    assert!(rest.find("Commit changes").unwrap() < rest.find("Working Copy").unwrap());
+    assert!(rest.find("Save Changes").unwrap() < rest.find("Working Copy").unwrap());
     assert_eq!(
         post(&created, "action=create&path=&filename=old.rs&markdown=").await,
         StatusCode::BAD_REQUEST

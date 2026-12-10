@@ -583,6 +583,16 @@ fn imported_git_signatures_keep_their_preimage_and_object_id() {
             );
             assert!(record.headers.iter().all(|h| h.namespace.is_empty()));
             let read = repo.store().backend().read_commit(&native).await.unwrap();
+            let author_time = read.author.timestamp;
+            let committer_time = read.committer.timestamp;
+            assert_eq!(
+                (author_time.timestamp.0, author_time.tz_offset),
+                (123_000, 0)
+            );
+            assert_eq!(
+                (committer_time.timestamp.0, committer_time.tz_offset),
+                (124_000, 90)
+            );
             let attestation = read.secure_sig.as_ref().unwrap();
             assert_eq!(attestation.data, record.signing_bytes().unwrap());
             assert_eq!(Some(&attestation.sig), record.signature.as_ref());

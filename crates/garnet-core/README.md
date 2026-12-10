@@ -48,8 +48,9 @@ to its original Git bytes before its mapping is published. For example, a
 non-UTF-8 message is rejected with the source commit ID. A failed fetch does
 not advance bookmarks.
 
-Fetch preserves the Git author, sets the native committer to the importing
-user, and signs the native record with the configured signing backend/key.
+Fetch preserves the Git author and both Git timestamps, including their time
+zone offsets. The native committer uses the importing user's name and email,
+and the native record is signed with the configured signing backend/key.
 The signature covers the flat `git-committer`, optional `git-signature`, and
 `git-extra-metadata` fields. These preserve the exact committer line, opaque
 Git signature (without verification), and details such as `-0000`, folded

@@ -32,7 +32,13 @@ const paintObserver = new IntersectionObserver(entries => {
     }
 }, {rootMargin:'250px'});
 function nearViewport(element, paint) {
+    if (!element.isConnected) return;
     pendingPaint.set(element,paint); paintObserver.observe(element);
+}
+function forgetPreviews(root) {
+    for (const element of root.querySelectorAll('[data-source-path], code[data-fence-language], [data-old], [data-new], .source li > code')) {
+        if (pendingPaint.delete(element)) paintObserver.unobserve(element);
+    }
 }
 async function paintLines(path,text,cells,lineNumber) {
     const lines = await renderLocal({kind:'lines',path,text});
@@ -137,7 +143,8 @@ for (const form of document.querySelectorAll('form.file-editor')) {
         if (submit.disabled) return;
         submit.disabled = true; error.hidden = true;
         try {
-            const res = await fetch(form.action, {method:'POST', body:new URLSearchParams(new FormData(form))});
+            // The create draft has an input named "action", which shadows form.action.
+            const res = await fetch(form.getAttribute('action'), {method:'POST', body:new URLSearchParams(new FormData(form))});
             if (!res.ok || !res.redirected) throw Error(await res.text() || 'Could not save file.');
             location.assign(res.url);
         } catch (err) {

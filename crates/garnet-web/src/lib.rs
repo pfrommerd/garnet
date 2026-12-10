@@ -65,7 +65,9 @@ fn router(authority: String, sources: Sources) -> Router {
         .page(pages::history)
         .page(pages::change_page)
         .page(pages::commit_page)
+        .route(pages::commit_description::save)
         .route(stylesheet)
+        .route(history_transitions)
         .route(navigation)
         .route(editor_asset)
         .route(theme)
@@ -171,4 +173,11 @@ async fn stylesheet() -> topcoat::Result<Response> {
     Ok(Response::builder()
         .header("content-type", "text/css; charset=utf-8")
         .body(Body::from(include_str!("../styles.css")))?)
+}
+
+#[route(GET "/history-transitions.css")]
+async fn history_transitions() -> topcoat::Result<Response> {
+    Ok(Response::builder()
+        .header("content-type", "text/css; charset=utf-8")
+        .body(Body::from(include_str!("../history-transitions.css")))?)
 }

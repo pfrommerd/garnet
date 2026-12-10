@@ -93,7 +93,7 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
     let repo = loader.load_at_head(Some(name)).await?;
     let store = repo.store();
     let creating = edit.create;
-    let path = RepoPathBuf::from_internal_string(&edit.path)?;
+    let mut path = RepoPathBuf::from_internal_string(&edit.path)?;
     let base_id = CommitId::try_from_hex(&edit.base)
         .filter(|i| i.as_bytes().len() == store.commit_id_length())
         .ok_or("invalid base commit")?;
@@ -221,7 +221,8 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
         }
         Some(RelatedPath::RemoveDirectory(dir)) => {
             let dir = RepoPathBuf::from_internal_string(dir)?;
-            if !edit.delete || dir.parent() != Some(folder) || dir == path {
+            let containing = !folder.is_root() && &*dir == folder;
+            if !edit.delete || (!containing && (dir.parent() != Some(folder) || dir == path)) {
                 return Err("invalid related directory".into());
             }
             let existing = current.tree().path_value(&dir).await?;
@@ -233,7 +234,10 @@ async fn save(loader: &RepoLoader, edit: FileEdit, writer: Option<&Write<'_>>) -
             {
                 return Err("related directory changed; reload before saving".into());
             }
-            if !existing.is_absent() {
+            if containing {
+                // Delete the directory instead of also writing an override for its child.
+                path = dir;
+            } else if !existing.is_absent() {
                 tree.set_or_remove(dir, None);
             }
         }

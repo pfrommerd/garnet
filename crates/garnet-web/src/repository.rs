@@ -1,4 +1,9 @@
-//! Read-only repository queries using only jj's storage and graph APIs.
+//! Workspace and repository access using jj's storage and graph APIs.
+
+mod description;
+mod history;
+
+pub(crate) use history::{HistoryNode, history_graph, history_lineage, outdated_commits};
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -941,19 +946,25 @@ async fn preview(
     }
 }
 
+pub(crate) struct ChangeVersion {
+    pub commit: Commit,
+    pub current: bool,
+    pub recorded: Option<OperationId>,
+    pub before_rewrite: Option<OperationId>,
+}
+
 pub(crate) async fn change_versions(
     repo: Arc<ReadonlyRepo>,
     hex: &str,
-) -> Result<Vec<(Commit, bool)>> {
+) -> Result<Vec<ChangeVersion>> {
     let change = jj_lib::backend::ChangeId::try_from_reverse_hex(hex)
         .filter(|id| id.as_bytes().len() == repo.store().change_id_length())
         .ok_or_else(not_found)?;
     local_query(move || async move {
-        let targets = repo
-            .resolve_change_id(&change)
-            .await
-            .map_err(read_error)?
-            .ok_or_else(not_found)?;
+        let targets = repo.resolve_change_id(&change).await.map_err(read_error)?;
+        let Some(targets) = targets else {
+            return Ok(vec![]);
+        };
         let visible: BTreeSet<_> = targets.visible_with_offsets().map(|(_, id)| id).collect();
         let starts = targets
             .targets
@@ -963,18 +974,34 @@ pub(crate) async fn change_versions(
         let mut entries = garnet_core::evolution(&repo, &starts);
         let mut seen = BTreeSet::new();
         let mut versions = Vec::new();
+        let mut replaced = std::collections::HashMap::new();
         while let Some(entry) = entries
             .try_next()
             .await
             .map_err(|e| read_error(std::io::Error::other(e)))?
         {
             let commit = entry.commit;
+            if let Some(op) = &entry.operation
+                && let [before] = op.parent_ids()
+            {
+                for id in op.predecessors_for_commit(commit.id()).unwrap_or_default() {
+                    replaced.entry(id.clone()).or_insert_with(|| before.clone());
+                }
+            }
             if commit.change_id() == &change && seen.insert(commit.id().clone()) {
                 let current = visible.contains(commit.id());
-                versions.push((commit, current));
+                versions.push(ChangeVersion {
+                    before_rewrite: None,
+                    commit,
+                    current,
+                    recorded: entry.operation.map(|op| op.id().clone()),
+                });
             }
         }
-        versions.sort_by_key(|(_, current)| !current);
+        for version in &mut versions {
+            version.before_rewrite = replaced.remove(version.commit.id());
+        }
+        versions.sort_by_key(|version| !version.current);
         Ok(versions)
     })
     .await
@@ -983,12 +1010,17 @@ pub(crate) async fn change_versions(
 pub(crate) const HISTORY_LENGTH: usize = 50;
 
 /// Read pinned ancestry directly from objects: a workspace index need not contain this commit.
-pub(crate) async fn object_history(start: &Commit, offset: usize) -> Result<Vec<Commit>> {
+async fn object_history(
+    start: &Commit,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<Commit>, BTreeSet<CommitId>)> {
     let mut pending = std::collections::BTreeMap::new();
     let mut seen = BTreeSet::from([start.id().clone()]);
     let key = |c: &Commit| (c.committer().timestamp.timestamp.0, c.id().clone());
     pending.insert(key(start), start.clone());
     let mut result = Vec::new();
+    let mut incoming = BTreeSet::new();
     let mut skipped = 0;
     while let Some((_, commit)) = pending.pop_last() {
         for parent in commit.parents().await.map_err(read_error)? {
@@ -998,62 +1030,15 @@ pub(crate) async fn object_history(start: &Commit, offset: usize) -> Result<Vec<
         }
         if skipped < offset {
             skipped += 1;
+            incoming.extend(commit.parent_ids().iter().cloned());
         } else {
             result.push(commit);
         }
-        if result.len() > HISTORY_LENGTH {
+        if result.len() == limit {
             break;
         }
     }
-    Ok(result)
-}
-
-pub(crate) async fn history(
-    repo: &Arc<ReadonlyRepo>,
-    from: &CommitId,
-    include_working_copy: bool,
-    offset: usize,
-) -> Result<Vec<Commit>> {
-    let repo_for_query = repo.clone();
-    let from = from.clone();
-    let ids = local_query(move || async move {
-        if !repo_for_query
-            .index()
-            .has_id(&from)
-            .await
-            .map_err(read_error)?
-        {
-            return Err(not_found().into());
-        }
-        let start = ResolvedRevsetExpression::commit(from);
-        let roots = if include_working_copy {
-            start
-        } else {
-            start.parents()
-        };
-        let revset = roots
-            .ancestors()
-            .evaluate(repo_for_query.as_ref())
-            .map_err(read_error)?;
-        revset
-            .stream()
-            .skip(offset)
-            .take(HISTORY_LENGTH + 1)
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(read_error)
-    })
-    .await?;
-    let mut commits = Vec::with_capacity(ids.len());
-    for id in ids {
-        commits.push(
-            repo.store()
-                .get_commit_async(&id)
-                .await
-                .map_err(read_error)?,
-        );
-    }
-    Ok(commits)
+    Ok((result, incoming))
 }
 
 pub(crate) struct Change {

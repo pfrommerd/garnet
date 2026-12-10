@@ -49,7 +49,7 @@ impl CheckoutEdit {
         let target_id = CommitId::try_from_hex(&edit.target)
             .filter(|id| id.as_bytes().len() == repo.store().commit_id_length())
             .ok_or("Invalid target commit")?;
-        if *current == target_id {
+        if *current == target_id && !matches!(edit.action, CheckoutAction::New) {
             return Err("Already viewing the working copy".into());
         }
         let target = repo.store().get_commit_async(&target_id).await?;
@@ -59,7 +59,7 @@ impl CheckoutEdit {
         match edit.action {
             CheckoutAction::Switch => {
                 if &target_id == repo.store().root_commit_id() {
-                    return Err("Cannot edit the root commit; use New instead".into());
+                    return Err("Cannot edit the root commit; use New Commit instead".into());
                 }
                 tx.repo_mut().edit(name.to_owned(), &target).await?;
             }

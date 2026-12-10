@@ -173,6 +173,7 @@ pub(crate) async fn save(cx: &Cx, Form(form): Form<FileForm>) -> Result<Response
         reference,
         id,
         op: saved.operation,
+        previous: String::new(),
     };
     let saved_path =
         RepoPathBuf::from_internal_string(saved.path).map_err(|e| bad_request(e.to_string()))?;

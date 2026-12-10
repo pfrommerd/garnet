@@ -461,8 +461,16 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                 ],
             )
         };
-        let issue_file = format!(".issues/{issue}.md");
-        let comment_prefix = format!(".issues/{issue}/comment_");
+        let issue_folder = format!(".issues/{issue}/");
+        let issue_file = format!("{issue_folder}info.md");
+        let comment_prefix = format!("{issue_folder}comment_");
+        assert_eq!(
+            list_files(base)
+                .lines()
+                .filter(|path| path.starts_with(".issues/"))
+                .collect::<Vec<_>>(),
+            [issue_file.as_str()]
+        );
         let mut initial_comment_path = None;
         let mut revision = String::new();
         for action in ["comment", "edit-comment", "close", "delete"] {
@@ -501,6 +509,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
                     issue_cmd(&["l", "-r", base, "status:closed", "tag:backend", "needle"])
                         .contains("Parser glitch")
                 );
+                assert!(issue_cmd(&["l", "-r", base, "Description"]).contains("Parser glitch"));
                 let search = format!(
                     "/search?workspace={ws}&from={base}&q=type%3Aissue+status%3Aclosed+tag%3Abackend+needle"
                 );
@@ -577,11 +586,7 @@ fn web_browses_a_store_and_a_mounted_workspace() {
         }
         let deleted = url::Url::parse(&format!("http://{addr}{detail}")).unwrap();
         let files = list_files(deleted.path_segments().unwrap().nth(1).unwrap());
-        assert!(
-            !files
-                .lines()
-                .any(|p| p == issue_file || p.starts_with(&comment_prefix))
-        );
+        assert!(!files.lines().any(|p| p.starts_with(&issue_folder)));
         assert!(web_get(&addr, &detail).contains("No matching issues."));
         assert!(
             web_get(&addr, &format!("/issues?workspace={ws}&ref={revision}"))
@@ -791,8 +796,22 @@ fn web_working_copy_actions_and_empty_history() {
                 && history.contains(&format!("/commit/{working}"))
                 && history.contains("Beginning of history")
         );
-        let badge = web_get(&addr, &format!("/tree/{ws}"));
-        assert!(badge.contains("wc-badge") && !badge.contains("action=\"/working-copy\""));
+        let current_page = web_get(&addr, &format!("/tree/{ws}"));
+        assert!(current_page.contains("popovertarget=\"wc-actions\""));
+        assert!(current_page.contains(">Working Copy ▾</button>"));
+        let current_menu = current_page
+            .split_once("action=\"/working-copy\"")
+            .unwrap()
+            .1;
+        let current_menu = current_menu.split_once("</form>").unwrap().0;
+        assert!(
+            current_menu.contains("value=\"new\"")
+                && current_menu.contains(">Start a fresh commit here<")
+        );
+        assert!(
+            !current_menu.contains("value=\"switch\"")
+                && !current_menu.contains("value=\"rebase\"")
+        );
         let action = |action, expected, target| {
             post_response(
                 &addr,
@@ -805,17 +824,31 @@ fn web_working_copy_actions_and_empty_history() {
                 ],
             )
         };
-        assert!(
-            web_get(&addr, &format!("/tree/{root}?workspace={ws}"))
-                .contains("action=\"/working-copy\"")
-        );
+        let response = action("new", &working, &working);
+        assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+        assert_eq!(log("@-", "commit_id"), working);
+        assert!(action("new", &working, &working).contains("Working copy changed"));
+        let working = log("@", "commit_id");
+        let other_page = web_get(&addr, &format!("/tree/{root}?workspace={ws}"));
+        assert!(other_page.contains("popovertarget=\"wc-actions\""));
+        assert!(other_page.contains(">Make Working Copy ▾</button>"));
+        let other_menu = other_page.split_once("action=\"/working-copy\"").unwrap().1;
+        let other_menu = other_menu.split_once("</form>").unwrap().0;
+        for (value, label) in [
+            ("switch", "Switch"),
+            ("new", "Start a fresh commit here"),
+            ("rebase", "Rebase"),
+        ] {
+            assert!(other_menu.contains(&format!("value=\"{value}\"")));
+            assert!(other_menu.contains(&format!(">{label}<")));
+        }
         assert!(action("new", &working, &root).starts_with("HTTP/1.1 303"));
         assert_eq!(log("@-", "commit_id"), root);
         let working = log("@", "commit_id");
         run(&["bookmark", "create", "base", "-r", "@"]);
         assert!(action("new", &working, &root).starts_with("HTTP/1.1 303"));
         let issue = run(&["issue", "new", "--title", "Preserve my file"]);
-        let file = format!(".issues/{}.md", issue.split_whitespace().next().unwrap());
+        let file = format!(".issues/{}/info.md", issue.split_whitespace().next().unwrap());
         let contents = run(&["file", "show", "-r", "@", &file]);
         run(&["describe", "-m", "keep my change"]);
         let before = log("@", "commit_id");
@@ -1107,7 +1140,7 @@ fn files_written_in_a_kernel_mount_are_seen_by_commands() {
     let change = env.run(&mount, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
     let issue = env.run(&mount, &["issue", "new", "--title", "Visible in mount"]);
     let mut fields = issue.split_whitespace();
-    let issue_path = mount.join(format!(".issues/{}.md", fields.next().unwrap()));
+    let issue_path = mount.join(format!(".issues/{}/info.md", fields.next().unwrap()));
     let base = fields.next().unwrap();
     assert!(
         std::fs::read_to_string(issue_path)

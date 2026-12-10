@@ -13,7 +13,9 @@ use topcoat::router::{Body, Router, StatusCode, to_bytes};
 
 mod agents;
 mod attribution;
+mod commit_description;
 mod file_actions;
+mod history_graph;
 
 const HOST: &str = "127.0.0.1:12345";
 
@@ -47,6 +49,48 @@ async fn request(app: &Router, path: &str, status: StatusCode) -> String {
     let body = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(code, status, "{path}: {body}");
     body
+}
+
+fn revision_selection(html: &str) -> (&str, String) {
+    get_forms(html, "revision-selection")
+        .next()
+        .expect("revision selection form")
+}
+
+fn get_forms<'a>(html: &'a str, class: &str) -> impl Iterator<Item = (&'a str, String)> {
+    let class = format!("class=\"{class}\"");
+    html.split("<form ")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>'))
+        .filter(move |(header, _)| header.contains(&class) && header.contains("method=\"get\""))
+        .map(|(header, body)| get_form(header, body))
+}
+
+fn get_form<'a>(header: &str, body: &'a str) -> (&'a str, String) {
+    let action = header
+        .split_once("action=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let body = body.split_once("</form>").unwrap().0;
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for input in body.split("<input type=\"hidden\" name=\"").skip(1) {
+        let (key, value) = input.split_once("\" value=\"").unwrap();
+        query.append_pair(key, &value.split_once('"').unwrap().0.replace("&amp;", "&"));
+    }
+    let query = query.finish();
+    (
+        body,
+        if query.is_empty() {
+            action.to_owned()
+        } else if let Some((path, hash)) = action.split_once('#') {
+            format!("{path}?{query}#{hash}")
+        } else {
+            format!("{action}?{query}")
+        },
+    )
 }
 
 #[tokio::test]
@@ -297,8 +341,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         ("src/a + &?.txt", &b"<example>\n"[..]),
         ("src/demo.rs", &b"/* multiline\r\n<continued> */\r\nfn main() {}"[..]),
         ("image.bin", &b"\0not text\n"[..]),
-        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**."[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/info.md", &b"---\ntitle: 'Readme isn''t indexed'\nstatus: closed\nauthor: Ada Lovelace\ntags: needs review, docs\n---\n\nSee **README.md**."[..]),
         (".issues/issue_01h5fskfskefp8qwnsyz5hj55t/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"---\nauthor: Contributor <contributor@example.com>\ncreated: yesterday\n---\n\nOriginal comment"[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55s.md", &b"# Legacy issue\n"[..]),
+        (".issues/issue_01h5fskfskefp8qwnsyz5hj55s/comment_01h5fskfskefp8qwnsyz5hj55v.md", &b"Comment without info.md\n"[..]),
     ] {
         let path = RepoPathBuf::from_internal_string(name).unwrap();
         let id = repo.store().write_file(&path, &mut contents).await.unwrap();
@@ -348,6 +394,20 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     );
     let open = request(&app, "/issues?q=status%3Aopen", StatusCode::OK).await;
     assert!(open.contains("No matching issues."));
+    assert_eq!(
+        garnet_issues::ids(&commit)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ["issue_01h5fskfskefp8qwnsyz5hj55t"]
+    );
+    assert!(
+        garnet_issues::find_document(&commit, "issue_01h5fskfskefp8qwnsyz5hj55s")
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Even with no open matches, tags on closed issues remain selectable.
     assert!(open.contains("data-filter=\"tag\" data-value=\"needs review\""));
     assert!(open.contains("data-filter=\"author\" data-value=\"Ada Lovelace\""));
@@ -643,7 +703,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
                 commit.change_id().reverse_hex()
             ))
             && history.contains(&format!("data-copy=\"{id}\" aria-label=\"Copy commit ID\""))
-            && history.contains(&format!("class=\"button browse-code\" href=\"/tree/{id}")),
+            && history.contains("class=\"toggle revision-select\""),
         "{history}"
     );
     let root_id = parent.id().hex();
@@ -663,7 +723,10 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     assert!(
         nav.contains(&format!("/tree/{ws}/main")) && nav.contains(&format!("/history/{ws}/main"))
     );
-    assert!(inspected.contains(&format!("/tree/{root_id}?workspace={ws}")));
+    let (_, select_root) = revision_selection(&inspected);
+    assert!(select_root.starts_with(&format!("/commit/{root_id}?workspace={ws}")));
+    assert!(select_root.contains(&format!("viewed={root_id}")));
+    assert!(select_root.contains("prev=local%3Amain"));
     assert!(
         inspected.contains("Beginning of history")
             && !inspected.contains("(No description)")
@@ -684,7 +747,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     // from the changed-files tree and the selected file's diff.
     let (card, viewer) = diff.split_once("<hr class=\"diff-rule\">").unwrap();
     assert!(
-        card.contains("<strong>7</strong> files changed") && card.contains("class=\"additions\">+")
+        card.contains("<strong>9</strong> files changed") && card.contains("class=\"additions\">+")
     );
     assert!(!card.contains("diff-tree") && !card.contains("(partial)"));
     let tree = viewer
@@ -694,7 +757,7 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
         .split_once("</nav>")
         .unwrap()
         .0;
-    assert_eq!(tree.matches("<a href=").count(), 7);
+    assert_eq!(tree.matches("<a href=").count(), 9);
     assert_eq!(tree.matches("aria-current=\"page\"").count(), 1);
     assert!(
         tree.contains("title=\"src\"")
@@ -712,8 +775,8 @@ async fn browses_a_stock_jj_repo_without_reconciling_heads() {
     );
     assert!(tree.find("title=\"src\"").unwrap() < tree.find("README.md (added)").unwrap());
     // Every changed file's diff is on the page; the tree links jump to them.
-    assert_eq!(viewer.matches("class=\"panel patch\"").count(), 7);
-    for index in 0..7 {
+    assert_eq!(viewer.matches("class=\"panel patch\"").count(), 9);
+    for index in 0..9 {
         assert!(
             tree.contains(&format!("href=\"#diff-{index}\""))
                 && viewer.contains(&format!("id=\"diff-{index}\""))

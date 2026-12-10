@@ -558,9 +558,9 @@ async fn directory_ref(
     }
     Ok(Some(r))
 }
-/// The commit clock associated with a file version. Git imports are attested
-/// by the importer now, but preserve their original committer in the signed
-/// payload. Do not turn every file's mtime into the time of the import.
+/// The commit clock associated with a file version. Older Git imports stored
+/// the import time as the native committer timestamp. Use the original Git
+/// committer in the signed payload so those imports retain file mtimes.
 pub fn change_time(commit: &Commit) -> jj_lib::backend::Timestamp {
     fn imported(commit: &Commit) -> Option<jj_lib::backend::Timestamp> {
         let sig = commit.store_commit().secure_sig.as_ref()?;

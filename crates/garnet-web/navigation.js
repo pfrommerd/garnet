@@ -26,25 +26,64 @@ for (const el of document.querySelectorAll('[data-search-runs]')) markSearchRuns
 // The page, not the window, scrolls. Give it what the window had for free:
 // keyboard scrolling without clicking first, and its position on Back or reload.
 // Beside a file tree, the content column scrolls instead of the whole page.
+function getFormUrl(form) {
+    const url = new URL(form.action);
+    url.search = new URLSearchParams(new FormData(form));
+    return url;
+}
+
 const pageScroller = [document.querySelector('.file-tree + main'), document.querySelector('.page-grid')]
     .find(el => el && getComputedStyle(el).overflowY === 'auto');
 if (pageScroller) {
-    const key = `garnet.scroll:${location.pathname}${location.search}`;
+    const key = () => `garnet.scroll:${location.pathname}${location.search}`;
     const kind = performance.getEntriesByType('navigation')[0]?.type;
+    const selectionKey = 'garnet.scroll:revision-selection';
+    const selectionForms = () => [...document.querySelectorAll('form.revision-selection')];
+    const viewportTop = element => element.getBoundingClientRect().top - pageScroller.getBoundingClientRect().top;
     try {
-        const saved = Number(sessionStorage.getItem(key));
+        const saved = Number(sessionStorage.getItem(key()));
         if (saved && (kind === 'back_forward' || kind === 'reload')) pageScroller.scrollTop = saved;
+        const selection = JSON.parse(sessionStorage.getItem(selectionKey));
+        sessionStorage.removeItem(selectionKey);
+        if (kind === 'navigate' && selection?.url === location.href) {
+            if (typeof selection.cardTop === 'number') {
+                // History starts a fresh window; keep the selected card in roughly
+                // the same viewport position instead of restoring the old offset.
+                const card = document.querySelector('.history-graph .history-card[data-current-commit="true"]');
+                if (card) {
+                    pageScroller.scrollTop += viewportTop(card) - selection.cardTop;
+                    (card.querySelector('form.revision-selection button:not(:disabled)') ?? card.querySelector('a.summary'))
+                        ?.focus({preventScroll: true});
+                }
+            } else {
+                pageScroller.scrollTop = selection.top;
+                selectionForms()[selection.index]?.querySelector('button')?.focus({preventScroll: true});
+            }
+        }
         window.addEventListener('pagehide', () => {
-            try { sessionStorage.setItem(key, String(pageScroller.scrollTop)); } catch { /* Storage unavailable. */ }
+            try { sessionStorage.setItem(key(), String(pageScroller.scrollTop)); } catch { /* Storage unavailable. */ }
         });
     } catch { /* Storage unavailable. */ }
+    document.addEventListener('submit', event => {
+        const form = event.target;
+        if (!form.matches('form.revision-selection') || event.defaultPrevented) return;
+        const url = getFormUrl(form);
+        const card = form.closest('.history-card');
+        const position = card ? {cardTop: viewportTop(card)} : {
+            top: pageScroller.scrollTop, index: selectionForms().indexOf(form),
+        };
+        try {
+            sessionStorage.setItem(selectionKey, JSON.stringify({url: url.href, ...position}));
+        } catch { /* Storage unavailable. */ }
+    });
     pageScroller.tabIndex = -1;
     if (document.activeElement === document.body) pageScroller.focus({preventScroll: true});
 }
 
-const divider = document.querySelector('.tree-divider');
 const treeWidthKey = 'garnet.fileViewer.width';
-if (divider) {
+function initTreeDivider(root) {
+    const divider = root.querySelector('.tree-divider');
+    if (!divider) return;
     const pane = divider.parentElement;
     const grid = pane.parentElement;
     const min = 160;
@@ -65,7 +104,8 @@ if (divider) {
         divider.setAttribute('aria-valuenow', pane.offsetWidth);
         divider.setAttribute('aria-valuetext', `${pane.offsetWidth} pixels`);
     };
-    new ResizeObserver(syncRange).observe(grid);
+    const observer = new ResizeObserver(syncRange);
+    observer.observe(grid);
     new ResizeObserver(syncRange).observe(pane);
     let offset = 0;
     divider.addEventListener('pointerdown', event => {
@@ -83,8 +123,10 @@ if (divider) {
         setWidth(width);
         rememberWidth();
     });
+    return () => observer.disconnect();
 }
-document.querySelector('.file-tree, .diff-tree')?.addEventListener('click', async event => {
+document.addEventListener('click', async event => {
+    if (!event.target.closest('.file-tree, .diff-tree')) return;
     // A changed-files tree has no directory pages, so its folder names toggle too.
     const toggle = event.target.closest('button[data-branch]') ?? event.target.closest('.tree-label')?.previousElementSibling;
     if (!toggle || toggle.disabled) return;
@@ -111,9 +153,10 @@ document.querySelector('.file-tree, .diff-tree')?.addEventListener('click', asyn
 });
 
 // The changed-files tree marks whichever diff is at the top of the viewport.
-const diffTree = document.querySelector('.diff-tree');
-if (diffTree) {
-    const panels = [...document.querySelectorAll('.diff-files .patch')];
+function initDiffTree(root, jumpToPath) {
+    const diffTree = root.querySelector('.diff-tree');
+    if (!diffTree) return;
+    const panels = [...root.querySelectorAll('.diff-files .patch')];
     const links = new Map([...diffTree.querySelectorAll('a[href^="#diff-"]')].map(a => [a.getAttribute('href').slice(1), a]));
     let current;
     const mark = id => {
@@ -136,7 +179,183 @@ if (diffTree) {
     for (const panel of panels) observer.observe(panel);
     // A link to one file's diff arrives with ?path= and no fragment.
     const path = new URLSearchParams(location.search).get('path');
-    if (path && !location.hash) panels.find(panel => panel.dataset.path === path)?.scrollIntoView();
+    if (jumpToPath && path && !location.hash) panels.find(panel => panel.dataset.path === path)?.scrollIntoView();
+    return () => observer.disconnect();
+}
+
+function initFloatingEvolution(root) {
+    const floating = root.querySelector('.history-evolution-pinned');
+    if (!floating || !('IntersectionObserver' in window)) return;
+    floating.setAttribute('data-follow-scroll', '');
+    const inline = root.querySelector('#history-inline-version');
+    if (!inline) return;
+    const setVisible = visible => floating.toggleAttribute('data-inline-visible', visible);
+    const scroller = pageScroller ?? document.scrollingElement;
+    const scrollTarget = pageScroller ?? window;
+    const inView = (shift = 0) => {
+        const bounds = inline.getBoundingClientRect();
+        const frame = pageScroller?.getBoundingClientRect();
+        return bounds.bottom - shift > (frame?.top ?? 0) && bounds.top - shift < (frame?.bottom ?? innerHeight);
+    };
+    const updateSlot = () => {
+        if (scroller.scrollTop > 1) return;
+        // Measure where the log entry would be without the slot. Once scrolling,
+        // keep that layout: the floating card can show without pushing rows down.
+        floating.toggleAttribute('data-collapse-slot', inView(floating.offsetHeight));
+        setVisible(inView());
+    };
+    updateSlot();
+    setVisible(inView());
+    scrollTarget.addEventListener('scroll', updateSlot, {passive: true});
+    window.addEventListener('resize', updateSlot);
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), {root: pageScroller ?? null});
+    observer.observe(inline);
+    return () => {
+        observer.disconnect();
+        scrollTarget.removeEventListener('scroll', updateSlot);
+        window.removeEventListener('resize', updateSlot);
+    };
+}
+
+let cleanRevisionView = [initTreeDivider(document), initDiffTree(document, true), initFloatingEvolution(document)];
+const evolutionMain = document.querySelector('main:has(.history-graph, .commit-evolution-row)');
+if (evolutionMain?.querySelector('.history-graph, form.history-clock')) {
+    const kind = evolutionMain.querySelector('.history-graph') ? 'history' : 'commit';
+    const toggleSelector = 'form.history-clock button';
+    const rowSelector = '.history-graph-entry, .commit-evolution-row';
+    const cardSelector = '.history-card, .commit-detail';
+    const defaultRow = root => root.querySelector('#history-clock')?.closest(rowSelector)
+        ?? root.querySelector('.history-card[data-current-commit="true"], .commit-detail')?.closest(rowSelector);
+    const pageKey = url => url.pathname + url.search;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    let showing = new URL(location.href), pending, animation;
+    history.scrollRestoration = 'manual';
+
+    async function changeEvolution(url, control) {
+        pending?.abort();
+        const request = pending = new AbortController();
+        const fragmentUrl = new URL(url);
+        fragmentUrl.hash = '';
+        fragmentUrl.searchParams.set('fragment', 'evolution');
+        try {
+            const response = await fetch(fragmentUrl, {signal: request.signal});
+            if (!response.ok) throw Error();
+            const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const fragment = doc.querySelector(`[data-evolution-fragment="${kind}"]`);
+            if (!fragment) throw Error();
+            if (request.signal.aborted) return;
+            const oldRow = control?.closest(rowSelector) ?? defaultRow(evolutionMain);
+            const oldId = oldRow?.dataset.historyCommit;
+            const stepping = control?.matches('a[data-evolution]') ||
+                (showing.searchParams.has('evolution') && url.searchParams.has('evolution') && showing.pathname !== url.pathname);
+            const oldInline = oldRow?.closest('.history-graph');
+            const nextId = stepping ? url.pathname.split('/').at(-1) : oldId;
+            const inlineRow = nextId && fragment.querySelector(`.history-graph [data-history-commit="${CSS.escape(nextId)}"]`);
+            const newRow = (oldInline && inlineRow) || defaultRow(fragment) || inlineRow;
+            const toggling = showing.searchParams.has('evolution') !== url.searchParams.has('evolution');
+            const growing = kind === 'history' && ['offset', 'count'].some(key => showing.searchParams.get(key) !== url.searchParams.get(key));
+            const more = control?.dataset.historyMore;
+            let oldAnchor = oldRow, newAnchor = newRow;
+            if (kind === 'history' && (growing || toggling || (stepping && oldInline && !inlineRow))) {
+                // Preserve a visible log entry, not the separate version card or a load button that moves.
+                const shown = [...evolutionMain.querySelectorAll('.history-graph [data-history-commit]')];
+                if (more === 'older') shown.reverse();
+                const top = pageScroller?.getBoundingClientRect().top ?? 0;
+                const bottom = pageScroller?.getBoundingClientRect().bottom ?? innerHeight;
+                oldAnchor = newAnchor = null;
+                for (const row of shown) {
+                    const bounds = row.getBoundingClientRect();
+                    if (bounds.bottom <= top || bounds.top >= bottom) continue;
+                    const match = fragment.querySelector(`.history-graph [data-history-commit="${CSS.escape(row.dataset.historyCommit)}"]`);
+                    if (match) {
+                        oldAnchor = row;
+                        newAnchor = match;
+                        break;
+                    }
+                }
+            }
+            const swap = () => {
+                if (request.signal.aborted) return;
+                const oldTop = oldAnchor?.querySelector(cardSelector)?.getBoundingClientRect().top;
+                const scroller = pageScroller ?? document.scrollingElement;
+                const oldScroll = scroller.scrollTop;
+                const focus = control && (document.activeElement === control || document.activeElement === document.body);
+                for (const clean of cleanRevisionView) clean?.();
+                forgetPreviews(evolutionMain);
+                evolutionMain.replaceChildren(...fragment.childNodes);
+                if (control) history.pushState(null, '', url);
+                showing = url;
+                highlightPreviews(evolutionMain);
+                const newTop = newAnchor?.querySelector(cardSelector)?.getBoundingClientRect().top;
+                if (kind === 'history' && oldScroll <= 1) {
+                    scroller.scrollTop = 0;
+                } else {
+                    scroller.scrollTop = oldTop != null && newTop != null
+                        ? scroller.scrollTop + newTop - oldTop : oldScroll;
+                }
+                cleanRevisionView = [initTreeDivider(evolutionMain), initDiffTree(evolutionMain, false), initFloatingEvolution(evolutionMain)];
+                if (focus) {
+                    const direction = control.dataset.evolution;
+                    const focusRow = newRow?.closest('.history-evolution-pinned[data-inline-visible]')
+                        ? evolutionMain.querySelector('#history-inline-version') : newRow;
+                    const arrow = direction && focusRow?.querySelector(`a[data-evolution="${direction}"]`);
+                    const load = more && (newAnchor?.querySelector('a.summary') || evolutionMain.querySelector(`[data-history-more="${more}"]`));
+                    (load || arrow || (focusRow ?? evolutionMain).querySelector(toggleSelector))?.focus({preventScroll: true});
+                }
+            };
+            animation?.skipTransition();
+            if (toggling && !motion.matches && document.startViewTransition) {
+                const row = url.searchParams.has('evolution') ? newRow : oldRow;
+                row?.setAttribute('data-evolution-transition', '');
+                const transition = animation = document.startViewTransition(swap);
+                const clear = () => {
+                    if (animation === transition || !row?.isConnected) row?.removeAttribute('data-evolution-transition');
+                    if (animation === transition) animation = null;
+                };
+                transition.finished.then(clear, clear);
+                await transition.updateCallbackDone;
+            } else {
+                swap();
+            }
+        } catch {
+            if (request.signal.aborted) return;
+            if (!control) history.replaceState(history.state, '', showing);
+            let message = evolutionMain.querySelector('.evolution-load-error');
+            if (!message) {
+                message = document.createElement('p');
+                message.className = 'panel message evolution-load-error';
+                message.setAttribute('role', 'alert');
+                evolutionMain.prepend(message);
+            }
+            message.textContent = control?.dataset.historyMore ? 'Could not load more commits. Try again.' : 'Could not load change evolution. Try again.';
+        }
+    }
+
+    evolutionMain.addEventListener('click', e => {
+        const control = e.target.closest('a[data-evolution], a[data-history-more]');
+        if (!control || e.defaultPrevented || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        e.preventDefault();
+        changeEvolution(new URL(control.href), control);
+    });
+    evolutionMain.addEventListener('submit', e => {
+        if (e.defaultPrevented || !e.target.matches('form.history-clock')) return;
+        e.preventDefault();
+        changeEvolution(getFormUrl(e.target), e.submitter ?? e.target.querySelector('button'));
+    });
+    evolutionMain.addEventListener('keydown', e => {
+        if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const direction = e.key === 'ArrowLeft' ? 'older' : e.key === 'ArrowRight' ? 'newer' : null;
+        const control = direction && e.target.closest(rowSelector)?.querySelector(`a[data-evolution="${direction}"]`);
+        if (control) {
+            e.preventDefault();
+            control.click();
+        }
+    });
+    window.addEventListener('popstate', () => {
+        const url = new URL(location.href);
+        if (url.pathname.startsWith(`/${kind}/`) && pageKey(url) !== pageKey(showing)) changeEvolution(url);
+        else pending?.abort();
+    });
 }
 
 const editors = new Map();

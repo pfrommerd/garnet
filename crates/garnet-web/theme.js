@@ -45,9 +45,11 @@
         const button = document.querySelector('.theme-toggle');
         const isDark = () => (root.dataset.theme ?? (system.matches ? 'dark' : 'light')) === 'dark';
         function update() {
-            button.setAttribute('aria-pressed', String(isDark()));
-            button.title = isDark() ? 'Switch to light mode' : 'Switch to dark mode';
-            button.textContent = isDark() ? '☀' : '☾';
+            const dark = isDark();
+            button.setAttribute('aria-pressed', String(dark));
+            button.dataset.state = dark ? 'on' : 'off';
+            button.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+            button.textContent = dark ? '☀' : '☾';
         }
         button.addEventListener('click', () => {
             root.dataset.theme = isDark() ? 'light' : 'dark';

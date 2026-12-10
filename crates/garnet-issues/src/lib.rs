@@ -1,4 +1,5 @@
 //! Issues and their comments are separate Markdown files with leading frontmatter.
+//! Each thread lives in `.issues/<issue-id>/`, with its description in `info.md`.
 pub mod history;
 pub mod query;
 mod service;
@@ -36,19 +37,18 @@ impl type_safe_id::StaticType for CommentType {
 }
 type CommentId = type_safe_id::TypeSafeId<CommentType>;
 
+const INFO_FILE: &str = "info.md";
+
 pub fn path(id: &str) -> Option<String> {
     id.parse::<IssueId>().ok()?;
-    Some(format!(".issues/{id}.md"))
+    Some(format!(".issues/{id}/{INFO_FILE}"))
 }
 pub fn id_from_path(p: &str) -> Option<&str> {
-    let stem = p.strip_prefix(".issues/")?.strip_suffix(".md")?;
-    let id = if let Some((issue, comment)) = stem.split_once('/') {
-        comment.parse::<CommentId>().ok()?;
-        issue
-    } else {
-        stem
-    };
+    let (id, name) = p.strip_prefix(".issues/")?.split_once('/')?;
     id.parse::<IssueId>().ok()?;
+    if name != INFO_FILE {
+        name.strip_suffix(".md")?.parse::<CommentId>().ok()?;
+    }
     Some(id)
 }
 
@@ -264,14 +264,20 @@ mod tests {
         let id = new_id();
         assert!(id.starts_with("issue_"));
         assert_eq!(id.parse::<IssueId>().unwrap().uuid().get_version_num(), 7);
-        assert_eq!(id_from_path(&path(&id).unwrap()), Some(id.as_str()));
+        let info = format!(".issues/{id}/info.md");
+        assert_eq!(path(&id).as_deref(), Some(info.as_str()));
+        assert_eq!(id_from_path(&info), Some(id.as_str()));
+        assert!(id_from_path(&format!(".issues/{id}.md")).is_none());
+        assert!(id_from_path(&format!(".issues/{id}/nested/info.md")).is_none());
+        assert!(id_from_path(&format!(".issues/{id}/notes.md")).is_none());
         for invalid in [
             "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
             "user_01h5fskfskefp8qwnsyz5hj55t",
             "issue_01H5FSKFSKEFP8QWNSYZ5HJ55T",
             "issue_81h5fskfskefp8qwnsyz5hj55t",
         ] {
-            assert!(id_from_path(&format!(".issues/{invalid}.md")).is_none());
+            assert!(path(invalid).is_none());
+            assert!(id_from_path(&format!(".issues/{invalid}/info.md")).is_none());
         }
     }
 

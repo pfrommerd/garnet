@@ -8,7 +8,7 @@ use jj_lib::{
     backend::{FileId, Timestamp, TreeValue},
     commit::Commit,
     object_id::ObjectId as _,
-    repo_path::{RepoPath, RepoPathBuf},
+    repo_path::{RepoPath, RepoPathBuf, RepoPathComponent},
     settings::UserSettings,
 };
 use std::collections::BTreeSet;
@@ -88,17 +88,21 @@ pub async fn ids(commit: &Commit) -> Result<BTreeSet<String>> {
         .sub_tree_recursive(path)
         .await?
     {
-        for tree in dir.iter() {
-            for entry in tree.entries_non_recursive() {
-                if let Some(id) = entry.name().as_internal_str().strip_suffix(".md")
-                    && crate::path(id).is_some()
-                    && matches!(
-                        dir.value(entry.name()).as_resolved(),
-                        Some(Some(TreeValue::File { .. }))
-                    )
-                {
-                    ids.insert(id.to_owned());
-                }
+        let names: BTreeSet<_> = dir
+            .iter()
+            .flat_map(|t| t.entries_non_recursive().map(|e| e.name()))
+            .collect();
+        let info = RepoPathComponent::new(crate::INFO_FILE)?;
+        for name in names {
+            let id = name.as_internal_str();
+            if id.parse::<crate::IssueId>().is_ok()
+                && let Some(issue) = dir.sub_tree(name).await?
+                && matches!(
+                    issue.value(info).as_resolved(),
+                    Some(Some(TreeValue::File { .. }))
+                )
+            {
+                ids.insert(id.to_owned());
             }
         }
     }

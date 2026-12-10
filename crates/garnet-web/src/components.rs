@@ -12,6 +12,46 @@ pub async fn button(#[default] mut attrs: Attributes, #[default] child: View) ->
     }
 }
 
+// Native equivalent of shadcn's Radix Toggle, with server-controlled state.
+#[component]
+pub async fn toggle(
+    pressed: bool,
+    #[default] mut attrs: Attributes,
+    #[default] child: View,
+) -> Result {
+    view! {
+        <button class=(class!("toggle", attrs.remove("class"))) data-slot="toggle"
+            aria-pressed=(if pressed { "true" } else { "false" })
+            data-state=(if pressed { "on" } else { "off" }) (attrs)>(child)</button>
+    }
+}
+
+/// A toggle whose destination works as a native GET submission without JavaScript.
+#[component]
+pub async fn toggle_form(
+    url: &str,
+    pressed: bool,
+    #[default] form_attrs: Attributes,
+    #[default] attrs: Attributes,
+    #[default] child: View,
+) -> Result {
+    let (target, hash) = url.split_once('#').unwrap_or((url, ""));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let action = if hash.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}#{hash}")
+    };
+    view! {
+        <form method="get" action=(&action) (form_attrs)>
+            for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                <input type="hidden" name=(key.as_ref()) value=(value.as_ref())>
+            }
+            toggle(pressed: pressed, attrs: attrs, (child))
+        </form>
+    }
+}
+
 // Adapted from examples/ui/src/components/badge.rs.
 #[component]
 pub async fn badge(#[default] mut attrs: Attributes, #[default] child: View) -> Result {

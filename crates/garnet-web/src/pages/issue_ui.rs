@@ -17,13 +17,13 @@ async fn hidden(cx: &Cx, links: &Links, id: &str) -> Result {
 
 async fn issue_ids(
     cx: &Cx,
-    links: &Links,
+    workspace: &str,
+    commit: &Commit,
     query: &Query,
 ) -> Result<std::collections::BTreeSet<String>> {
-    let engine = app_context::<Sources>(cx).workspace_search(&links.workspace)?;
-    let revision: garnet_search::SearchCommitId =
-        (links.id.parse()).map_err(|e: garnet_core::Error| bad_request(e.to_string()))?;
-    garnet_issues::matching_ids(engine.host.as_ref(), engine.workspace, revision, query)
+    app_context::<Sources>(cx)
+        .workspace_search(workspace)?
+        .matching_issue_ids(commit.id().clone(), query)
         .await
         .map_err(|e| bad_request(e.to_string()).into())
 }
@@ -119,7 +119,7 @@ pub(super) async fn page(
             .iter()
             .any(|key| !q.get(key).is_empty());
     let matching = if filtered && !workspace.is_empty() {
-        Some(issue_ids(cx, links, &q).await?)
+        Some(issue_ids(cx, workspace, commit, &q).await?)
     } else {
         None
     };

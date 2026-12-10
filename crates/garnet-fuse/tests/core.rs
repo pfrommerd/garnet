@@ -148,22 +148,44 @@ impl Fixture {
     }
 }
 
+async fn version(
+    parent: &jj_lib::commit::Commit,
+    tree: MergedTree,
+    time: i64,
+) -> jj_lib::commit::Commit {
+    let mut data = parent.store_commit().as_ref().clone();
+    data.parents = vec![parent.id().clone()];
+    data.root_tree = tree.tree_ids().clone();
+    data.committer.timestamp.timestamp.0 = time;
+    data.secure_sig = None;
+    parent
+        .store()
+        .write_commit(data, Some(&mut |_| Ok(b"test".to_vec())))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn clean_mtimes_use_the_callers_change_time() {
+    use std::time::Duration;
+    let mut f = fixture().await;
+    f.fs = f.fs.with_change_time(Arc::new(|commit| {
+        let mut time = commit.committer().timestamp;
+        time.timestamp.0 -= 1000;
+        time
+    }));
+    let root = f.store.root_commit();
+    let tree = f.with_file(&root.tree(), "a", Some("a")).await;
+    let commit = version(&root, tree, 2000).await;
+    f.fs.check_out_commit(commit).await.unwrap();
+    let expected = Duration::from_secs(1);
+    assert_eq!(f.fs.getattr(ROOT_INO).await.unwrap().mtime, expected);
+    assert_eq!(f.fs.lookup(ROOT_INO, "a").await.unwrap().mtime, expected);
+}
+
 #[tokio::test]
 async fn clean_mtimes_follow_history_even_when_checkout_bytes_do_not_change() {
-    use jj_lib::commit::Commit;
     use std::time::Duration;
-    async fn version(parent: &Commit, tree: MergedTree, time: i64) -> Commit {
-        let mut data = parent.store_commit().as_ref().clone();
-        data.parents = vec![parent.id().clone()];
-        data.root_tree = tree.tree_ids().clone();
-        data.committer.timestamp.timestamp.0 = time;
-        data.secure_sig = None;
-        parent
-            .store()
-            .write_commit(data, Some(&mut |_| Ok(b"test".to_vec())))
-            .await
-            .unwrap()
-    }
     let f = fixture().await;
     let root = f.store.root_commit();
     let a = version(

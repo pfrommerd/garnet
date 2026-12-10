@@ -95,7 +95,13 @@ pub struct Filesystem<B> {
     sync: Mutex<Option<mpsc::UnboundedSender<SyncRequest>>>,
     /// The empty rule set every directory's `.gitignore` rules start from.
     root_rules: Arc<GitIgnoreFile>,
+    change_time: ChangeTime,
 }
+
+/// When the change a commit records was made, which is what a clean file's
+/// modification time shows.
+pub type ChangeTime =
+    Arc<dyn Fn(&jj_lib::commit::Commit) -> jj_lib::backend::Timestamp + Send + Sync>;
 
 impl<B: JjBackend> Filesystem<B> {
     /// Creates a filesystem that shows `tree`. Unsnapshotted file contents
@@ -108,7 +114,16 @@ impl<B: JjBackend> Filesystem<B> {
             changes: watch::channel(0).0,
             sync: Mutex::new(None),
             root_rules: GitIgnoreFile::empty(),
+            change_time: Arc::new(|commit| commit.committer().timestamp),
         }
+    }
+
+    /// Read change times with `change_time` rather than from the committer.
+    /// A store that takes in commits made elsewhere may know of a time
+    /// before it wrote them.
+    pub fn with_change_time(mut self, change_time: ChangeTime) -> Self {
+        self.change_time = change_time;
+        self
     }
 
     /// The tree the files were last synchronised with.

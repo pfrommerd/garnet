@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
-use garnet_core::data_index::DataIndexStore as _;
+use garnet_core::data_index::{self, DataIndexStore as _};
 use garnet_core::{HeadLog, JjId, RepositoryExt, WorkspaceManager};
-use garnet_search::{Results, SearchChangeId, SearchCommitId, SearchOperationId, SearchQuery};
 use jj_lib::backend::{
-    BackendError, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp, TreeValue,
+    BackendError, ChangeId, CommitId, MergedTreeValue, MergedTreeValueExt as _, Timestamp,
+    TreeValue,
 };
 use jj_lib::commit::Commit;
 use jj_lib::matchers::EverythingMatcher;
@@ -70,6 +70,8 @@ use jj_lib::backend::BackendResult;
 use jj_lib::settings::UserSettings;
 
 type Origins = std::collections::HashMap<String, CommitId>;
+type SearchQuery = data_index::SearchQuery<CommitId>;
+type SearchResults<'a> = data_index::Results<'a, CommitId, ChangeId, OperationId>;
 async fn names(
     changes: impl futures::Stream<
         Item = BackendResult<(jj_lib::repo_path::RepoPathComponentBuf, CommitId)>,
@@ -163,9 +165,15 @@ pub(crate) trait AnyHost: Send + Sync {
     fn search(
         &self,
         workspace: WorkspaceId,
-        operation: Option<SearchOperationId>,
+        operation: Option<OperationId>,
         q: SearchQuery,
-    ) -> Results<'_>;
+    ) -> SearchResults<'_>;
+    fn matching_issue_ids<'a>(
+        &'a self,
+        workspace: &'a WorkspaceId,
+        revision: CommitId,
+        query: &'a garnet_issues::query::Query,
+    ) -> BoxFuture<'a, garnet_core::Result<BTreeSet<String>>>;
     /// Where each entry of `dir` last changed, as of `commit`.
     async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins>;
     fn change_time(&self, commit: &Commit) -> Timestamp;
@@ -249,29 +257,42 @@ impl<H: Host> AnyHost for H {
     fn search(
         &self,
         workspace: WorkspaceId,
-        operation: Option<SearchOperationId>,
+        operation: Option<OperationId>,
         q: SearchQuery,
-    ) -> Results<'_> {
+    ) -> SearchResults<'_> {
         let workspace = match id_of::<H>(&workspace) {
             Ok(workspace) => workspace,
             Err(err) => return futures::stream::once(std::future::ready(Err(err))).boxed(),
         };
-        let query = q.try_map_commit(|id| Ok::<_, std::convert::Infallible>(from_jj(id.into_jj())));
+        let query = q.try_map_commit(|id| Ok::<_, std::convert::Infallible>(JjId::from_jj(id)));
         let Ok(query) = query;
         self.repository()
-            .search(workspace, operation.map(|id| from_jj(id.into_jj())), query)
-            .and_then(|event| async move {
-                event.try_map(
-                    |hit| {
-                        hit.try_map(
-                            |commit| SearchCommitId::try_from(commit.as_jj()),
-                            |change| SearchChangeId::try_from(change.as_jj()),
-                        )
-                    },
-                    |operation| SearchOperationId::try_from(operation.as_jj()),
-                )
+            .search(workspace, operation.map(JjId::from_jj), query)
+            .map_ok(|event| {
+                event
+                    .try_map(
+                        |hit| hit.try_map(|id| Ok(JjId::into_jj(id)), |id| Ok(JjId::into_jj(id))),
+                        |id| Ok(JjId::into_jj(id)),
+                    )
+                    .unwrap_or_else(|never: std::convert::Infallible| match never {})
             })
             .boxed()
+    }
+    fn matching_issue_ids<'a>(
+        &'a self,
+        workspace: &'a WorkspaceId,
+        revision: CommitId,
+        query: &'a garnet_issues::query::Query,
+    ) -> BoxFuture<'a, garnet_core::Result<BTreeSet<String>>> {
+        Box::pin(async move {
+            garnet_issues::matching_ids(
+                self.repository().as_ref(),
+                id_of::<H>(workspace)?,
+                JjId::from_jj(revision),
+                query,
+            )
+            .await
+        })
     }
     async fn last_changes(&self, commit: &Commit, dir: &RepoPath) -> garnet_core::Result<Origins> {
         let at = JjId::from_jj(commit.id().clone());
@@ -287,35 +308,23 @@ impl<H: Host> AnyHost for H {
 
 /// One workspace of the repository behind the browser, to search.
 pub(crate) struct RepositorySearch {
-    pub host: Arc<dyn AnyHost>,
-    pub workspace: WorkspaceId,
-}
-fn from_jj<J, T: garnet_core::JjId<J>>(id: J) -> T {
-    T::from_jj(id)
+    host: Arc<dyn AnyHost>,
+    workspace: WorkspaceId,
 }
 
 impl RepositorySearch {
-    pub fn search(&self, operation: Option<SearchOperationId>, q: SearchQuery) -> Results<'_> {
+    pub fn search(&self, operation: Option<OperationId>, q: SearchQuery) -> SearchResults<'_> {
         self.host.search(self.workspace.clone(), operation, q)
     }
-}
 
-/// The erased repository is searched in the ids pages and URLs carry.
-impl
-    garnet_core::data_index::DataIndexStore<
-        WorkspaceId,
-        SearchOperationId,
-        SearchCommitId,
-        SearchChangeId,
-    > for dyn AnyHost
-{
-    fn search(
+    pub async fn matching_issue_ids(
         &self,
-        workspace: WorkspaceId,
-        operation: Option<SearchOperationId>,
-        q: SearchQuery,
-    ) -> Results<'_> {
-        AnyHost::search(self, workspace, operation, q)
+        revision: CommitId,
+        query: &garnet_issues::query::Query,
+    ) -> garnet_core::Result<BTreeSet<String>> {
+        self.host
+            .matching_issue_ids(&self.workspace, revision, query)
+            .await
     }
 }
 
@@ -579,6 +588,16 @@ pub(crate) struct Repository {
 }
 
 impl Repository {
+    pub fn parse_commit_id(&self, hex: &str) -> Option<CommitId> {
+        CommitId::try_from_hex(hex)
+            .filter(|id| id.as_bytes().len() == self.loader.store().commit_id_length())
+    }
+
+    pub fn parse_operation_id(&self, hex: &str) -> Option<OperationId> {
+        let root = self.loader.op_store().root_operation_id();
+        OperationId::try_from_hex(hex).filter(|id| id.as_bytes().len() == root.as_bytes().len())
+    }
+
     pub async fn heads(&self) -> Result<Vec<OperationId>> {
         let mut heads = self
             .loader
@@ -593,9 +612,7 @@ impl Repository {
 
     pub async fn load(&self, op: &str) -> Result<Arc<ReadonlyRepo>> {
         let store = self.loader.op_store();
-        let id = OperationId::try_from_hex(op)
-            .filter(|id| id.as_bytes().len() == store.root_operation_id().as_bytes().len())
-            .ok_or_else(not_found)?;
+        let id = self.parse_operation_id(op).ok_or_else(not_found)?;
         let data = store.read_operation(&id).await.map_err(|err| match err {
             OpStoreError::ObjectNotFound { .. } => not_found().into(),
             _ => read_error(err),

@@ -2,17 +2,21 @@
 
 use garnet_core::graph_index::GraphIndex as _;
 use garnet_core::{JjBackend, JjId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures::AsyncReadExt as _;
-use futures::TryStreamExt as _;
-use jj_lib::backend::{CopyId, MergedTreeValueExt as _, TreeValue};
+use futures::{AsyncReadExt as _, StreamExt as _, TryStreamExt as _};
+use jj_lib::backend::{
+    BackendError, BackendResult, CommitId, CopyId, MergedTreeValueExt as _, TreeValue,
+};
+use jj_lib::commit::Commit;
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::merge::Merge;
 use jj_lib::repo_path::{RepoPathBuf, RepoPathComponent};
+use jj_lib::store::Store;
 
 use crate::data::{Blob, Writer};
 use crate::node::{Dir, Entry, File, IgnoreCache, IgnoreSource, Kind, Link, now, value_kind};
@@ -25,13 +29,20 @@ pub const RENAME_EXCHANGE: u32 = 2;
 /// The most of a `.gitignore` that is read.
 const MAX_IGNORE_FILE: usize = 1 << 20;
 
-fn commit_time(commit: &jj_lib::commit::Commit) -> std::time::Duration {
-    std::time::Duration::from_millis(
-        garnet_store::history::change_time(commit)
-            .timestamp
-            .0
-            .max(0) as u64,
-    )
+/// Load each distinct commit once.
+async fn load_commits(
+    store: &Arc<Store>,
+    ids: impl IntoIterator<Item = CommitId>,
+) -> BackendResult<HashMap<CommitId, Commit>> {
+    let unique: BTreeSet<_> = ids.into_iter().collect();
+    futures::stream::iter(unique)
+        .map(|id| async move {
+            let commit = store.get_commit_async(&id).await?;
+            Ok::<_, BackendError>((id, commit))
+        })
+        .buffer_unordered(store.concurrency().max(1))
+        .try_collect()
+        .await
 }
 
 pub(crate) fn errno(err: io::Error) -> i32 {
@@ -57,6 +68,11 @@ impl<B> Filesystem<B>
 where
     B: garnet_core::RepositoryExt,
 {
+    fn commit_time(&self, commit: &Commit) -> Duration {
+        let changed = (self.change_time)(commit);
+        Duration::from_millis(changed.timestamp.0.max(0) as u64)
+    }
+
     /// Reads a directory's entries from its tree if that has not happened
     /// yet.
     pub(crate) async fn ensure_loaded(&self, ino: Ino) -> FsResult<()> {
@@ -183,7 +199,7 @@ where
                     .get_commit_async(&changed)
                     .await
                     .map_err(eio)?;
-                let time = commit_time(&changed);
+                let time = self.commit_time(&changed);
                 let mut state = self.state.lock().unwrap();
                 if state
                     .history
@@ -205,18 +221,15 @@ where
                 .try_collect::<Vec<_>>()
                 .await
                 .map_err(eio)?;
-            let commits = garnet_store::history::load_commits(
-                commit.store(),
-                changes.iter().map(|(_, id)| id.clone()),
-            )
-            .await
-            .map_err(eio)?;
+            let commits = load_commits(commit.store(), changes.iter().map(|(_, id)| id.clone()))
+                .await
+                .map_err(eio)?;
             let times = changes
                 .into_iter()
                 .map(|(name, id)| {
                     (
                         name.as_internal_str().to_owned(),
-                        commit_time(&commits[&id]),
+                        self.commit_time(&commits[&id]),
                     )
                 })
                 .collect();

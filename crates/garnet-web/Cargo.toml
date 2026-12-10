@@ -14,7 +14,6 @@ futures.workspace = true
 async-trait.workspace = true
 garnet-core.workspace = true
 garnet-helpers.workspace = true
-garnet-search.workspace = true
 jj-lib.workspace = true
 similar = "2.7"
 regex = "1"

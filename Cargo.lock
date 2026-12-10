@@ -2106,7 +2106,6 @@ dependencies = [
  "garnet-helpers",
  "garnet-issues",
  "garnet-markdown",
- "garnet-search",
  "jj-lib",
  "regex",
  "serde",

@@ -398,7 +398,8 @@ async fn search_excerpt(cx: &Cx, text: &str, pattern: Option<&regex::Regex>) -> 
 #[page("/search")]
 pub(crate) async fn search(cx: &Cx) -> Result {
     use futures::StreamExt as _;
-    use garnet_search::*;
+    use garnet_core::Revset;
+    use garnet_core::data_index::{Event, FileFilter, SearchHit, SearchQuery};
     let selected = selection(cx).await?;
     let workspace = app_context::<Sources>(cx).workspace_search(&selected.key)?;
     let search_history = query(cx, "mode").as_deref() == Some("history");
@@ -431,7 +432,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         None => None,
     };
     let regex = query(cx, "regex").is_some();
-    let query_pattern = parsed.search(
+    let query_pattern = parsed.search::<jj_lib::backend::CommitId>(
         SearchQuery {
             regex,
             ..Default::default()
@@ -453,17 +454,25 @@ pub(crate) async fn search(cx: &Cx) -> Result {
     let mut rows = vec![];
     let mut pending = false;
     let mut next = None;
-    let from_id: Option<SearchCommitId> = from
+    let from_id = from
         .as_deref()
-        .map(str::parse)
-        .transpose()
-        .map_err(|_| bad_request("invalid search commit ID"))?;
+        .map(|id| {
+            selected
+                .source
+                .parse_commit_id(id)
+                .ok_or_else(|| bad_request("invalid search commit ID"))
+        })
+        .transpose()?;
     // Later pages resolve the revset in the view the first page did.
-    let mut pinned: Option<SearchOperationId> = query(cx, "op")
+    let mut pinned = query(cx, "op")
         .filter(|op| !op.is_empty())
-        .map(|op| op.parse())
-        .transpose()
-        .map_err(|_| bad_request("invalid search operation ID"))?;
+        .map(|op| {
+            selected
+                .source
+                .parse_operation_id(&op)
+                .ok_or_else(|| bad_request("invalid search operation ID"))
+        })
+        .transpose()?;
     // A revset of the reader's own replaces the scope the page would choose.
     let revset = query(cx, "revset").filter(|text| !text.trim().is_empty());
     let across_revisions = mode == "history" || revset.is_some();
@@ -493,7 +502,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
         if mode == "commits" {
             q.revisions = parsed.commits(q.revisions);
         }
-        let mut stream = workspace.search(pinned, q);
+        let mut stream = workspace.search(pinned.clone(), q);
         let mut seen = std::collections::HashSet::new();
         let mut skip = offset;
         while let Some(e) = stream.next().await {
@@ -613,7 +622,7 @@ pub(crate) async fn search(cx: &Cx) -> Result {
             for (url,label,snippet,meta,_) in rows {<a href=(url)>(label) if let Some((closed,author,_))=meta {<small>(if closed{"Closed"}else{"Open"}) " · " (author)</small><small>(snippet)</small>}</a>}
         </div> };
     }
-    let op = pinned.map(SearchOperationId::hex).unwrap_or_default();
+    let op = pinned.map(|id| id.hex()).unwrap_or_default();
     let page_link = |offset: u32| {
         let offset = offset.to_string();
         let mut pairs = vec![

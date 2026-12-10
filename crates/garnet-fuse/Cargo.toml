@@ -9,7 +9,6 @@ bytes.workspace = true
 fractal-fuse = "0.6"
 futures.workspace = true
 garnet-core.workspace = true
-garnet-store.workspace = true
 jj-lib.workspace = true
 libc = "0.2"
 tempfile.workspace = true
@@ -17,3 +16,4 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+garnet-store.workspace = true

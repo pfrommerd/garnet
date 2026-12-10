@@ -249,12 +249,16 @@ impl RunningDaemon {
                 .unwrap_or_default(),
             detached: prepared.detached,
         };
-        let filesystem = Arc::new(garnet_fuse::Filesystem::new(
-            prepared.commit.tree(),
-            prepared.workspaces.repo.clone(),
-            root.join("scratch"),
-            prepared.detached,
-        ));
+        let filesystem = Arc::new(
+            garnet_fuse::Filesystem::new(
+                prepared.commit.tree(),
+                prepared.workspaces.repo.clone(),
+                root.join("scratch"),
+                prepared.detached,
+            )
+            // A Git import keeps its original committer time in the signed payload.
+            .with_change_time(Arc::new(garnet_store::history::change_time)),
+        );
 
         filesystem.set_history(prepared.commit.clone());
         let socket_paths = [
